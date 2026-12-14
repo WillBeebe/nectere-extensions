@@ -2,14 +2,22 @@
 set -eu
 cd "$(dirname "$0")"
 out=${1:?pass an empty absolute output directory outside the checkout}
+mode=${2:-all}
+case "$mode" in all|--profiles-only) ;; *) exit 2;; esac
 case "$out" in /*) ;; *) exit 2;; esac
 test -z "$(git status --porcelain)" || { echo 'dirty source tree' >&2; exit 1; }
 mkdir -p "$out"
 test -z "$(ls -A "$out")" || exit 2
-cp -R packages/. "$out/"
 revision=$(git rev-parse HEAD)
-for dir in "$out"/*; do
-  name=$(basename "$dir")
+for source in packages/*; do
+  name=$(basename "$source")
+  if [ "$mode" = --profiles-only ]; then
+    case "$name" in
+      throughput-pacer-daemon|zero-token-gate-witness) continue;;
+    esac
+  fi
+  dir="$out/$name"
+  cp -R "$source" "$dir"
   python3 - "$dir" "$revision" <<'PY'
 import json,pathlib,sys
 directory=pathlib.Path(sys.argv[1])
@@ -19,7 +27,7 @@ helper=entry.suffix=='.json'
 caps=['zero-token-helper' if helper else 'agent']
 if name in ('federated-verifier-guild','zero-token-gate-witness'):
     caps.append('verifier/witness')
-manifest=dict(schema=1,name=name,version="1.0.0",revision=sys.argv[2],
+manifest=dict(schema=1,name=name,version="1.0.0" if helper else "1.0.1",revision=sys.argv[2],
     nectere=dict(min='1.8.0',max_exclusive='2.0.0'),nexum=dict(min='3.4.0',max_exclusive='4.0.0'),
     capabilities=caps,entry=entry.relative_to(directory).as_posix())
 files=[dict(path=manifest['entry'],sha256='')]
