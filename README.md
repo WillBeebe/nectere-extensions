@@ -1,6 +1,6 @@
 # Nectere extensions
 
-The first five curated [Nectere](https://github.com/WillBeebe/nectere) extensions live here. The specialist profiles are emergent-knowledge-crystallizer, mobile-accord-concierge and federated-verifier-guild. The executable helpers are throughput-pacer-daemon and zero-token-gate-witness.
+Curated [Nectere](https://github.com/WillBeebe/nectere) extensions live here. The specialist profiles are emergent-knowledge-crystallizer, mobile-accord-concierge and federated-verifier-guild. The executable helpers are concordia-aggregation-verifier, throughput-pacer-daemon and zero-token-gate-witness.
 
 Run `go test ./...` to exercise the helper engines. From a clean checkout, run `./build.sh /absolute/empty/output` to prepare the unsigned package directories for macOS and Linux on arm64 and amd64. The builder uses the checked-out commit as the source revision. Sign only on the maintainer workstation using `nectere-ext publish --registry /path/to/snapshot --sequence 1 --key /path/to/private-key /absolute/empty/output/*`. Use a higher sequence for each subsequent snapshot. Test the resulting signed packages with `nectere-ext check` and check the entire snapshot with `nectere-ext verify --registry /path/to/snapshot`.
 

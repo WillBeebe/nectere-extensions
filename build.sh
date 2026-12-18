@@ -13,7 +13,7 @@ for source in packages/*; do
   name=$(basename "$source")
   if [ "$mode" = --profiles-only ]; then
     case "$name" in
-      throughput-pacer-daemon|zero-token-gate-witness) continue;;
+      concordia-aggregation-verifier|throughput-pacer-daemon|zero-token-gate-witness) continue;;
     esac
   fi
   dir="$out/$name"
@@ -25,7 +25,7 @@ name=directory.name
 entry=next((directory/'agents'/name).glob('agent.*'))
 helper=entry.suffix=='.json'
 caps=['zero-token-helper' if helper else 'agent']
-if name in ('federated-verifier-guild','zero-token-gate-witness'):
+if name in ('concordia-aggregation-verifier','federated-verifier-guild','zero-token-gate-witness'):
     caps.append('verifier/witness')
 manifest=dict(schema=1,name=name,version="1.0.0" if helper else "1.0.1",revision=sys.argv[2],
     nectere=dict(min='1.8.0',max_exclusive='2.0.0'),nexum=dict(min='3.4.0',max_exclusive='4.0.0'),
@@ -39,6 +39,7 @@ manifest['files']=files
 (directory/'nectere-extension.json').write_text(json.dumps(manifest,indent=2)+'\n')
 PY
   case "$name" in
+    concordia-aggregation-verifier) cmd=nectere-concordia;;
     throughput-pacer-daemon) cmd=nectere-pacer;;
     zero-token-gate-witness) cmd=nectere-gate-witness;;
     *) continue;;
