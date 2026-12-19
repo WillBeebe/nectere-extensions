@@ -1,9 +1,81 @@
 # Nectere extensions
 
-Curated [Nectere](https://github.com/WillBeebe/nectere) extensions live here. The specialist profiles are emergent-knowledge-crystallizer, mobile-accord-concierge and federated-verifier-guild. The executable helpers are concordia-aggregation-verifier, throughput-pacer-daemon and zero-token-gate-witness.
+Curated [Nectere](https://github.com/WillBeebe/nectere) extensions live here: **16 signed packages** across all four extension capabilities (`zero-token-helper`, `agent`, `skill`, and `pipeline-component`), spanning the 6 baseline packages and 10 Wave 1–4 ecosystem extensions.
 
-Run `go test ./...` to exercise the helper engines. From a clean checkout, run `./build.sh /absolute/empty/output` to prepare the unsigned package directories for macOS and Linux on arm64 and amd64. The builder uses the checked-out commit as the source revision. Sign only on the maintainer workstation using `nectere-ext publish --registry /path/to/snapshot --sequence 1 --key /path/to/private-key /absolute/empty/output/*`. Use a higher sequence for each subsequent snapshot. Test the resulting signed packages with `nectere-ext check` and check the entire snapshot with `nectere-ext verify --registry /path/to/snapshot`.
+## Extension Catalog
 
-Binaries use the shared Nectere NDJSON v1 runner. The gate witness requires independent assignment and a digest-bound task report. It never receives the host signing key. Approved releases are pinned by Nectere at build time.
+### Executable Zero-Token Helpers (`zero-token-helper`, protocol v1)
 
-The `v1.0.1` snapshot updates the three profiles and carries forward the two signed `1.0.0` helpers. Use `./build.sh /absolute/empty/output --profiles-only` to prepare these profiles. Before signing the new snapshot, add the original helper package directories from the verified `v1.0.0` release, including their manifests and all target binaries.
+All helpers run on the shared Nectere NDJSON v1 runner (`exthelper.RunCLI`) with member-scoped execauth tokens and never receive the host signing key. Cross-compiled by `build.sh` for `darwin/amd64`, `darwin/arm64`, `linux/amd64`, and `linux/arm64`.
+
+| Package | Wave | Capabilities | Binary | Role / Scope |
+| :--- | :--- | :--- | :--- | :--- |
+| `throughput-pacer-daemon` | Base | `zero-token-helper` | `bin/nectere-pacer` | Deterministic AIMD concurrency and quota pacer across buckets and congestion telemetry |
+| `zero-token-gate-witness` | Base | `zero-token-helper`, `verifier/witness` | `bin/nectere-gate-witness` | Command, `file_exists`, `json_valid`, and SHA-256 artifact gate witness signing Ed25519 Nexum WitnessReviews |
+| `concordia-aggregation-verifier` | Base | `zero-token-helper`, `verifier/witness` | `bin/nectere-concordia` | Concordia federated aggregation verifier validating `nectere.concordia-input/v1` policies, `agent-report/v1` outputs, and acceptance proofs |
+| `memoria-vote-replay` | Wave 1 | `zero-token-helper`, `verifier/witness` | `bin/nectere-memoria-replay` | Zero-`os/exec` Memoria collective vote replay verifier validating content-addressed 27-cell observation pools, adaptive decimal precision policies, and frozen `T=8` posterior handoffs |
+| `speculum-repro-witness` | Wave 1 | `zero-token-helper`, `verifier/witness` | `bin/nectere-speculum-witness` | Zero-`os/exec` Speculum/Testis/Tessera build reproduction witness verifying dual Ed25519 attestations, pinned `tessera/pair/v1` fingerprints, canonical `forma.recipe/v1` digests, and workspace-confined local artifacts |
+| `conspectus-checkpoint-witness` | Wave 1 | `zero-token-helper`, `verifier/witness` | `bin/nectere-conspectus-witness` | Conspectus workspace checkpoint witness verifying domain-separated Ed25519 `conspectus/checkpoint/v1` pre/post histories, lease generation and `GrantDigest` bindings, and exact changed byte ranges against `owned_paths`/`read_paths` |
+| `portus-transfer-witness` | Wave 2 | `zero-token-helper`, `verifier/witness` | `bin/nectere-portus-witness` | Portus v2 transfer witness verifying Ed25519 `portus/grant/v2` `SignedGrant`s, fence/lease bindings, independent `Approval{SHA256,Size}` pins, and read-only `os.OpenRoot`+`O_NOFOLLOW` destination integrity |
+| `instantia-refutation-witness` | Wave 2 | `zero-token-helper`, `verifier/witness` | `bin/nectere-instantia-witness` | Instantia counterexample refutation witness implementing wire-compatible stdlib Ed25519 `instantia/claim/v1` verification (without importing `github.com/WillBeebe/instantia`), shortest-input counterexample minimization, and pluggable pinned runners |
+| `fides-standing-gate` | Wave 2 | `zero-token-helper`, `verifier/witness` | `bin/nectere-fides-gate` | Fides standing admission/release gate evaluating offline Nexum handoffs, goal plans, appeals, identity bindings, and completeness attestations via `fides.ComputeStanding` against operator-trusted local pin files |
+| `fabrica-budget-guard` | Wave 3 | `zero-token-helper` | `bin/nectere-fabrica-guard` | Read-only Fabrica budget and strict-grant auditor (`default_role: operator`, non-witness) inspecting exported scheduler state, `ModelCall` holds, `ModelLimit`/`WorkspaceScope` grants, host controls, fence drift, and workspace mounts |
+
+### Specialist Agent Profiles (`agent`)
+
+| Package | Wave | Capabilities | Entry | Role / Scope |
+| :--- | :--- | :--- | :--- | :--- |
+| `emergent-knowledge-crystallizer` | Base (`1.0.1`) | `agent` | `agents/emergent-knowledge-crystallizer/agent.md` | Strictly read-only passive epistemic curator distilling board chatter into evidence-pinned blackboard entries |
+| `mobile-accord-concierge` | Base (`1.0.1`) | `agent` | `agents/mobile-accord-concierge/agent.md` | Strictly read-only mobile human-approval and escalation concierge producing concise EscalationBridge decision cards |
+| `federated-verifier-guild` | Base (`1.0.1`) | `agent`, `verifier/witness` | `agents/federated-verifier-guild/agent.md` | Strictly read-only cross-host and cross-org independent witness and sealed Accord voter |
+| `cogitamus-initiative-bridge` | Wave 4 | `agent` | `agents/cogitamus-initiative-bridge/agent.md` | Strictly read-only Cogitamus initiative and `nex_fari` consultation bridge (non-witness) for Wave-2 `probe/v1`/6-slot copy-isolated agendas and Wave-4 pinned local Mac + Elora voice bridge audits |
+
+### Skills (`skill`)
+
+| Package | Wave | Capabilities | Entry | Supporting Files | Role / Scope |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `legatus-audit-publisher` | Wave 4 | `skill` | `skills/legatus-audit-publisher/SKILL.md` | `skills/legatus-audit-publisher/schema/agent-report-v1.json` | Fail-closed validation of `agent-report/v1` bundles (signed `nexum/event/v1` chains + action-expiry digest pins) and offline strict-CSP single-file HTML console publishing via `catena-kit/legatus` |
+
+### Pipeline Components (`pipeline-component`)
+
+| Package | Wave | Capabilities | Entry | Supporting Files | Role / Scope |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `vestigium-stale-revalidator` | Wave 3 | `pipeline-component` | `pipelines/components/vestigium-stale-revalidator.yaml` | `pipelines/components/vestigium-stale-revalidator/{README.md,bindings.schema.json,fixtures/sample-graph.json}` | Reusable 3-node sub-DAG for Vestigium stale-claim revalidation (read-only stale-queue sweep -> single-scheduler `dag-ctl recheck` -> read-only post-commit `dispatchPin` verification gate and validated Legatus summary) |
+
+## Testing, Building, and Signing
+
+Run the full race-enabled test suite and static checks:
+
+```sh
+gofmt -l .
+go vet ./...
+go test -race -count=1 ./...
+```
+
+From a clean checkout, prepare all 16 unsigned package directories (including all 10 helper binaries cross-compiled for `darwin` and `linux` on `amd64` and `arm64`):
+
+```sh
+./build.sh /absolute/empty/output
+```
+
+The builder records the checked-out commit as the source revision, enumerates supporting files deterministically for skills and pipeline components, and enforces capability and entrypoint invariants matching `nectere/internal/extension`.
+
+To build only the 6 non-binary packages (agent profiles, skills, and pipeline components) without cross-compiling helper binaries:
+
+```sh
+./build.sh /absolute/empty/output --profiles-only
+```
+
+Before signing a non-binary snapshot that carries forward previously signed helpers, copy the original verified helper package directories (manifests and target binaries) alongside the built non-binary directories.
+
+Sign only on the maintainer workstation using `nectere-ext publish` (increment `--sequence` for each snapshot), then verify the registry snapshot and run conformance checks on every signed package:
+
+```sh
+nectere-ext publish --registry /path/to/snapshot --sequence 1 --key /path/to/private-key /absolute/empty/output/*
+nectere-ext verify --registry /path/to/snapshot
+for pkg in /absolute/empty/output/*; do
+  nectere-ext check --json "$pkg"
+done
+```
+
+Approved releases are pinned by Nectere at build time. All witness extensions require independent assignment and digest-bound task reports (`expected_report_hash`).

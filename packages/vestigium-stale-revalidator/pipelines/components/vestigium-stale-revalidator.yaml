@@ -1,0 +1,334 @@
+version: 1
+name: vestigium-stale-revalidator
+description: >-
+  Reusable 3-node sub-DAG for Vestigium stale-claim revalidation:
+  (1) strictly read-only stale-queue sweep and baseline pin capture ->
+  (2) one upstream-first bound re-execution pass through the authoritative
+  single-scheduler `dag-ctl recheck`, which alone dispatches pipelines and
+  commits each verified refresh under its dispatchPin check -> (3) read-only
+  post-commit dispatchPin verification gate that never dispatches or writes the
+  graph and publishes a validated Legatus agent-report/v1 summary.
+
+inputs:
+  graph_path:
+    type: string
+    required: true
+    description: Path to the persisted vestigium/v1 JSON claim graph (must be a regular file)
+  bindings_path:
+    type: string
+    required: true
+    description: Path to the operator-owned bindings.json mapping claim IDs to approved pipelines
+  evaluated_at:
+    type: string
+    default: now
+    description: RFC3339 UTC timestamp for the read-only sweep preview ('now' uses current UTC time). Commits always use the wall clock.
+  recheck_mode:
+    type: string
+    default: run
+    description: Execution mode ('plan' for offline preview without sidecar calls or graph writes, or 'run' for live revalidation)
+  pipeline_timeout:
+    type: string
+    default: 30m
+    description: Positive Go duration passed to dag-ctl recheck --timeout in run mode (per-pipeline wait deadline)
+  dag_ctl_bin:
+    type: string
+    default: dag-ctl
+    description: Operator-approved Nectere dag-ctl executable name or path
+  vestigium_bin:
+    type: string
+    default: vestigium
+    description: Operator-approved Vestigium CLI executable name or path
+  legatus_bin:
+    type: string
+    default: legatus
+    description: Operator-approved catena-kit Legatus CLI executable name or path
+  legatus_report_path:
+    type: string
+    default: none
+    description: Optional non-aliasing destination path for the final agent-report/v1 JSON summary ('none' emits to node output only)
+
+nodes:
+  - id: stale_queue_sweep
+    name: Stale-Queue Sweep & Baseline Pin Capture (Read-Only)
+    agent: red-team-auditor
+    model: Gemini Flash Next
+    session_mode: new_session
+    permission_policy: bounded_research
+    goal: >-
+      Inspect the Vestigium claim graph at {{inputs.graph_path}} and operator
+      bindings at {{inputs.bindings_path}} offline without mutating state, build
+      the deterministic upstream-first revalidation queue, and capture baseline
+      pin snapshots for every stale claim and its ancestors.
+    acceptance_criteria: >-
+      Confirms graph_path is a regular vestigium/v1 file and bindings_path conforms
+      to bindings.schema.json (nonempty unique keys, positive TTL, exclusive
+      pipeline_id or pipeline_path, valid node, every bound claim present in graph).
+      Emits deterministic upstream-first queue ordering (depth asc, expiry asc,
+      claim_id asc), classifies eligible, blocked, and unbound claims, and captures
+      exact target and ancestor baseline pins (revision, evidence_sha256,
+      created_at, statement, author, confidence, expiry, updated_at, dependencies,
+      dependency_snapshots). Makes zero sidecar requests and zero graph writes.
+    prompt: |
+      You are the strictly read-only **Stale-Queue Sweep** stage of the
+      `vestigium-stale-revalidator` component (run `{{run.id}}`).
+      NEVER mutate `{{inputs.graph_path}}`, `{{inputs.bindings_path}}`, or start
+      any sidecar pipeline in this stage.
+
+      ## Inputs
+      - Vestigium graph: `{{inputs.graph_path}}`
+      - Operator bindings: `{{inputs.bindings_path}}`
+      - Evaluation timestamp (UTC RFC3339, or `now` for current UTC): `{{inputs.evaluated_at}}`
+      - Recheck mode (`plan` or `run`): `{{inputs.recheck_mode}}`
+      - `vestigium` CLI: `{{inputs.vestigium_bin}}`
+      - `dag-ctl` CLI: `{{inputs.dag_ctl_bin}}`
+
+      ## Procedure (Fail-Closed, Offline Only)
+      1. **File & Schema Hygiene:** Verify `{{inputs.graph_path}}` and
+         `{{inputs.bindings_path}}` exist as regular files (reject symlinks,
+         directories, FIFOs, or non-regular paths). Confirm the graph strictly
+         decodes as `vestigium/v1` with lowercase canonical keys, no duplicates,
+         no trailing tokens, valid 64-hex SHA-256 digests, and an acyclic DAG.
+      2. **Operator Binding Validation (`bindings.schema.json`):** Confirm
+         `{{inputs.bindings_path}}` is one strict JSON object with a non-empty
+         `bindings` map and zero unknown or duplicate keys (case-insensitive for
+         struct fields, case-sensitive for claim IDs and input keys). Verify every
+         bound claim ID exists in the graph, has a positive Go duration `ttl`,
+         specifies a valid `node`, and sets **exactly one** of `pipeline_id` or
+         `pipeline_path` (relative paths resolve beside `bindings.json`). Reject
+         any command, prompt, or workspace path sourced from the graph itself.
+      3. **Offline Queue & Plan Preview:** Compute the deterministic upstream-first
+         revalidation queue `(depth asc, expiry asc, claim_id asc)` using
+         `{{inputs.vestigium_bin}} stale -file {{inputs.graph_path}}` (with `-at`
+         when `{{inputs.evaluated_at}}` is not `now`) and preview operator routing
+         via `{{inputs.dag_ctl_bin}} recheck --graph {{inputs.graph_path}} --bindings {{inputs.bindings_path}} --plan`.
+         `--plan` makes zero sidecar requests and zero graph writes.
+      4. **Capture Baseline Pins:** For every stale claim (and its full upstream
+         provenance via `{{inputs.vestigium_bin}} provenance`), record:
+         - Queue classification: `eligible` (bound, zero unresolved `blocking_dependencies`),
+           `blocked` (lists exact `blocking_dependencies`), or `unbound` (no operator binding).
+         - Baseline pin (`target` + `ancestors` map) with all 10 fields per claim:
+           `revision`, `evidence_sha256`, `created_at`, `statement`, `author`,
+           `confidence`, `expiry`, `updated_at`, `dependencies`, and
+           `dependency_snapshots`.
+         These baselines are audit evidence for the verification gate. They are
+         NOT the commit authority. `dag-ctl recheck` captures its own dispatchPin
+         at dispatch time and re-checks it inside its own commit transaction.
+
+      ## Deliverable
+      Return a structured JSON/Markdown manifest containing:
+      - `evaluated_at`, `total_claims`, `stale_count`, and `recheck_mode`
+      - Ordered `revalidation_queue` with `priority`, `claim_id`, `depth`,
+        `reasons`, `blocking_dependencies`, and classification (`eligible`|`blocked`|`unbound`)
+      - Full `baseline_pins` map keyed by `claim_id` for every stale claim.
+
+  - id: bound_upstream_reexecute
+    name: Upstream-First Bound Re-Execution & Commit (single dag-ctl recheck pass)
+    agent: nexum-worker
+    model: Gemini Pro
+    depends_on:
+      - node: stale_queue_sweep
+        outcome: accepted
+    session_mode: new_session
+    goal: >-
+      Run exactly one authoritative `dag-ctl recheck` pass over the graph so a
+      single scheduler holds the recheck lock across the whole upstream-first
+      loop, dispatches operator-bound pipelines, verifies each finalized Nexum
+      handoff, and commits each verified refresh under its dispatchPin check
+      before reloading the graph for downstream tiers.
+    acceptance_criteria: >-
+      Invokes `dag-ctl recheck` at most once per attempt (`--plan` in plan mode;
+      `--timeout` in run mode; never `--watch`). Never dispatches pipelines,
+      calls the sidecar, or writes the graph by any other path. Captures the
+      single agent-report/v1 JSON line from stdout verbatim together with the
+      exit code, classifies the result as clean, unresolved-work, interrupted,
+      or hard-error, and on interruption or hard error inspects submitted run IDs
+      via `dag-ctl runs`/`dag-ctl status` instead of re-invoking recheck.
+    prompt: |
+      You are the **Upstream-First Bound Re-Execution** stage of the
+      `vestigium-stale-revalidator` component (run `{{run.id}}`).
+
+      ## Inputs & Upstream Provenance
+      - Vestigium graph: `{{inputs.graph_path}}`
+      - Operator bindings: `{{inputs.bindings_path}}`
+      - Recheck mode: `{{inputs.recheck_mode}}`
+      - Per-pipeline timeout: `{{inputs.pipeline_timeout}}`
+      - `dag-ctl` CLI: `{{inputs.dag_ctl_bin}}`
+      - Upstream sweep digest: `{{nodes.stale_queue_sweep.handoff_digest}}`
+
+      --- STALE-QUEUE SWEEP & BASELINE PINS ---
+      {{nodes.stale_queue_sweep.output}}
+      --- END SWEEP ---
+
+      ## Single Point of Effect
+      `dag-ctl recheck` is the ONLY component that dispatches pipelines or
+      writes `{{inputs.graph_path}}`. Do not call `POST /api/runs`,
+      `dag-ctl run`, `vestigium revise`, `vestigium add`, or edit the graph or
+      bindings by any other means, in this stage or later stages.
+
+      Inside one invocation `dag-ctl recheck` (see `nectere/internal/recheck/plan.go`):
+      - takes `{{inputs.graph_path}}.recheck.lock` (`O_NOFOLLOW` + non-blocking
+        exclusive `flock`) for the whole pass, so a second scheduler fails fast;
+      - visits stale claims upstream first. Before each dispatch it captures a
+        dispatchPin (target plus every ancestor) and never holds Vestigium's
+        writer lock while a pipeline runs;
+      - accepts evidence only from the bound node when it is completed and
+        accepted with a finalized Nexum handoff whose node, `output` slot,
+        outcome, digest, task, protocol, lease and head all match, and whose
+        exact output bytes verify offline;
+      - commits in one short `vestigium.Update` transaction only when the target
+        and all ancestors still match the pin, no ancestor has expired or become
+        stale, and the target is still stale. It then revises the claim with
+        the output SHA-256 and `expiry = commit time + ttl`. Otherwise the item
+        is `superseded` and the graph is untouched;
+      - reloads the graph after each dispatch so a refreshed upstream claim
+        unblocks its dependents in the same pass;
+      - leaves failed, rejected, timed-out and unbound claims stale and reports
+        their dependents as `blocked`.
+
+      ## Procedure
+      1. **Fresh graph:** If the sweep reports `stale_count == 0`, still run the
+         command for the selected mode. It makes zero sidecar requests and
+         reports `No stale claims`.
+      2. **Plan mode** (`{{inputs.recheck_mode}}` is `plan`): run exactly
+         `{{inputs.dag_ctl_bin}} recheck --graph {{inputs.graph_path}} --bindings {{inputs.bindings_path}} --plan`.
+         This makes zero sidecar requests and zero graph writes.
+      3. **Run mode** (`{{inputs.recheck_mode}}` is `run`): verify
+         `{{inputs.dag_ctl_bin}} health` succeeds, then run exactly once
+         `{{inputs.dag_ctl_bin}} recheck --graph {{inputs.graph_path}} --bindings {{inputs.bindings_path}} --timeout {{inputs.pipeline_timeout}}`.
+         Never pass `--watch`. Never run the command a second time in this
+         attempt, even if it exits non-zero.
+      4. **Classify the outcome from stdout and the exit code:**
+         - `clean`: exit 0 with one `agent-report/v1` line. Every item is
+           `refreshed` (run) or `planned` (plan), or there are no items.
+         - `unresolved`: non-zero exit and one valid `agent-report/v1` line with
+           `status: "attention"`. Some items are `failed`, `superseded`,
+           `blocked` or `unbound`. This is a normal result. Keep it verbatim.
+           Do NOT retry; the next scheduled pass retries changed claims.
+         - `interrupted`: the process was stopped or timed out before printing
+           a report. Pipelines it submitted keep running and are not
+           cancelled. List them with `{{inputs.dag_ctl_bin}} runs` and inspect
+           each with `{{inputs.dag_ctl_bin}} status <run_id>`. Record the run
+           IDs. Do NOT re-invoke recheck.
+         - `hard_error`: non-zero exit without a report, for example invalid
+           bindings, an unreadable graph, or another scheduler holding the lock.
+           Record stderr. Do NOT retry or work around the lock.
+      5. **If this node is being retried** after an earlier attempt, first run
+         `{{inputs.dag_ctl_bin}} runs` and `status` for any run you can
+         attribute to that attempt. Wait for or report unresolved runs before
+         invoking recheck again. Claims the earlier attempt committed are no
+         longer stale and will not be dispatched again.
+
+      ## Deliverable
+      Emit one structured ledger with: `mode`, `command` (exact argv),
+      `exit_code`, `classification` (`clean`|`unresolved`|`interrupted`|`hard_error`),
+      the verbatim `agent-report/v1` JSON line (or `null`), any `stderr`
+      excerpt (no secrets, at most 2 KB), and any inspected `run_ids` with
+      their `dag-ctl status` result.
+
+  - id: dispatch_pin_commit_gate
+    name: Post-Commit Dispatch-Pin Verification Gate & Legatus Publication
+    agent: nexum-worker
+    model: Gemini Pro
+    depends_on:
+      - node: bound_upstream_reexecute
+        outcome: any
+    session_mode: new_session
+    goal: >-
+      Verify read-only that every commit made by the single recheck pass is
+      consistent with the persisted graph and the sweep's baseline pins, then
+      publish one validated Legatus agent-report/v1 summary. Never dispatch,
+      never re-invoke dag-ctl recheck, and never write the graph or bindings.
+    acceptance_criteria: >-
+      Makes zero sidecar requests, zero `dag-ctl recheck`/`dag-ctl run`
+      invocations, and zero writes to graph_path or bindings_path. Audits every
+      recheck item (refreshed, superseded, failed, blocked, unbound, planned)
+      against post-run `vestigium list`/`stale`/`provenance` and the baseline
+      pins. Fails closed (status attention or error) on any committed claim
+      whose persisted evidence, revision, expiry or dependency snapshots disagree
+      with its item, on a missing or malformed upstream report, or on
+      unresolved work. Writes legatus_report_path only after alias checks, with
+      0600 permissions, and validates it with `legatus validate`.
+    prompt: |
+      You are the **Post-Commit Dispatch-Pin Verification Gate** of the
+      `vestigium-stale-revalidator` component (run `{{run.id}}`).
+      The decision to change the graph has already become final inside
+      `dag-ctl recheck` in the previous stage. You only verify and publish.
+
+      ## Hard Prohibitions
+      - NEVER run `{{inputs.dag_ctl_bin}} recheck`, `dag-ctl run`, or any command
+        that calls `POST /api/runs`. Doing so would repeat side effects.
+      - NEVER write, revise, or lock-and-rewrite `{{inputs.graph_path}}` or
+        `{{inputs.bindings_path}}` (no `vestigium add`/`revise`, no editors).
+      - You may only read the graph with `{{inputs.vestigium_bin}} list`,
+        `stale`, and `provenance`, read run state with `{{inputs.dag_ctl_bin}} status`,
+        and write the optional report file below.
+
+      ## Inputs & Upstream Evidence
+      - Vestigium graph: `{{inputs.graph_path}}`
+      - Operator bindings: `{{inputs.bindings_path}}`
+      - Recheck mode: `{{inputs.recheck_mode}}`
+      - `legatus` CLI: `{{inputs.legatus_bin}}`
+      - Optional Legatus report output path: `{{inputs.legatus_report_path}}`
+      - Sweep digest: `{{nodes.stale_queue_sweep.handoff_digest}}`
+      - Re-execution outcome (`{{nodes.bound_upstream_reexecute.outcome}}`) and digest: `{{nodes.bound_upstream_reexecute.handoff_digest}}`
+
+      --- STALE-QUEUE SWEEP & BASELINE PINS ---
+      {{nodes.stale_queue_sweep.output}}
+      --- END SWEEP ---
+
+      --- RECHECK LEDGER ---
+      {{nodes.bound_upstream_reexecute.output}}
+      --- END LEDGER ---
+
+      ## Verification Procedure
+      1. **Upstream report present:** Parse the ledger's verbatim
+         `agent-report/v1` line. If it is missing or malformed (classification
+         `interrupted` or `hard_error`, or re-execution outcome not accepted),
+         do not infer any refresh. Emit `status: "error"` listing the
+         classification, stderr excerpt and inspected run IDs, then stop after
+         step 5.
+      2. **Snapshot the graph once, read-only:** run
+         `{{inputs.vestigium_bin}} list -file {{inputs.graph_path}}` and
+         `{{inputs.vestigium_bin}} stale -file {{inputs.graph_path}}` (no `-at`,
+         current UTC), plus `provenance -id <claim>` for each refreshed claim.
+      3. **Audit every item against the persisted graph and baseline pins:**
+         - `refreshed`: the claim's persisted `evidence_sha256` equals the
+           item's `digest`; its `revision` is greater than the baseline pin's
+           revision; its `expiry` is later than its `updated_at`; its
+           `dependency_snapshots` equal the current revision and evidence of
+           each direct dependency (unless that dependency's `updated_at` is
+           later than the claim's `updated_at`, which is an upstream change
+           after commit and is attention); and the item carries `run_id`,
+           `task_id` and `result_hash`. If the claim has been revised again since (revision
+           above baseline + 1 with a different digest), record
+           `revised_after_commit` as attention, not as a commit defect. Any
+           other mismatch is a `commit_mismatch` and makes the report `error`.
+         - `superseded`: the item carries a `run_id` and a drift `reason` but
+           no `digest`, because the commit was refused. Confirm the claim was
+           not revised to a digest attributed to this pass and report the
+           reason. The output of that run is discarded, not committed later.
+         - `failed`, `blocked`, `unbound`: the claim must still be stale in the
+           post-run queue, with `blocked_by` claims still stale or not refreshed.
+         - `planned` (plan mode): each claim's `revision` and
+           `evidence_sha256` must equal its baseline pin. A difference whose
+           `updated_at` shows an independent author revision is attention.
+           This stage and the plan pass make no graph writes.
+         - Every claim in the baseline queue must appear in the report, or be
+           fresh now because an upstream refresh made it fresh. List any
+           missing claim as attention.
+      4. **Status rule (fail closed):** `ok` only when every item is
+         `refreshed` (run) or `planned` (plan) with no audit findings, or there
+         were no stale claims. `error` on any `commit_mismatch` or missing
+         upstream report. Otherwise `attention`, including whenever
+         `failed + superseded + blocked + unbound > 0`.
+      5. **Emit and publish:** Produce one `agent-report/v1` JSON object
+         (`schema: "agent-report/v1"`, `project: "nectere"`, `status`,
+         `summary`, and `result` with `items`, `audit_findings`,
+         `recheck_classification`, `run_ids`, and `graph_sha256` of the graph
+         file read in step 2). If `{{inputs.legatus_report_path}}` is not
+         `none`: refuse when it is a symlink, a directory, a non-regular file,
+         or the same file as `{{inputs.graph_path}}` or
+         `{{inputs.bindings_path}}`; write to a temp file in the same
+         directory with mode `0600`, then rename it into place; then run
+         `{{inputs.legatus_bin}} validate {{inputs.legatus_report_path}}`
+         and include its exit code. A validation failure makes the gate fail.

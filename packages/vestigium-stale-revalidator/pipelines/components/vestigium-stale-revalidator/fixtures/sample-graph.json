@@ -1,0 +1,89 @@
+{
+  "schema": "vestigium/v1",
+  "claims": [
+    {
+      "id": "deploy-readiness",
+      "statement": "Production release checklist passes gateway RBAC policy verification",
+      "evidence_sha256": "f740eeef1462d747ff22e716cdacc3520e15abe1590d4a50b36055fd974cf94f",
+      "author": "release-agent",
+      "dependencies": [
+        "svc-auth-policy"
+      ],
+      "dependency_snapshots": {
+        "svc-auth-policy": {
+          "revision": 1,
+          "evidence_sha256": "394acee3565ec4ed96c64e1c568e1d508d59fd0133af04681a54f65459c5f734"
+        }
+      },
+      "confidence": 0.9,
+      "expiry": "2099-01-01T00:00:00Z",
+      "revision": 1,
+      "created_at": "2026-12-13T12:00:00Z",
+      "updated_at": "2026-12-13T12:00:00Z",
+      "stale": true,
+      "stale_reasons": [
+        {
+          "kind": "upstream_stale",
+          "source_id": "src-api-spec",
+          "via_id": "svc-auth-policy",
+          "detail": "upstream claim src-api-spec changed (via svc-auth-policy)"
+        }
+      ]
+    },
+    {
+      "id": "ops-budget-cap",
+      "statement": "Q4 compute budget ceiling remains within approved threshold",
+      "evidence_sha256": "45c14c1a38350099c6d4e40416e4f5df2d17b3a6ae70a28435afe08506f19047",
+      "author": "finance-agent",
+      "dependencies": [],
+      "confidence": 0.98,
+      "expiry": "2099-01-01T00:00:00Z",
+      "revision": 1,
+      "created_at": "2026-12-13T12:00:00Z",
+      "updated_at": "2026-12-13T12:00:00Z",
+      "stale": false
+    },
+    {
+      "id": "src-api-spec",
+      "statement": "Admin API authentication specification now requires mTLS for admin endpoints",
+      "evidence_sha256": "b56cf339e27a2dd14a7057665b9c3bc7f271c92abd564aadd4616edc9c2bb18d",
+      "author": "spec-agent",
+      "dependencies": [],
+      "confidence": 0.96,
+      "expiry": "2099-01-01T00:00:00Z",
+      "revision": 2,
+      "created_at": "2026-12-13T12:00:00Z",
+      "updated_at": "2026-12-13T12:30:00Z",
+      "stale": false
+    },
+    {
+      "id": "svc-auth-policy",
+      "statement": "Gateway RBAC policy aligns with admin API authentication spec",
+      "evidence_sha256": "394acee3565ec4ed96c64e1c568e1d508d59fd0133af04681a54f65459c5f734",
+      "author": "policy-agent",
+      "dependencies": [
+        "src-api-spec"
+      ],
+      "dependency_snapshots": {
+        "src-api-spec": {
+          "revision": 1,
+          "evidence_sha256": "fa9a7276d1b845c60b3046ace5a584f7559631f7deae6a146159f31c8ff65159"
+        }
+      },
+      "confidence": 0.92,
+      "expiry": "2099-01-01T00:00:00Z",
+      "revision": 1,
+      "created_at": "2026-12-13T12:00:00Z",
+      "updated_at": "2026-12-13T12:00:00Z",
+      "stale": true,
+      "stale_reasons": [
+        {
+          "kind": "upstream_revised",
+          "source_id": "src-api-spec",
+          "via_id": "src-api-spec",
+          "detail": "upstream claim src-api-spec revised from rev 1 to rev 2"
+        }
+      ]
+    }
+  ]
+}

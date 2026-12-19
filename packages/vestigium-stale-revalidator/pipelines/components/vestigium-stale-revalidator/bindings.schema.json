@@ -1,0 +1,113 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://nectere.dev/schemas/vestigium-stale-revalidator/bindings.schema.json",
+  "title": "Vestigium Recheck Operator Bindings",
+  "description": "Operator-owned bindings.json contract consumed by `dag-ctl recheck` and the vestigium-stale-revalidator pipeline component. Keep this file and referenced pipelines strictly under operator control; the Vestigium claim graph never supplies commands, prompts, or workspace paths.",
+  "$comment": "Runtime loader (nectere cmd/dag-ctl/recheck.go) enforces additional invariants beyond JSON Schema: single regular JSON document with no trailing tokens, case-insensitive unique keys at depth 0 and depth 2 (struct fields) and case-sensitive unique keys for claim IDs and inputs, every bound claim ID must exist in the target vestigium/v1 graph, and ttl must parse via Go time.ParseDuration as a strictly positive (> 0) duration.",
+  "type": "object",
+  "required": [
+    "bindings"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "bindings": {
+      "type": "object",
+      "description": "Non-empty map from Vestigium claim ID to its operator-approved Nectere pipeline binding.",
+      "minProperties": 1,
+      "propertyNames": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 128,
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/binding"
+      }
+    }
+  },
+  "$defs": {
+    "tokenField": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[^\\u0000-\\u0020\\u007f](?:[^\\u0000-\\u001f\\u007f]*[^\\u0000-\\u0020\\u007f])?$",
+      "description": "Non-empty string with no leading/trailing whitespace and no ASCII control characters (0x00-0x1f, 0x7f)."
+    },
+    "goPositiveDuration": {
+      "type": "string",
+      "minLength": 2,
+      "pattern": "^(?:[0-9]+(?:\\.[0-9]+)?(?:ns|us|µs|μs|ms|s|m|h))+$",
+      "not": {
+        "pattern": "^(?:0+(?:\\.0+)?(?:ns|us|µs|μs|ms|s|m|h))+$"
+      },
+      "description": "Strictly positive Go time.ParseDuration string (for example '6h', '24h', '30m', '1h30m'). Zero and negative durations are rejected."
+    },
+    "binding": {
+      "type": "object",
+      "description": "Single claim-to-pipeline binding supplied by the operator. Must specify exactly one of pipeline_id or pipeline_path, plus node and positive ttl.",
+      "required": [
+        "node",
+        "ttl"
+      ],
+      "additionalProperties": false,
+      "oneOf": [
+        {
+          "required": [
+            "pipeline_id"
+          ],
+          "not": {
+            "required": [
+              "pipeline_path"
+            ]
+          }
+        },
+        {
+          "required": [
+            "pipeline_path"
+          ],
+          "not": {
+            "required": [
+              "pipeline_id"
+            ]
+          }
+        }
+      ],
+      "properties": {
+        "pipeline_id": {
+          "$ref": "#/$defs/tokenField",
+          "description": "Registered Nectere pipeline identifier to execute via the authenticated sidecar. Mutually exclusive with pipeline_path."
+        },
+        "pipeline_path": {
+          "$ref": "#/$defs/tokenField",
+          "description": "Path to an operator-owned Nectere pipeline YAML file. Relative paths resolve beside the bindings.json file. Mutually exclusive with pipeline_id."
+        },
+        "node": {
+          "$ref": "#/$defs/tokenField",
+          "description": "Node ID in the bound pipeline whose completed, accepted, Nexum-verified output supplies the refreshed claim's evidence SHA-256."
+        },
+        "ttl": {
+          "$ref": "#/$defs/goPositiveDuration",
+          "description": "Positive Go duration added to commit time (writeNow) to compute the refreshed claim's renewed UTC expiry."
+        },
+        "inputs": {
+          "type": "object",
+          "description": "Optional static string input parameters forwarded to POST /api/runs.",
+          "propertyNames": {
+            "type": "string",
+            "minLength": 1
+          },
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "workspace_uris": {
+          "type": "array",
+          "description": "Optional workspace URIs forwarded to POST /api/runs (same semantics as dag-ctl run).",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "name": "portus-transfer-witness",
+  "description": "Zero-LLM-token deterministic Style #3 executable Portus v2 transfer witness verifying Ed25519 SignedGrants (portus/grant/v2) against independently pinned issuer keys, expected peer/swarm/task/slot/lease_generation/fence_token bindings, explicit clock expiry, independent Approval{SHA256,Size} pins, optional read-only os.OpenRoot+O_NOFOLLOW destination integrity checks, and signing Ed25519 Nexum WitnessReviews over NC-2 member-scoped execauth tokens (RoleVerifier).",
+  "main_agent": false,
+  "subagent": true,
+  "hidden": true,
+  "command_spec": {
+    "command": "bin/nectere-portus-witness"
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "name": "conspectus-checkpoint-witness",
+  "description": "Zero-LLM-token deterministic Style #3 executable Conspectus workspace checkpoint witness verifying domain-separated Ed25519 conspectus/checkpoint/v1 pre/post histories, lease generation and GrantDigest bindings, exact changed byte ranges against owned_paths and read_paths, and signing Ed25519 Nexum WitnessReviews over NC-2 member-scoped execauth tokens (RoleVerifier).",
+  "main_agent": false,
+  "subagent": true,
+  "hidden": true,
+  "command_spec": {
+    "command": "bin/nectere-conspectus-witness"
+  }
+}

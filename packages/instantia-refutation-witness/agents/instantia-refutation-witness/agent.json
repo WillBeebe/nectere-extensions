@@ -1,0 +1,10 @@
+{
+  "name": "instantia-refutation-witness",
+  "description": "Zero-LLM-token deterministic Style #3 executable Instantia counterexample refutation witness verifying canonical instantia/claim/v1 Ed25519 evidence chains, re-executing pinned runners with shortest-input counterexample minimization, checking managed SHA-256 artifacts, and signing Ed25519 Nexum WitnessReviews over NC-2 member-scoped execauth tokens (RoleVerifier).",
+  "main_agent": false,
+  "subagent": true,
+  "hidden": true,
+  "command_spec": {
+    "command": "bin/nectere-instantia-witness"
+  }
+}

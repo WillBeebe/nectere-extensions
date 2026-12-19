@@ -1,4 +1,14 @@
+github.com/WillBeebe/catena-kit/portus v0.1.0 h1:1zL+qVbxF8sJIb098Nry3gUT7+1ozjpgOIwD/CqF96o=
+github.com/WillBeebe/catena-kit/portus v0.1.0/go.mod h1:Ms1yB5J3FxobAuHd1+lejHUiPHBlsrHOWl1/sXfCTO8=
+github.com/WillBeebe/catena-kit/speculum v0.1.0 h1:LgW2CEA+M+3Mrw3I9b5goIGJ7yPyoLOibhYOMInm07o=
+github.com/WillBeebe/catena-kit/speculum v0.1.0/go.mod h1:OFfhmz6cQrTpalOU1Qbhx8VdWS1HrWsSg/sVM5cinpE=
 github.com/WillBeebe/concordia v0.0.0-20261213220600-37f632836c2d h1:voQ0IUJhxHu8L02zgyj1fIltHAxPhK7zslOEeErpmZM=
 github.com/WillBeebe/concordia v0.0.0-20261213220600-37f632836c2d/go.mod h1:shSv0a2NPv6U9QF0Paof9zXBInGIyVn2KpnLntYFA9w=
-github.com/WillBeebe/nectere v1.8.1-0.20261214171838-d54f5b1184d5 h1:A8mdEcsp/FzNi+rRHZ7/wf/x0k6dKrH9LmUtM24dtcw=
-github.com/WillBeebe/nectere v1.8.1-0.20261214171838-d54f5b1184d5/go.mod h1:mF23qNpTIzl6p92FLKWNk6FLC01P2kV2YEBj6FpZ4RM=
+github.com/WillBeebe/fabrica v0.1.1-0.20261218054245-8ce383d3c4ea h1:bzYqRyCceshDSKrlBXo5zAjOjZX+4PDrw7krfI8u2lc=
+github.com/WillBeebe/fabrica v0.1.1-0.20261218054245-8ce383d3c4ea/go.mod h1:JKr+G17zHJnKh/2QgMzLgXZzB5+HQron/HIQHDCv1lY=
+github.com/WillBeebe/nectere v1.20.2 h1:VP4TYKUxCErdN1lKti19Tp9TefnU2zLc4WikzQBQP5s=
+github.com/WillBeebe/nectere v1.20.2/go.mod h1:xNAmGGbjTTgYt1BVQLec9EwfAoBxuljl7dNaTByLlys=
+github.com/WillBeebe/nexum/v3 v3.5.1-0.20261218065237-0803000bdab0 h1:3CViZELBkzvtgISxvaoxLzaXtjdrMEOwtKUs4xJjiVA=
+github.com/WillBeebe/nexum/v3 v3.5.1-0.20261218065237-0803000bdab0/go.mod h1:WBF1+VwuOPjmHy+Og6cBJx82S794AGS9+gN+9pARu5E=
+golang.org/x/sys v0.49.0 h1:XbzkgYJHdqh/8m2Uu0W/dQv8nktxx4BFHp1M0gROTXA=
+golang.org/x/sys v0.49.0/go.mod h1:hNLxWAXmnKAxqDtdwIYC4bM9oQPEecfsnNMuSxOs3og=

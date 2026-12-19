@@ -1,0 +1,492 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://nectere.dev/schemas/legatus-audit-publisher/agent-report-v1.json",
+  "title": "Catena Ecosystem Agent Report (agent-report/v1)",
+  "description": "Canonical single-document JSON report schema validated by catena-kit/legatus, including optional embedded signed nexum/event/v1 event chains and action-expiry / approval-digest pin records.",
+  "$comment": "In addition to structural JSON Schema checks, catena-kit/legatus enforces strict runtime ingestion invariants: regular files only (os.OpenRoot + O_NOFOLLOW/O_NONBLOCK), <= 10 MiB per file, max JSON nesting depth 32, valid UTF-8 with no unpaired UTF-16 surrogates, no duplicate object keys at any level (case-insensitive at top-level envelope keys), single JSON object with no trailing tokens, Ed25519 + X25519 verification of nexum/event/v1 envelopes (<= 16384 bytes each, <= 1024 per chain), sequential seq + genesis/SHA-256 prev_digest chaining, and explicit-clock action-expiry / inspected_digest == approved_digest evaluation (<= 256 items).",
+  "type": "object",
+  "required": [
+    "schema",
+    "project",
+    "status",
+    "summary",
+    "result"
+  ],
+  "additionalProperties": true,
+  "properties": {
+    "schema": {
+      "type": "string",
+      "const": "agent-report/v1",
+      "description": "Required schema version identifier."
+    },
+    "project": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S",
+      "description": "Non-empty ecosystem project identifier (e.g. 'nexum', 'speculum', 'portus', 'vestigium', 'legatus', 'nectere')."
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "ok",
+        "attention",
+        "error"
+      ],
+      "description": "Overall outcome health state of the report."
+    },
+    "summary": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S",
+      "description": "Concise non-empty human-readable summary of the outcome."
+    },
+    "result": {
+      "type": "object",
+      "description": "Structured evidence JSON object. Arbitrary domain fields are permitted alongside optional Legatus-inspected event_chain, events, action_expiry, action_expiries, actions, and top-level expiry/pin keys.",
+      "additionalProperties": true,
+      "properties": {
+        "event_chain": {
+          "$ref": "#/$defs/eventChainContainer",
+          "description": "Optional signed nexum/event/v1 event chain (bare envelope array or pinned container object)."
+        },
+        "events": {
+          "type": "array",
+          "description": "Optional array of domain events; when any element declares schema='nexum/event/v1', Legatus inspects and cryptographically verifies the entire array as a signed event chain.",
+          "items": {
+            "oneOf": [
+              {
+                "$ref": "#/$defs/eventEnvelope"
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "schema": {
+                    "not": {
+                      "const": "nexum/event/v1"
+                    }
+                  }
+                }
+              }
+            ]
+          }
+        },
+        "action_expiry": {
+          "description": "Optional single action-expiry/digest-pin object or array of objects inspected by Legatus.",
+          "oneOf": [
+            {
+              "$ref": "#/$defs/actionExpiryEntry"
+            },
+            {
+              "type": "array",
+              "maxItems": 256,
+              "items": {
+                "$ref": "#/$defs/actionExpiryEntry"
+              }
+            }
+          ]
+        },
+        "action_expiries": {
+          "type": "array",
+          "maxItems": 256,
+          "description": "Optional array of action-expiry/digest-pin objects inspected by Legatus.",
+          "items": {
+            "$ref": "#/$defs/actionExpiryEntry"
+          }
+        },
+        "actions": {
+          "type": "array",
+          "description": "Optional array of action records; entries containing any expiry or digest-pin key are evaluated by Legatus.",
+          "items": {
+            "type": "object",
+            "additionalProperties": true,
+            "properties": {
+              "action_id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "action": {
+                "type": "string",
+                "minLength": 1
+              },
+              "task_id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "name": {
+                "type": "string",
+                "minLength": 1
+              },
+              "expires_at": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "expires_at_unix_ms": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "expires_at_height": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "current_height": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "inspected_digest": {
+                "$ref": "#/$defs/hex64"
+              },
+              "approved_digest": {
+                "$ref": "#/$defs/hex64"
+              },
+              "current_digest": {
+                "$ref": "#/$defs/hex64"
+              }
+            }
+          }
+        },
+        "expires_at": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Optional top-level RFC3339 action expiry timestamp."
+        },
+        "expires_at_unix_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Optional top-level positive Unix millisecond action expiry timestamp."
+        },
+        "expires_at_height": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Optional top-level positive logical expiry height."
+        },
+        "current_height": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Optional non-negative current logical height paired with expires_at_height."
+        },
+        "inspected_digest": {
+          "$ref": "#/$defs/hex64",
+          "description": "Optional 64-char lowercase hex SHA-256 digest observed at inspection time."
+        },
+        "approved_digest": {
+          "$ref": "#/$defs/hex64",
+          "description": "Optional 64-char lowercase hex SHA-256 digest observed at approval time (must equal inspected_digest)."
+        },
+        "current_digest": {
+          "$ref": "#/$defs/hex64",
+          "description": "Optional fallback alias for approved_digest when approved_digest is omitted."
+        }
+      }
+    }
+  },
+  "$defs": {
+    "hex64": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "64-character lowercase hexadecimal SHA-256 digest."
+    },
+    "eventToken": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 96,
+      "pattern": "^[a-z0-9][a-z0-9_.:/-]{0,95}$",
+      "description": "Normalized nexum/event/v1 identifier token (1..96 ASCII chars starting with [a-z0-9])."
+    },
+    "base64Key32": {
+      "type": "string",
+      "minLength": 43,
+      "maxLength": 44,
+      "pattern": "^[A-Za-z0-9+/]{43}=?$",
+      "description": "Standard base64-encoded 32-byte Ed25519 or X25519 public key."
+    },
+    "base64Sig64": {
+      "type": "string",
+      "minLength": 86,
+      "maxLength": 88,
+      "pattern": "^[A-Za-z0-9+/]{86}={0,2}$",
+      "description": "Standard base64-encoded 64-byte Ed25519 signature."
+    },
+    "eventPublicIdentity": {
+      "type": "object",
+      "description": "Matches nexum/v3/nex.Public wire format (Ed25519 signing_key + non-low-order X25519 encryption_key).",
+      "required": [
+        "signing_key",
+        "encryption_key"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "signing_key": {
+          "$ref": "#/$defs/base64Key32"
+        },
+        "encryption_key": {
+          "$ref": "#/$defs/base64Key32"
+        }
+      }
+    },
+    "eventRecord": {
+      "type": "object",
+      "description": "Matches frozen nexum/v3/event.Record wire schema.",
+      "required": [
+        "component",
+        "kind",
+        "action",
+        "observed_at_unix_ms"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "attrs": {
+          "type": "object",
+          "maxProperties": 16,
+          "propertyNames": {
+            "$ref": "#/$defs/eventToken"
+          },
+          "additionalProperties": {
+            "type": "string",
+            "maxLength": 256,
+            "pattern": "^[^\\u0000\\r\\n]*$"
+          }
+        },
+        "metrics": {
+          "type": "object",
+          "maxProperties": 16,
+          "propertyNames": {
+            "$ref": "#/$defs/eventToken"
+          },
+          "additionalProperties": {
+            "type": "integer"
+          }
+        },
+        "component": {
+          "$ref": "#/$defs/eventToken"
+        },
+        "kind": {
+          "$ref": "#/$defs/eventToken"
+        },
+        "action": {
+          "$ref": "#/$defs/eventToken"
+        },
+        "outcome": {
+          "$ref": "#/$defs/eventToken"
+        },
+        "codify_target": {
+          "$ref": "#/$defs/eventToken"
+        },
+        "subject_digest": {
+          "$ref": "#/$defs/hex64"
+        },
+        "policy_digest": {
+          "$ref": "#/$defs/hex64"
+        },
+        "prev_digest": {
+          "oneOf": [
+            {
+              "type": "string",
+              "const": "genesis"
+            },
+            {
+              "$ref": "#/$defs/hex64"
+            }
+          ]
+        },
+        "origin": {
+          "$ref": "#/$defs/eventToken"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "observed_at_unix_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "eventEnvelope": {
+      "type": "object",
+      "description": "Signed nexum/event/v1 envelope (serialized JSON <= 16384 bytes).",
+      "required": [
+        "schema",
+        "author",
+        "record",
+        "signature"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "schema": {
+          "type": "string",
+          "const": "nexum/event/v1"
+        },
+        "author": {
+          "$ref": "#/$defs/eventPublicIdentity"
+        },
+        "record": {
+          "$ref": "#/$defs/eventRecord"
+        },
+        "signature": {
+          "$ref": "#/$defs/base64Sig64"
+        }
+      }
+    },
+    "eventChainContainer": {
+      "oneOf": [
+        {
+          "type": "array",
+          "maxItems": 1024,
+          "items": {
+            "$ref": "#/$defs/eventEnvelope"
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "oneOf": [
+            {
+              "required": [
+                "events"
+              ],
+              "not": {
+                "required": [
+                  "envelopes"
+                ]
+              }
+            },
+            {
+              "required": [
+                "envelopes"
+              ],
+              "not": {
+                "required": [
+                  "events"
+                ]
+              }
+            }
+          ],
+          "properties": {
+            "schema": {
+              "type": "string",
+              "const": "nexum/event/v1"
+            },
+            "pin_author_id": {
+              "$ref": "#/$defs/hex64"
+            },
+            "author_id": {
+              "$ref": "#/$defs/hex64"
+            },
+            "expected_head": {
+              "$ref": "#/$defs/hex64"
+            },
+            "head_digest": {
+              "$ref": "#/$defs/hex64"
+            },
+            "events": {
+              "type": "array",
+              "maxItems": 1024,
+              "items": {
+                "$ref": "#/$defs/eventEnvelope"
+              }
+            },
+            "envelopes": {
+              "type": "array",
+              "maxItems": 1024,
+              "items": {
+                "$ref": "#/$defs/eventEnvelope"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "actionExpiryEntry": {
+      "type": "object",
+      "description": "Action-expiry and inspection-vs-approval digest pin entry evaluated by Legatus.",
+      "additionalProperties": true,
+      "anyOf": [
+        {
+          "required": [
+            "expires_at"
+          ]
+        },
+        {
+          "required": [
+            "expires_at_unix_ms"
+          ]
+        },
+        {
+          "required": [
+            "expires_at_height"
+          ]
+        },
+        {
+          "required": [
+            "inspected_digest"
+          ]
+        },
+        {
+          "required": [
+            "approved_digest"
+          ]
+        },
+        {
+          "required": [
+            "current_digest"
+          ]
+        }
+      ],
+      "properties": {
+        "action_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "action": {
+          "type": "string",
+          "minLength": 1
+        },
+        "task_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "expires_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "expires_at_unix_ms": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "expires_at_height": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "current_height": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "inspected_digest": {
+          "$ref": "#/$defs/hex64"
+        },
+        "approved_digest": {
+          "$ref": "#/$defs/hex64"
+        },
+        "current_digest": {
+          "$ref": "#/$defs/hex64"
+        }
+      }
+    }
+  }
+}
