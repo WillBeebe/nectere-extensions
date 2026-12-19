@@ -1,6 +1,28 @@
-# Nectere extensions
+<p align="center">
+  <strong>◈</strong>
+</p>
 
-Curated [Nectere](https://github.com/WillBeebe/nectere) extensions live here: **16 signed packages** across all four extension capabilities (`zero-token-helper`, `agent`, `skill`, and `pipeline-component`), spanning the 6 baseline packages and 10 Wave 1–4 ecosystem extensions.
+<h1 align="center">Nectere Extensions</h1>
+
+<p align="center">
+  <strong>Signed helper binaries, agent profiles, skills, and pipeline components for Nectere swarms.</strong><br />
+  <strong>16 signed packages</strong> across four extension capabilities (`zero-token-helper`, `agent`, `skill`, and `pipeline-component`), spanning 6 baseline packages and 10 Wave 1–4 ecosystem extensions.
+</p>
+
+<p align="center">
+  <a href="https://nectere.fyi/">Nectere</a> ·
+  <a href="https://catena.fyi/">Catena</a> ·
+  <a href="https://catena.fyi/engineering.html">Blueprints</a> ·
+  <a href="https://comlink.fyi/">Comlink</a> ·
+  <a href="https://nexum.fyi/">Nexum</a> ·
+  <a href="https://fari.fyi/">Fari</a> ·
+  <a href="https://github.com/WillBeebe/catena/blob/main/ROADMAP.md">Roadmap</a>
+</p>
+
+---
+
+> [!NOTE]
+> **Integration Companion** · Curated packages for [Nectere](https://github.com/WillBeebe/nectere) (`exthelper.RunCLI` NDJSON v1). Approved releases are pinned at build time; witness extensions enforce independent assignment and digest-bound task reports (`expected_report_hash`). Has not received an independent third-party audit.
 
 ## Extension Catalog
 
@@ -28,7 +50,7 @@ All helpers run on the shared Nectere NDJSON v1 runner (`exthelper.RunCLI`) with
 | `emergent-knowledge-crystallizer` | Base (`1.0.1`) | `agent` | `agents/emergent-knowledge-crystallizer/agent.md` | Strictly read-only passive epistemic curator distilling board chatter into evidence-pinned blackboard entries |
 | `mobile-accord-concierge` | Base (`1.0.1`) | `agent` | `agents/mobile-accord-concierge/agent.md` | Strictly read-only mobile human-approval and escalation concierge producing concise EscalationBridge decision cards |
 | `federated-verifier-guild` | Base (`1.0.1`) | `agent`, `verifier/witness` | `agents/federated-verifier-guild/agent.md` | Strictly read-only cross-host and cross-org independent witness and sealed Accord voter |
-| `cogitamus-initiative-bridge` | Wave 4 | `agent` | `agents/cogitamus-initiative-bridge/agent.md` | Strictly read-only Cogitamus initiative and `nex_fari` consultation bridge (non-witness) for Wave-2 `probe/v1`/6-slot copy-isolated agendas and Wave-4 pinned local Mac + Elora voice bridge audits |
+| `cogitamus-initiative-bridge` | Wave 4 | `agent` | `agents/cogitamus-initiative-bridge/agent.md` | Strictly read-only Cogitamus initiative and `nex_fari` consultation bridge (non-witness) for Wave-2 `probe/v1`/6-slot copy-isolated agendas and Wave-4 pinned local Mac + two-device voice bridge audits |
 
 ### Skills (`skill`)
 
@@ -79,3 +101,9 @@ done
 ```
 
 Approved releases are pinned by Nectere at build time. All witness extensions require independent assignment and digest-bound task reports (`expected_report_hash`).
+
+---
+
+## Part of the Catena Ecosystem
+
+[00 · Catena](https://catena.fyi/) · [01 · Comlink](https://comlink.fyi/) · [02 · Nexum](https://nexum.fyi/) · [03 · Fari / faric](https://fari.fyi/) · [04 · Nectere](https://nectere.fyi/) · [Engineering](https://catena.fyi/engineering.html) · [Roadmap](https://github.com/WillBeebe/catena/blob/main/ROADMAP.md)
