@@ -6,9 +6,9 @@ github.com/WillBeebe/concordia v0.0.0-20261213220600-37f632836c2d h1:voQ0IUJhxHu
 github.com/WillBeebe/concordia v0.0.0-20261213220600-37f632836c2d/go.mod h1:shSv0a2NPv6U9QF0Paof9zXBInGIyVn2KpnLntYFA9w=
 github.com/WillBeebe/fabrica v0.1.1-0.20261218054245-8ce383d3c4ea h1:bzYqRyCceshDSKrlBXo5zAjOjZX+4PDrw7krfI8u2lc=
 github.com/WillBeebe/fabrica v0.1.1-0.20261218054245-8ce383d3c4ea/go.mod h1:JKr+G17zHJnKh/2QgMzLgXZzB5+HQron/HIQHDCv1lY=
-github.com/WillBeebe/nectere v1.20.2 h1:VP4TYKUxCErdN1lKti19Tp9TefnU2zLc4WikzQBQP5s=
-github.com/WillBeebe/nectere v1.20.2/go.mod h1:xNAmGGbjTTgYt1BVQLec9EwfAoBxuljl7dNaTByLlys=
-github.com/WillBeebe/nexum/v3 v3.5.1-0.20261218065237-0803000bdab0 h1:3CViZELBkzvtgISxvaoxLzaXtjdrMEOwtKUs4xJjiVA=
-github.com/WillBeebe/nexum/v3 v3.5.1-0.20261218065237-0803000bdab0/go.mod h1:WBF1+VwuOPjmHy+Og6cBJx82S794AGS9+gN+9pARu5E=
+github.com/WillBeebe/nectere v1.27.0 h1:jjW3QlhXodNIb+TSHCImSb6mW97TaIc44zOjxJvYyJw=
+github.com/WillBeebe/nectere v1.27.0/go.mod h1:BZ7dJwhtEfMfRbrs4/4eWsJ+shfU5j2zikFdevHhmjk=
+github.com/WillBeebe/nexum/v3 v3.6.0 h1:BB/V8on6zhgU8Ydl480tOr+c9nAw+9yv911TAq5g+lA=
+github.com/WillBeebe/nexum/v3 v3.6.0/go.mod h1:WBF1+VwuOPjmHy+Og6cBJx82S794AGS9+gN+9pARu5E=
 golang.org/x/sys v0.49.0 h1:XbzkgYJHdqh/8m2Uu0W/dQv8nktxx4BFHp1M0gROTXA=
 golang.org/x/sys v0.49.0/go.mod h1:hNLxWAXmnKAxqDtdwIYC4bM9oQPEecfsnNMuSxOs3og=

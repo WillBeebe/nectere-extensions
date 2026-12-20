@@ -91,140 +91,156 @@ func (f *fidesTestFixture) plan(t *testing.T) nex.GoalPlan {
 	return plan
 }
 
-func (f *fidesTestFixture) handoff(t *testing.T, generation uint64, outcome nex.TaskOutcome, dissent bool) nex.TaskHandoff {
+func (f *fidesTestFixture) handoff(t *testing.T, generation uint64, outcome nex.TaskOutcome, dissent bool) nex.TaskHandoffV3 {
 	t.Helper()
 	task := f.plan(t).Revisions[0].Revision.Tasks[0]
-	grant := func(role string, a fidesTestActor, perms ...nex.ProtocolPermission) nex.RoleGrant {
-		return nex.RoleGrant{
-			ID:                 role,
-			Actor:              a.pub.ID(),
-			Label:              role,
-			Scope:              task.Scope,
-			Permissions:        perms,
-			ExpiresAtHeight:    40,
-			LimitsHash:         nex.Hash(role),
-			EvidenceObligation: nex.Hash("evidence"),
+	protocolID := nex.Hash(struct {
+		TaskID     string `json:"task_id"`
+		Generation uint64 `json:"generation"`
+		Authority  string `json:"authority"`
+		Worker     string `json:"worker"`
+		Witness    string `json:"witness"`
+		Outcome    string `json:"outcome"`
+		Dissent    bool   `json:"dissent"`
+	}{
+		TaskID: task.ID(), Generation: generation, Authority: f.owner.pub.ID(),
+		Worker: f.worker.pub.ID(), Witness: f.witness.pub.ID(), Outcome: string(outcome), Dissent: dissent,
+	})
+	quorum := func() *nex.WitnessQuorum {
+		return &nex.WitnessQuorum{RequiredM: 1, TotalN: 1, RequiredFamilies: 1}
+	}
+	var stages []nex.StageSpec
+	var transitions []nex.TransitionRule
+	if outcome == nex.TaskAccepted && dissent {
+		stages = []nex.StageSpec{
+			{
+				ID: "initial", Name: "Initial attempt", Kind: nex.StageKindWork, Entry: true,
+				AllowedWorkers: []string{f.worker.pub.ID()}, AllowedWitnesses: []string{f.witness.pub.ID()}, AllowedDeciders: []string{f.owner.pub.ID()},
+				Quorum: quorum(),
+			},
+			{
+				ID: "execute", Name: "Accepted rework", Kind: nex.StageKindWork, Terminal: true,
+				AllowedWorkers: []string{f.worker.pub.ID()}, AllowedWitnesses: []string{f.witness.pub.ID()}, AllowedDeciders: []string{f.owner.pub.ID()},
+				Quorum: quorum(),
+			},
 		}
-	}
-	spec := nex.ProtocolSpec{
-		Version:           nex.ProtocolVersionV2,
-		Nonce:             "attempt",
-		TaskID:            task.ID(),
-		Generation:        generation,
-		Purpose:           task.Purpose,
-		IntendedOutcome:   "Build",
-		Scope:             task.Scope,
-		SpecificationHash: task.SpecificationHash,
-		AcceptanceHash:    task.AcceptanceHash,
-		FailurePolicyHash: task.FailurePolicyHash,
-		Initiator:         f.owner.pub.ID(),
-		Participants:      []nex.Public{f.owner.pub, f.worker.pub, f.witness.pub},
-		WorkByHeight:      20,
-		ReturnByHeight:    40,
-		MaxEvents:         16,
-		RequiredWitnesses: []string{f.witness.pub.ID()},
-		DissentPolicy:     "record",
-		Roles: []nex.RoleGrant{
-			grant("owner", f.owner, nex.PermitCommit, nex.PermitDecide, nex.PermitReturn),
-			grant("worker", f.worker, nex.PermitWork, nex.PermitReturn),
-			grant("witness", f.witness, nex.PermitReview),
-		},
-		Return: nex.ReturnRequirements{
-			SuccessArtifacts:   task.Outputs,
-			FailureArtifacts:   task.FailureOutputs,
-			AllowedDisposition: []string{nex.DispositionContinue, nex.DispositionRetry},
-		},
-	}
-	p, err := nex.NewProtocol(spec)
-	check(t, err == nil, "nex.NewProtocol: %v", err)
-	apply := func(a fidesTestActor, cmd nex.ProtocolCommand) {
-		t.Helper()
-		_, aerr := p.Apply(cmd, nex.Sign(a.key, "protocol", cmd), cmd.Height)
-		check(t, aerr == nil, "apply %s: %v", cmd.Action, aerr)
-	}
-	for i, a := range []fidesTestActor{f.owner, f.worker, f.witness} {
-		apply(a, p.Prepare(a.pub.ID(), "", "", "admit", fmt.Sprintf("admit-%d", i), uint64(i+1)))
-	}
-	apply(f.owner, p.Prepare(f.owner.pub.ID(), "owner", task.Scope, "commit", "commit", 4))
-	ref := nex.ArtifactRef{Digest: nex.Hash("data"), Size: 6, MediaType: "text/plain"}
-	if outcome != nex.TaskIncomplete || dissent {
-		cmd := p.Prepare(f.worker.pub.ID(), "worker", task.Scope, "report", "report", 5)
-		cmd.Report = &nex.WorkReport{
-			Outcome:     nex.WorkCompleted,
-			Stage:       "work",
-			ReasonHash:  nex.Hash("done"),
-			Evidence:    []string{ref.Digest},
-			Attestation: &nex.ExecutionAttestation{ProviderFamily: "anthropic"},
-			Manifest:    &nex.EvidenceManifest{MethodHash: nex.Hash("method"), Outputs: []nex.NamedArtifact{{Name: "build", Ref: ref}}},
-		}
-		apply(f.worker, cmd)
-		cmd = p.Prepare(f.witness.pub.ID(), "witness", task.Scope, "review", "review", 6)
-		cmd.Review = &nex.WitnessReview{
-			ReportHash:     nex.Hash(p.View().Report),
-			AssessmentHash: nex.Hash("assessment"),
-			Dissent:        dissent,
-			Attestation:    &nex.ExecutionAttestation{ProviderFamily: f.witnessFamily},
-		}
-		apply(f.witness, cmd)
-	}
-	var artifacts []nex.TaskArtifact
-	if outcome == nex.TaskIncomplete {
-		cmd := p.Prepare(f.owner.pub.ID(), "owner", task.Scope, "incomplete", "close", spec.ReturnByHeight)
-		cmd.Incomplete = &nex.IncompleteReturn{ReasonHash: nex.Hash("deadline")}
-		apply(f.owner, cmd)
+		transitions = []nex.TransitionRule{{From: "initial", To: "execute", Condition: nex.TransitionOnRejected, Label: "rework"}}
 	} else {
-		resolution, disposition, slot := "accept", nex.DispositionContinue, "build"
+		stages = []nex.StageSpec{
+			{
+				ID: "execute", Name: "Execute work", Kind: nex.StageKindWork, Entry: true, Terminal: true,
+				AllowedWorkers: []string{f.worker.pub.ID()}, AllowedWitnesses: []string{f.witness.pub.ID()}, AllowedDeciders: []string{f.owner.pub.ID()},
+				Quorum: quorum(),
+			},
+		}
+	}
+	spec := nex.ProtocolSpecV3{
+		Version:      nex.ProtocolVersionV3,
+		ProtocolID:   protocolID,
+		Nonce:        fmt.Sprintf("attempt-%d", generation),
+		Purpose:      task.Purpose,
+		Participants: []nex.Public{f.owner.pub, f.worker.pub, f.witness.pub},
+		Stages:       stages,
+		Transitions:  transitions,
+		ReviewPolicy: nex.GradedReviewPolicy{BlockOnCritical: true, MaxAllowedMajor: 0, MinAverageScore: 0.75},
+	}
+	specDigest, err := spec.Digest()
+	check(t, err == nil, "spec.Digest: %v", err)
+
+	runStage := func(stageID string, approve bool, submittedAt int64) (nex.StageExecution, string) {
+		t.Helper()
+		report, rerr := nex.SignStageReport(f.worker.key, nex.StageReport{
+			ProtocolID: protocolID, SpecDigest: specDigest, StageID: stageID, WorkerID: f.worker.pub.ID(),
+			ModelFamily: "anthropic", Digest: nex.Hash("payload/" + stageID + "/" + fmt.Sprint(generation)),
+			Summary: "sample build", SubmittedAt: submittedAt,
+		})
+		check(t, rerr == nil, "SignStageReport: %v", rerr)
+		challenge, cerr := nex.ComputeReviewChallengeDigest(spec, stageID, report.Digest)
+		check(t, cerr == nil, "ComputeReviewChallengeDigest: %v", cerr)
+		sev, score, status := nex.SeverityAdvisory, 0.95, nex.QuorumAccepted
+		if !approve {
+			sev, score, status = nex.SeverityBlocking, 0.15, nex.QuorumRejected
+		}
+		rev, verr := nex.SignGradedReview(f.witness.key, nex.GradedReview{
+			ProtocolID: protocolID, StageID: stageID, TargetDigest: report.Digest, ReviewerID: f.witness.pub.ID(),
+			ModelFamily: f.witnessFamily, Severity: sev, Approve: approve, Score: score,
+			Assessment: "sample review", ChallengeDigest: challenge,
+		})
+		check(t, verr == nil, "SignGradedReview: %v", verr)
+		return nex.StageExecution{StageID: stageID, Report: &report, Reviews: []nex.GradedReview{rev}, Status: status}, report.Digest
+	}
+
+	transcript := nex.ProtocolV3Transcript{ProtocolID: protocolID}
+	selectedStage, selectedReportDigest := "", ""
+	if outcome == nex.TaskAccepted && dissent {
+		st1, _ := runStage("initial", false, 1700000010)
+		tr, terr := nex.SignStageTransition(f.owner.key, nex.StageTransitionRecord{
+			ProtocolID: protocolID, SpecDigest: specDigest, FromStage: "initial", ToStage: "execute",
+			Condition: nex.TransitionOnRejected, DeciderID: f.owner.pub.ID(), Timestamp: 1700000015,
+		})
+		check(t, terr == nil, "SignStageTransition: %v", terr)
+		st2, rep2Digest := runStage("execute", true, 1700000020)
+		transcript.Stages = []nex.StageExecution{st1, st2}
+		transcript.Transitions = []nex.StageTransitionRecord{tr}
+		selectedStage, selectedReportDigest = "execute", rep2Digest
+	} else if outcome != nex.TaskIncomplete || dissent {
+		approve := !dissent
+		st, repDigest := runStage("execute", approve, 1700000010)
+		transcript.Stages = []nex.StageExecution{st}
+		selectedStage, selectedReportDigest = "execute", repDigest
+	}
+	trDigest, err := nex.ComputeProtocolV3TranscriptDigest(spec, transcript)
+	check(t, err == nil, "ComputeProtocolV3TranscriptDigest: %v", err)
+
+	claim, err := nex.SignTaskClaimV3(f.owner.key, nex.TaskClaimV3{
+		GoalID: task.GoalID, TaskID: task.ID(), AuthorityID: f.owner.pub.ID(), WorkerID: f.worker.pub.ID(),
+		RequestID: fmt.Sprintf("claim-%d", generation), ProtocolID: protocolID, SpecDigest: specDigest,
+		ExpectedGeneration: generation - 1, Generation: generation, LeaseUntilHeight: 41,
+	})
+	check(t, err == nil, "SignTaskClaimV3: %v", err)
+
+	ref := nex.ArtifactRef{Digest: nex.Hash("data"), Size: 6, MediaType: "text/plain"}
+	tb := nex.TaskTerminalBindingV3{
+		GoalID: task.GoalID, TaskID: task.ID(), AuthorityID: f.owner.pub.ID(), WorkerID: f.worker.pub.ID(),
+		ProtocolID: protocolID, SpecDigest: specDigest, TranscriptDigest: trDigest,
+		Generation: generation, FinalizedAtHeight: 8, SelectedStageID: selectedStage, SelectedReportDigest: selectedReportDigest,
+		Outcome: outcome, ReasonHash: nex.Hash(string(outcome)),
+	}
+	if outcome == nex.TaskIncomplete {
+		tb.FinalizedAtHeight = 40
+		tb.ProtocolPhase = "incomplete"
+		tb.ResolutionOutcome = "incomplete"
+		if dissent {
+			tb.WorkOutcome = nex.WorkAttempted
+		} else {
+			tb.WorkOutcome = nex.WorkUnreported
+		}
+	} else {
+		slot, resolution, workOut, disp := "build", "accept", nex.WorkCompleted, nex.DispositionContinue
 		if outcome == nex.TaskRejected {
-			resolution, disposition, slot = "reject", nex.DispositionRetry, "partial"
+			slot, resolution, workOut, disp = "partial", "reject", nex.WorkRejected, nex.DispositionRetry
 		}
-		cmd := p.Prepare(f.owner.pub.ID(), "owner", task.Scope, "resolve", "resolve", 7)
-		cmd.Resolution = &nex.Resolution{ReportHash: nex.Hash(p.View().Report), Outcome: resolution, ReasonHash: nex.Hash(resolution)}
-		apply(f.owner, cmd)
-		view := p.View()
-		cmd = p.Prepare(f.worker.pub.ID(), "worker", task.Scope, "return", "return", 8)
-		cmd.Return = &nex.ReturnManifest{
-			ResolutionHash:  nex.Hash(view.Resolution),
-			ReviewsHash:     nex.Hash(view.Reviews),
-			Evidence:        []string{ref.Digest},
-			Uncertainty:     "Sample only",
-			SafeAssumptions: []string{"For testing"},
-			Disposition:     disposition,
-			Artifacts:       []nex.ReturnArtifact{{ID: slot, Commitment: ref.Digest, ReuseRestrictions: "Local only"}},
-		}
-		apply(f.worker, cmd)
-		artifacts = []nex.TaskArtifact{{Slot: slot, Digest: ref.Digest}}
+		tb.ProtocolPhase = "complete"
+		tb.ResolutionOutcome = resolution
+		tb.WorkOutcome = workOut
+		tb.Disposition = disp
+		tb.Manifest = &nex.EvidenceManifest{MethodHash: nex.Hash("method"), Outputs: []nex.NamedArtifact{{Name: slot, Ref: ref}}}
+		tb.Artifacts = []nex.TaskArtifact{{Slot: slot, Digest: ref.Digest}}
 	}
-	claim := nex.ClaimRequest{
-		GoalID:             task.GoalID,
-		TaskID:             task.ID(),
-		WorkerID:           f.worker.pub.ID(),
-		RequestID:          fmt.Sprintf("claim-%d", generation),
-		ProtocolID:         p.View().ID,
-		ExpectedGeneration: generation - 1,
-		LeaseUntilHeight:   41,
-	}
-	lease := nex.TaskLease{
-		GoalID:           claim.GoalID,
-		TaskID:           claim.TaskID,
-		WorkerID:         claim.WorkerID,
-		RequestID:        claim.RequestID,
-		ProtocolID:       claim.ProtocolID,
-		Generation:       generation,
-		LeaseUntilHeight: claim.LeaseUntilHeight,
-	}
-	h := nex.TaskHandoff{
-		Task:           task,
-		Claim:          claim,
-		ClaimSignature: nex.Sign(f.owner.key, nex.ClaimSignatureDomain, claim),
-		Protocol:       p.Bundle(),
-		Result:         nex.TaskResult{Lease: lease, Head: p.View().Head, Outcome: outcome, Artifacts: artifacts},
-	}
-	_, verr := nex.VerifyTaskHandoff(h, task.ID(), nex.Hash(h.Result))
-	check(t, verr == nil, "verify handoff: %v", verr)
+	terminal, err := nex.SignTaskTerminalBindingV3(f.owner.key, tb)
+	check(t, err == nil, "SignTaskTerminalBindingV3: %v", err)
+
+	h, err := nex.BuildTaskHandoffV3(task, claim, spec, transcript, terminal, nil, nex.TrustedSoDContextV3{})
+	check(t, err == nil, "BuildTaskHandoffV3: %v", err)
+	_, _, verr := nex.VerifyTaskHandoffV3(h, nex.TaskHandoffV3Pins{
+		ExpectedTaskID:     task.ID(),
+		ExpectedResultHash: nex.Hash(h.Result),
+	})
+	check(t, verr == nil, "verify handoff v3: %v", verr)
 	return h
 }
 
-func fidesTestAppeal(t *testing.T, h nex.TaskHandoff, verdict string) (nex.AppealCase, nex.AppealProof, string) {
+func fidesTestAppeal(t *testing.T, h nex.TaskHandoffV3, verdict string) (nex.AppealCase, nex.AppealProof, string) {
 	t.Helper()
 	minority := nex.AppealUphold
 	if verdict == minority {
@@ -233,14 +249,14 @@ func fidesTestAppeal(t *testing.T, h nex.TaskHandoff, verdict string) (nex.Appea
 	votes := []string{verdict, verdict, minority}
 	resolver := fidesNewActor(t)
 	c := nex.AppealCase{
-		Nonce:           "case",
-		Dispute:         "Confidential dispute details",
-		TaskID:          h.Task.ID(),
-		ResultHash:      nex.Hash(h.Result),
-		Resolver:        resolver.pub,
-		Rules:           nex.AppealRules{Quorum: uint64(len(votes))},
-		VoteByHeight:    10,
-		ResolveByHeight: 20,
+		Nonce:       "case",
+		Dispute:     "Confidential dispute details",
+		TaskID:      h.Task.ID(),
+		ResultHash:  nex.Hash(h.Result),
+		Resolver:    resolver.pub,
+		Rules:       nex.AppealRules{Quorum: uint64(len(votes))},
+		VoteCloseAt: 10,
+		ResolveByAt: 20,
 	}
 	panel := make([]fidesTestActor, len(votes))
 	for i := range panel {
@@ -249,30 +265,22 @@ func fidesTestAppeal(t *testing.T, h nex.TaskHandoff, verdict string) (nex.Appea
 	}
 	spec, err := nex.BuildAppealAccordSpec(c, h)
 	check(t, err == nil, "BuildAppealAccordSpec: %v", err)
-	a, err := nex.NewAccord(spec)
-	check(t, err == nil, "NewAccord: %v", err)
-	apply := func(signer fidesTestActor, cmd nex.AccordCommand) {
-		t.Helper()
-		sig, serr := nex.SignAccordCommand(signer.key, cmd)
-		check(t, serr == nil, "SignAccordCommand: %v", serr)
-		_, aerr := a.Apply(cmd, sig, cmd.Height)
-		check(t, aerr == nil, "accord apply %s: %v", cmd.Action, aerr)
-	}
-	cmd := a.Prepare(c.Resolver.ID(), nex.AppealResolverGrant, spec.Scope, "attest", "attest", 1)
-	cmd.Attest = &nex.AttestPayload{EvidenceID: nex.AppealHandoffEvidence, Handoff: &h}
-	apply(resolver, cmd)
+	a, err := nex.NewPublicAccordV3(spec)
+	check(t, err == nil, "NewPublicAccordV3: %v", err)
+	_, aerr := a.AttestEvidence(resolver.key, nex.AttestPayload{EvidenceID: nex.AppealHandoffEvidence, HandoffV3: &h}, 1)
+	check(t, aerr == nil, "AttestEvidence: %v", aerr)
 	reasons := make(map[string]string, len(votes))
 	for i, vote := range votes {
 		id := panel[i].pub.ID()
 		reasons[id] = "Secret rationale for " + vote
-		cmd = a.Prepare(id, "appeal-voter-"+id, spec.Scope, "vote", fmt.Sprintf("vote-%d", i), uint64(i+2))
-		cmd.Vote = &nex.VotePayload{OptionID: vote, Position: nex.BallotApprove, RationaleHash: nex.AppealRationaleHash(reasons[id])}
-		apply(panel[i], cmd)
+		ballot, berr := nex.SignPublicAccordV3Ballot(panel[i].key, spec, a.ProposalStateDigest(), 1, map[string]nex.BallotPosition{vote: nex.BallotApprove}, nex.AppealRationaleHash(reasons[id]), int64(i+2))
+		check(t, berr == nil, "SignPublicAccordV3Ballot: %v", berr)
+		check(t, a.CastBallot(ballot) == nil, "CastBallot")
 	}
-	cmd = a.Prepare(c.Resolver.ID(), nex.AppealResolverGrant, spec.Scope, "resolve", "close", c.VoteByHeight)
-	cmd.Resolve = &nex.ResolvePayload{ReasonHash: nex.Hash("decided")}
-	apply(resolver, cmd)
-	return c, nex.AppealProof{Accord: a.Bundle(), Rationales: reasons}, a.View().Head
+	_, rerr := a.Resolve(resolver.key, nex.Hash("decided"), c.VoteCloseAt)
+	check(t, rerr == nil, "Resolve: %v", rerr)
+	bundle := a.Bundle()
+	return c, nex.AppealProof{Accord: bundle, Rationales: reasons}, bundle.Outcome.Head
 }
 
 func fidesTestBinding(t *testing.T, principal, worker fidesTestActor, goalID string) fides.IdentityBinding {
@@ -284,7 +292,7 @@ func fidesTestBinding(t *testing.T, principal, worker fidesTestActor, goalID str
 	return b
 }
 
-func fidesMakeBatch(handoffs ...nex.TaskHandoff) (fides.Pins, fides.Receipts) {
+func fidesMakeBatch(handoffs ...nex.TaskHandoffV3) (fides.Pins, fides.Receipts) {
 	pins := fides.Pins{SubjectID: handoffs[0].Claim.WorkerID}
 	for _, h := range handoffs {
 		pins.Handoffs = append(pins.Handoffs, fides.HandoffPin{TaskID: h.Task.ID(), ResultHash: nex.Hash(h.Result)})
@@ -780,6 +788,31 @@ func TestFidesGate_FailClosedNegativeFixtures(t *testing.T) {
 			}),
 		})
 		check(t, err != nil && resp.Action == "reject", "inflated expected_standing must reject: resp=%+v err=%v", resp, err)
+
+		// Tampered V3 handoff review (or retired V2 handoff JSON) must fail closed without mutating h1.
+		tampered := h1
+		tampered.Transcript.Stages = slices.Clone(h1.Transcript.Stages)
+		tampered.Transcript.Stages[0].Reviews = slices.Clone(h1.Transcript.Stages[0].Reviews)
+		tampered.Transcript.Stages[0].Reviews[0].Approve = false
+		_, badV3Recs := fidesMakeBatch(tampered)
+		resp, err = eng.HandleTurn(context.Background(), nil, exthelper.ExecAuthEnvelope{WorkspaceRoot: pinRoot}, exthelper.TurnRequest{
+			Payload: mustJSON(t, FidesGatePayload{
+				Action:   "evaluate",
+				PinPath:  "pins/valid.json",
+				Receipts: fidesReceiptsWireJSON(t, badV3Recs),
+			}),
+		})
+		check(t, err != nil && resp.Action == "reject" && resp.Data.(FidesGateResult).Standing == nil, "tampered V3 review must reject: resp=%+v err=%v", resp, err)
+
+		legacyV2Handoff := []byte(`{"handoffs":[{"Task":{},"Claim":{},"ClaimSignature":"AA==","Protocol":{},"Result":{}}]}`)
+		resp, err = eng.HandleTurn(context.Background(), nil, exthelper.ExecAuthEnvelope{WorkspaceRoot: pinRoot}, exthelper.TurnRequest{
+			Payload: mustJSON(t, FidesGatePayload{
+				Action:   "evaluate",
+				PinPath:  "pins/valid.json",
+				Receipts: json.RawMessage(legacyV2Handoff),
+			}),
+		})
+		check(t, err != nil && resp.Action == "reject" && resp.Data.(FidesGateResult).Standing == nil, "retired V2 handoff JSON must fail closed: resp=%+v err=%v", resp, err)
 	})
 
 	// 4. Policy threshold rejections (insufficient coverage/standing).

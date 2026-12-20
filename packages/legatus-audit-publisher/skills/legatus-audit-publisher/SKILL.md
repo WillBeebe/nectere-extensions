@@ -157,7 +157,7 @@ Record the output HTML SHA-256, self-report SHA-256, `fleet_status`
    certifying action-expiry windows for audit archives.
 4. **Never treat Legatus as an authorization authority:** Legatus is a strictly
    read-only offline auditor. A green dashboard never approves a permission
-   prompt, settles an Accord, or substitutes for full Nexum `VerifyTaskHandoff`
+   prompt, settles an Accord, or substitutes for full Nexum `VerifyTaskHandoffV3`
    and independent witness quorum checks.
 5. **Never relax CSP or splice HTML manually:** Never strip or edit the
    generated `<meta http-equiv="Content-Security-Policy">` tag, add external

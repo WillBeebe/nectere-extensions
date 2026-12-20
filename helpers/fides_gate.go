@@ -84,7 +84,7 @@ func (p FidesStandingPolicy) Validate() error {
 
 // FidesReceiptsWire is the strict JSON wire representation of untrusted fides.Receipts.
 type FidesReceiptsWire struct {
-	Handoffs    []nex.TaskHandoff              `json:"handoffs"`
+	Handoffs    []nex.TaskHandoffV3            `json:"handoffs"`
 	Appeals     []nex.AppealProof              `json:"appeals,omitempty"`
 	Plan        *nex.GoalPlan                  `json:"plan,omitempty"`
 	Bindings    []fides.IdentityBinding        `json:"bindings,omitempty"`
@@ -1053,7 +1053,7 @@ func fidesDecodeStrictEnvelope(data []byte, dst any) error {
 // unknown fields, excess nesting, and trailing JSON before typed decoding.
 // requireLowerKeys enforces exact lowercase keys on all JSON objects (used for
 // fides.Pins, fides.Standing, fides.Publication) while allowing Go's PascalCase
-// field names inside nex.TaskHandoff / nex.GoalPlan receipts.
+// field names inside nex.TaskHandoffV3 / nex.GoalPlan receipts.
 func fidesStrictDecode(data []byte, dst any, requireLowerKeys bool) error {
 	if !utf8.Valid(data) {
 		return errors.New("invalid UTF-8")
@@ -1108,7 +1108,7 @@ func fidesValidateJSONValue(dec *json.Decoder, tok json.Token, depth int, requir
 			}
 			childLower := requireLowerKeys
 			if outerEnvelope && depth == 0 && key == "receipts" {
-				// nex.TaskHandoff and nex.GoalPlan serialize PascalCase fields;
+				// nex.TaskHandoffV3 / nex.GoalPlan include PascalCase fields (e.g. GoalPlan);
 				// still enforce UTF-8, depth<=64, and case-insensitive key uniqueness.
 				childLower = false
 			}
