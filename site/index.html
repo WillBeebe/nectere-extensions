@@ -1,0 +1,525 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#d3d4cd" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#151c1f" media="(prefers-color-scheme: dark)">
+<title>Nectere Extensions — The instrument case · 16 signed swarm packages</title>
+<meta name="description" content="Does this file exist? You could ask a model. Or you could check. 16 signed packages for Nectere swarms across zero-token helpers, specialist agents, skills, and pipeline components.">
+<link rel="canonical" href="https://catena.fyi/extensions/">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://catena.fyi/extensions/">
+<meta property="og:title" content="Nectere Extensions — The instrument case">
+<meta property="og:description" content="Does this file exist? You could ask a model. Or you could check. 16 signed packages over exthelper.RunCLI NDJSON v1 with scoped execauth tokens.">
+<meta property="og:image" content="https://catena.fyi/extensions/preview.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Nectere Extensions — The instrument case">
+<meta name="twitter:description" content="16 signed zero-token helpers, specialist agents, skills, and pipeline components for Nectere swarms.">
+<meta name="twitter:image" content="https://catena.fyi/extensions/preview.png">
+<link rel="icon" type="image/svg+xml" href="./favicon.svg">
+<link rel="icon" href="./favicon.ico" sizes="any">
+<link rel="icon" type="image/png" href="./favicon.png" sizes="128x128">
+<link rel="stylesheet" href="./identity.css">
+<script src="./site.js" defer></script>
+<script src="./identity.js" defer></script>
+</head>
+<body data-world="nectere-extensions">
+<a class="nx-skip" href="#main">Skip to content</a>
+
+<div class="nx-rail">
+  <nav class="nx-wrap nx-rail-in" aria-label="Catena 1.0 ecosystem">
+    <div class="nx-rail-links">
+      <a class="is-home" href="https://catena.fyi/">00 Catena 1.0</a>
+      <a href="https://comlink.fyi/">01 Comlink</a>
+      <a href="https://nexum.fyi/">02 Nexum</a>
+      <a href="https://fari.fyi/">03 Fari</a>
+      <a href="https://nectere.fyi/">04 Nectere</a>
+      <a href="https://catena.fyi/conspectus/">16 Conspectus</a>
+      <a href="https://fides.fyi/">18 Fides</a>
+      <a href="https://catena.fyi/engineering.html">Engineering</a>
+      <a href="https://catena.fyi/atlas.html#atlas-identities">Atlas (19)</a>
+      <a href="https://github.com/WillBeebe/nectere-extensions">GitHub &nearr;</a>
+    </div>
+    <button type="button" class="nx-toggle" data-theme-toggle aria-pressed="false">Dark mode</button>
+  </nav>
+</div>
+
+<header class="nx-header">
+  <div class="nx-wrap nx-header-in">
+    <a class="nx-brand" href="#main" aria-label="Nectere Extensions home">
+      <img src="./logo.svg" width="34" height="34" alt="" aria-hidden="true">
+      <span>nectere-extensions</span>
+      <span class="nx-badge">17 · 16 PACKAGES</span>
+    </a>
+    <nav class="nx-nav" aria-label="Nectere Extensions sections">
+      <a href="#catalog">16 Packages</a>
+      <a href="#protocol">NDJSON v1 &amp; Authority</a>
+      <a href="#build">Build &amp; Sign</a>
+    </nav>
+    <div class="nx-brief-wrap">
+      <span id="cid-ext-copy-status" class="nx-status" role="status" aria-live="polite"></span>
+      <a class="cid-btn" data-brief href="./agents.md">Copy setup brief</a>
+    </div>
+  </div>
+</header>
+
+<textarea id="agent-instructions" class="nx-brief-field" hidden readonly aria-label="Nectere Extensions setup brief"># Try Nectere Extensions locally
+
+16 signed packages across four capabilities (zero-token-helper, agent, skill, pipeline-component) for Nectere swarms.
+
+- Source: https://github.com/WillBeebe/nectere-extensions
+- Website: https://catena.fyi/extensions/
+- Host runtime: https://nectere.fyi/
+
+## Test &amp; vet (Go 1.26)
+
+git clone https://github.com/WillBeebe/nectere-extensions.git
+cd nectere-extensions
+gofmt -l .
+go vet ./...
+go test -race -count=1 ./...
+
+## Build all 16 unsigned package directories
+
+./build.sh /absolute/empty/output
+./build.sh /absolute/empty/output --profiles-only
+
+## Sign &amp; verify on maintainer workstation
+
+nectere-ext publish --registry /path/to/snapshot --sequence 1 --key /path/to/private-key /absolute/empty/output/*
+nectere-ext verify --registry /path/to/snapshot</textarea>
+
+<main id="main" tabindex="-1">
+  <section class="cid-hero" aria-labelledby="cid-ext-title">
+    <div class="cid-hero-in">
+      <div>
+        <div class="cid-eyebrow">
+          <span class="cid-pill">17 · ex·ten·si·ō·nēs (reach)</span>
+          <span>Companion · The instrument case</span>
+        </div>
+        <h1 id="cid-ext-title" class="cid-title" tabindex="-1">The instrument case</h1>
+        <p class="cid-headline">Does this file exist? You could ask a model. Or you could check.</p>
+        <div class="cid-lead">
+          <p>Pick the gate witness for a file check. Pick the reproduction witness for a pair of builds. Pick the checkpoint witness for a workspace handoff.</p>
+          <p>These helpers run without spending model tokens. They get scoped authority for the job. The host keeps its signing key.</p>
+        </div>
+        <p class="cid-turn">Start with the question you need answered, lift just the keyed helper, and leave the host signing key behind.</p>
+        <div class="nx-hero-links">
+          <a class="cid-btn cid-btn-strong" href="#catalog">Open all 16 packages &darr;</a>
+          <a class="cid-btn" href="#protocol">NDJSON v1 trust model</a>
+          <a class="cid-btn" href="#build">Build &amp; sign CLI</a>
+        </div>
+      </div>
+
+      <div class="cid-stage-card">
+        <div class="cid-stage-head">
+          <h2>Pick the right tool</h2>
+          <span class="cid-mono" style="font-size:12px;color:var(--cid-link)">KEYED HELPERS · ZERO TOKENS</span>
+        </div>
+        <p class="cid-stage-help">Choose a question, not a package name. Lift just the helper that answers it, leaving the host signing key behind.</p>
+        <div data-cid-mount="nectere-extensions"></div>
+        <noscript>
+          <div class="cid-noscript"><strong>Nectere Extensions — The instrument case:</strong> Pick the right tool. Choose a question, not a package name. Lift just the helper that answers it, leaving the host signing key behind. Start with the question you need answered, lift just the keyed helper, and leave the host signing key behind.</div>
+        </noscript>
+        <div class="cid-device-row">
+          <div class="cid-device-mark" data-cid-device="nectere-extensions"></div>
+          <div class="cid-device-meta"><strong>Keyed tools</strong> · Three fitted cartridges for deterministic checks. Selecting a slot above highlights its package in the catalog below.</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="catalog" class="nx-section" aria-labelledby="cid-ext-cat-hd">
+    <div class="nx-wrap">
+      <p class="nx-kicker">FILTERABLE EXTENSION CATALOG · 6 BASELINE + 10 WAVE 1–4</p>
+      <h2 id="cid-ext-cat-hd" class="nx-h2">All 16 signed packages across four capabilities.</h2>
+      <p class="nx-sub">
+        Filter by capability class, release wave, or keyword. Ten executable zero-token helpers run over <code>exthelper.RunCLI</code> NDJSON v1 alongside four strictly read-only specialist agent profiles, one skill, and one reusable pipeline component.
+      </p>
+
+      <div class="nx-toolbar">
+        <div class="nx-toolbar-top">
+          <input id="cid-ext-search" class="nx-search" type="search" placeholder="Filter by package, binary, protocol, wave, or scope..." aria-label="Filter 16 Nectere Extensions packages">
+          <span id="cid-ext-count" class="nx-count" aria-live="polite">Showing 16 of 16 signed packages</span>
+          <button type="button" class="cid-btn" data-ext-reset="true">Reset filters</button>
+        </div>
+
+        <div class="nx-filter-row" role="group" aria-label="Filter by capability">
+          <span class="nx-filter-lbl">Capability</span>
+          <button type="button" class="cid-btn" data-filter-cap="all" aria-pressed="true">All (16)</button>
+          <button type="button" class="cid-btn" data-filter-cap="zero-token-helper" aria-pressed="false">Zero-Token Helpers (10)</button>
+          <button type="button" class="cid-btn" data-filter-cap="agent" aria-pressed="false">Agents (4)</button>
+          <button type="button" class="cid-btn" data-filter-cap="skill" aria-pressed="false">Skills (1)</button>
+          <button type="button" class="cid-btn" data-filter-cap="pipeline-component" aria-pressed="false">Pipeline Components (1)</button>
+        </div>
+
+        <div class="nx-filter-row" role="group" aria-label="Filter by wave">
+          <span class="nx-filter-lbl">Wave</span>
+          <button type="button" class="cid-btn" data-filter-wave="all" aria-pressed="true">All Waves</button>
+          <button type="button" class="cid-btn" data-filter-wave="Base" aria-pressed="false">Base (6)</button>
+          <button type="button" class="cid-btn" data-filter-wave="Wave 1" aria-pressed="false">Wave 1 (3)</button>
+          <button type="button" class="cid-btn" data-filter-wave="Wave 2" aria-pressed="false">Wave 2 (3)</button>
+          <button type="button" class="cid-btn" data-filter-wave="Wave 3" aria-pressed="false">Wave 3 (2)</button>
+          <button type="button" class="cid-btn" data-filter-wave="Wave 4" aria-pressed="false">Wave 4 (2)</button>
+        </div>
+      </div>
+
+      <div id="cid-ext-grid" class="nx-grid">
+        <!-- 10 Executable Zero-Token Helpers -->
+        <article class="nx-card" data-pkg-name="throughput-pacer-daemon" data-pkg-cap="zero-token-helper" data-pkg-wave="Base">
+          <div class="nx-card-head">
+            <div class="nx-card-pills">
+              <span class="nx-pill">Base</span>
+              <span class="nx-pill">zero-token-helper</span>
+            </div>
+          </div>
+          <h3>throughput-pacer-daemon</h3>
+          <p class="nx-card-desc">Deterministic AIMD concurrency and quota pacer across buckets and congestion telemetry.</p>
+          <div class="nx-card-meta">
+            <span><strong>Binary:</strong> <code>bin/nectere-pacer</code></span>
+            <span><strong>Capabilities:</strong> <code>zero-token-helper</code></span>
+          </div>
+        </article>
+
+        <article class="nx-card" data-pkg-name="zero-token-gate-witness" data-pkg-cap="zero-token-helper" data-pkg-wave="Base">
+          <div class="nx-card-head">
+            <div class="nx-card-pills">
+              <span class="nx-pill">Base</span>
+              <span class="nx-pill">zero-token-helper</span>
+              <span class="nx-pill">verifier/witness</span>
+              <span class="nx-pill nx-pill-accent" data-slot-match hidden>Hero slot 01</span>
+            </div>
+          </div>
+          <h3>zero-token-gate-witness</h3>
+          <p class="nx-card-desc">Command, <code>file_exists</code>, <code>json_valid</code>, and SHA-256 artifact gate witness signing Ed25519 Nexum WitnessReviews.</p>
+          <div class="nx-card-meta">
+            <span><strong>Binary:</strong> <code>bin/nectere-gate-witness</code></span>
+            <span><strong>Capabilities:</strong> <code>zero-token-helper</code>, <code>verifier/witness</code></span>
+          </div>
+        </article>
+
+        <article class="nx-card" data-pkg-name="concordia-aggregation-verifier" data-pkg-cap="zero-token-helper" data-pkg-wave="Base">
+          <div class="nx-card-head">
+            <div class="nx-card-pills">
+              <span class="nx-pill">Base</span>
+              <span class="nx-pill">zero-token-helper</span>
+              <span class="nx-pill">verifier/witness</span>
+            </div>
+          </div>
+          <h3>concordia-aggregation-verifier</h3>
+          <p class="nx-card-desc">Concordia federated aggregation verifier validating <code>nectere.concordia-input/v1</code> policies, <code>agent-report/v1</code> outputs, and acceptance proofs.</p>
+          <div class="nx-card-meta">
+            <span><strong>Binary:</strong> <code>bin/nectere-concordia</code></span>
+            <span><strong>Capabilities:</strong> <code>zero-token-helper</code>, <code>verifier/witness</code></span>
+          </div>
+        </article>
+
+        <article class="nx-card" data-pkg-name="memoria-vote-replay" data-pkg-cap="zero-token-helper" data-pkg-wave="Wave 1">
+          <div class="nx-card-head">
+            <div class="nx-card-pills">
+              <span class="nx-pill">Wave 1</span>
+              <span class="nx-pill">zero-token-helper</span>
+              <span class="nx-pill">verifier/witness</span>
+            </div>
+          </div>
+          <h3>memoria-vote-replay</h3>
+          <p class="nx-card-desc">Zero-<code>os/exec</code> Memoria collective vote replay verifier validating content-addressed 27-cell observation pools, adaptive decimal precision policies, and frozen <code>T=8</code> posterior handoffs.</p>
+          <div class="nx-card-meta">
+            <span><strong>Binary:</strong> <code>bin/nectere-memoria-replay</code></span>
+            <span><strong>Capabilities:</strong> <code>zero-token-helper</code>, <code>verifier/witness</code></span>
+          </div>
+        </article>
+
+        <article class="nx-card" data-pkg-name="speculum-repro-witness" data-pkg-cap="zero-token-helper" data-pkg-wave="Wave 1">
+          <div class="nx-card-head">
+            <div class="nx-card-pills">
+              <span class="nx-pill">Wave 1</span>
+              <span class="nx-pill">zero-token-helper</span>
+              <span class="nx-pill">verifier/witness</span>
+              <span class="nx-pill nx-pill-accent" data-slot-match hidden>Hero slot 02</span>
+            </div>
+          </div>
+          <h3>speculum-repro-witness</h3>
+          <p class="nx-card-desc">Zero-<code>os/exec</code> Speculum/Testis/Tessera build reproduction witness verifying dual Ed25519 attestations, pinned <code>tessera/pair/v1</code> fingerprints, canonical <code>forma.recipe/v1</code> digests, and workspace-confined local artifacts.</p>
+          <div class="nx-card-meta">
+            <span><strong>Binary:</strong> <code>bin/nectere-speculum-witness</code></span>
+            <span><strong>Capabilities:</strong> <code>zero-token-helper</code>, <code>verifier/witness</code></span>
+          </div>
+        </article>
+
+        <article class="nx-card" data-pkg-name="conspectus-checkpoint-witness" data-pkg-cap="zero-token-helper" data-pkg-wave="Wave 1">
+          <div class="nx-card-head">
+            <div class="nx-card-pills">
+              <span class="nx-pill">Wave 1</span>
+              <span class="nx-pill">zero-token-helper</span>
+              <span class="nx-pill">verifier/witness</span>
+              <span class="nx-pill nx-pill-accent" data-slot-match hidden>Hero slot 03</span>
+            </div>
+          </div>
+          <h3>conspectus-checkpoint-witness</h3>
+          <p class="nx-card-desc">Conspectus workspace checkpoint witness verifying domain-separated Ed25519 <code>conspectus/checkpoint/v1</code> pre/post histories, lease generation and <code>GrantDigest</code> bindings, and exact changed byte ranges against <code>owned_paths</code>/<code>read_paths</code>.</p>
+          <div class="nx-card-meta">
+            <span><strong>Binary:</strong> <code>bin/nectere-conspectus-witness</code></span>
+            <span><strong>Capabilities:</strong> <code>zero-token-helper</code>, <code>verifier/witness</code></span>
+          </div>
+        </article>
+
+        <article class="nx-card" data-pkg-name="portus-transfer-witness" data-pkg-cap="zero-token-helper" data-pkg-wave="Wave 2">
+          <div class="nx-card-head">
+            <div class="nx-card-pills">
+              <span class="nx-pill">Wave 2</span>
+              <span class="nx-pill">zero-token-helper</span>
+              <span class="nx-pill">verifier/witness</span>
+            </div>
+          </div>
+          <h3>portus-transfer-witness</h3>
+          <p class="nx-card-desc">Portus v2 transfer witness verifying Ed25519 <code>portus/grant/v2</code> <code>SignedGrant</code>s, fence/lease bindings, independent <code>Approval{SHA256,Size}</code> pins, and read-only <code>os.OpenRoot</code>+<code>O_NOFOLLOW</code> destination integrity.</p>
+          <div class="nx-card-meta">
+            <span><strong>Binary:</strong> <code>bin/nectere-portus-witness</code></span>
+            <span><strong>Capabilities:</strong> <code>zero-token-helper</code>, <code>verifier/witness</code></span>
+          </div>
+        </article>
+
+        <article class="nx-card" data-pkg-name="instantia-refutation-witness" data-pkg-cap="zero-token-helper" data-pkg-wave="Wave 2">
+          <div class="nx-card-head">
+            <div class="nx-card-pills">
+              <span class="nx-pill">Wave 2</span>
+              <span class="nx-pill">zero-token-helper</span>
+              <span class="nx-pill">verifier/witness</span>
+            </div>
+          </div>
+          <h3>instantia-refutation-witness</h3>
+          <p class="nx-card-desc">Instantia counterexample refutation witness implementing wire-compatible stdlib Ed25519 <code>instantia/claim/v1</code> verification, shortest-input counterexample minimization, and pluggable pinned runners.</p>
+          <div class="nx-card-meta">
+            <span><strong>Binary:</strong> <code>bin/nectere-instantia-witness</code></span>
+            <span><strong>Capabilities:</strong> <code>zero-token-helper</code>, <code>verifier/witness</code></span>
+          </div>
+        </article>
+
+        <article class="nx-card" data-pkg-name="fides-standing-gate" data-pkg-cap="zero-token-helper" data-pkg-wave="Wave 2">
+          <div class="nx-card-head">
+            <div class="nx-card-pills">
+              <span class="nx-pill">Wave 2</span>
+              <span class="nx-pill">zero-token-helper</span>
+              <span class="nx-pill">verifier/witness</span>
+            </div>
+          </div>
+          <h3>fides-standing-gate</h3>
+          <p class="nx-card-desc">Fides standing admission/release gate evaluating offline Nexum handoffs, goal plans, appeals, identity bindings, and completeness attestations via <code>fides.ComputeStanding</code> against operator-trusted local pin files.</p>
+          <div class="nx-card-meta">
+            <span><strong>Binary:</strong> <code>bin/nectere-fides-gate</code></span>
+            <span><strong>Capabilities:</strong> <code>zero-token-helper</code>, <code>verifier/witness</code></span>
+          </div>
+        </article>
+
+        <article class="nx-card" data-pkg-name="fabrica-budget-guard" data-pkg-cap="zero-token-helper" data-pkg-wave="Wave 3">
+          <div class="nx-card-head">
+            <div class="nx-card-pills">
+              <span class="nx-pill">Wave 3</span>
+              <span class="nx-pill">zero-token-helper</span>
+            </div>
+          </div>
+          <h3>fabrica-budget-guard</h3>
+          <p class="nx-card-desc">Read-only Fabrica budget and strict-grant auditor (<code>default_role: operator</code>, non-witness) inspecting exported scheduler state, <code>ModelCall</code> holds, <code>ModelLimit</code>/<code>WorkspaceScope</code> grants, host controls, fence drift, and workspace mounts.</p>
+          <div class="nx-card-meta">
+            <span><strong>Binary:</strong> <code>bin/nectere-fabrica-guard</code></span>
+            <span><strong>Capabilities:</strong> <code>zero-token-helper</code></span>
+          </div>
+        </article>
+
+        <!-- 4 Specialist Agent Profiles -->
+        <article class="nx-card" data-pkg-name="emergent-knowledge-crystallizer" data-pkg-cap="agent" data-pkg-wave="Base">
+          <div class="nx-card-head">
+            <div class="nx-card-pills">
+              <span class="nx-pill">Base (1.0.1)</span>
+              <span class="nx-pill">agent</span>
+            </div>
+          </div>
+          <h3>emergent-knowledge-crystallizer</h3>
+          <p class="nx-card-desc">Strictly read-only passive epistemic curator distilling board chatter into evidence-pinned blackboard entries.</p>
+          <div class="nx-card-meta">
+            <span><strong>Entry:</strong> <code>agents/emergent-knowledge-crystallizer/agent.md</code></span>
+            <span><strong>Capabilities:</strong> <code>agent</code></span>
+          </div>
+        </article>
+
+        <article class="nx-card" data-pkg-name="mobile-accord-concierge" data-pkg-cap="agent" data-pkg-wave="Base">
+          <div class="nx-card-head">
+            <div class="nx-card-pills">
+              <span class="nx-pill">Base (1.0.1)</span>
+              <span class="nx-pill">agent</span>
+            </div>
+          </div>
+          <h3>mobile-accord-concierge</h3>
+          <p class="nx-card-desc">Strictly read-only mobile human-approval and escalation concierge producing concise EscalationBridge decision cards.</p>
+          <div class="nx-card-meta">
+            <span><strong>Entry:</strong> <code>agents/mobile-accord-concierge/agent.md</code></span>
+            <span><strong>Capabilities:</strong> <code>agent</code></span>
+          </div>
+        </article>
+
+        <article class="nx-card" data-pkg-name="federated-verifier-guild" data-pkg-cap="agent" data-pkg-wave="Base">
+          <div class="nx-card-head">
+            <div class="nx-card-pills">
+              <span class="nx-pill">Base (1.0.1)</span>
+              <span class="nx-pill">agent</span>
+              <span class="nx-pill">verifier/witness</span>
+            </div>
+          </div>
+          <h3>federated-verifier-guild</h3>
+          <p class="nx-card-desc">Strictly read-only cross-host and cross-org independent witness and sealed Accord voter.</p>
+          <div class="nx-card-meta">
+            <span><strong>Entry:</strong> <code>agents/federated-verifier-guild/agent.md</code></span>
+            <span><strong>Capabilities:</strong> <code>agent</code>, <code>verifier/witness</code></span>
+          </div>
+        </article>
+
+        <article class="nx-card" data-pkg-name="cogitamus-initiative-bridge" data-pkg-cap="agent" data-pkg-wave="Wave 4">
+          <div class="nx-card-head">
+            <div class="nx-card-pills">
+              <span class="nx-pill">Wave 4</span>
+              <span class="nx-pill">agent</span>
+            </div>
+          </div>
+          <h3>cogitamus-initiative-bridge</h3>
+          <p class="nx-card-desc">Strictly read-only Cogitamus initiative and <code>nex_fari</code> consultation bridge (non-witness) for Wave-2 <code>probe/v1</code>/6-slot copy-isolated agendas and Wave-4 pinned local Mac + two-device voice bridge audits.</p>
+          <div class="nx-card-meta">
+            <span><strong>Entry:</strong> <code>agents/cogitamus-initiative-bridge/agent.md</code></span>
+            <span><strong>Capabilities:</strong> <code>agent</code></span>
+          </div>
+        </article>
+
+        <!-- 1 Skill -->
+        <article class="nx-card" data-pkg-name="legatus-audit-publisher" data-pkg-cap="skill" data-pkg-wave="Wave 4">
+          <div class="nx-card-head">
+            <div class="nx-card-pills">
+              <span class="nx-pill">Wave 4</span>
+              <span class="nx-pill">skill</span>
+            </div>
+          </div>
+          <h3>legatus-audit-publisher</h3>
+          <p class="nx-card-desc">Fail-closed validation of <code>agent-report/v1</code> bundles (signed <code>nexum/event/v1</code> chains + action-expiry digest pins) and offline strict-CSP single-file HTML console publishing via <code>catena-kit/legatus</code>.</p>
+          <div class="nx-card-meta">
+            <span><strong>Entry:</strong> <code>skills/legatus-audit-publisher/SKILL.md</code></span>
+            <span><strong>Supporting:</strong> <code>skills/legatus-audit-publisher/schema/agent-report-v1.json</code></span>
+          </div>
+        </article>
+
+        <!-- 1 Pipeline Component -->
+        <article class="nx-card" data-pkg-name="vestigium-stale-revalidator" data-pkg-cap="pipeline-component" data-pkg-wave="Wave 3">
+          <div class="nx-card-head">
+            <div class="nx-card-pills">
+              <span class="nx-pill">Wave 3</span>
+              <span class="nx-pill">pipeline-component</span>
+            </div>
+          </div>
+          <h3>vestigium-stale-revalidator</h3>
+          <p class="nx-card-desc">Reusable 3-node sub-DAG for Vestigium stale-claim revalidation (read-only stale-queue sweep &rarr; single-scheduler <code>dag-ctl recheck</code> &rarr; read-only post-commit <code>dispatchPin</code> verification gate and validated Legatus summary).</p>
+          <div class="nx-card-meta">
+            <span><strong>Entry:</strong> <code>pipelines/components/vestigium-stale-revalidator.yaml</code></span>
+            <span><strong>Supporting:</strong> <code>README.md</code>, <code>bindings.schema.json</code>, <code>fixtures/sample-graph.json</code></span>
+          </div>
+        </article>
+      </div>
+
+      <div id="cid-ext-empty" class="nx-empty" hidden>
+        No signed packages match the current filter.
+        <button type="button" class="cid-btn" data-ext-reset="true" style="margin-left:10px">Show all 16 packages</button>
+      </div>
+    </div>
+  </section>
+
+  <section id="protocol" class="nx-section" aria-labelledby="cid-ext-proto-hd">
+    <div class="nx-wrap">
+      <p class="nx-kicker">NDJSON V1 RUNNER · SCOPED AUTHORITY</p>
+      <h2 id="cid-ext-proto-hd" class="nx-h2">Scoped execauth tokens. Host keeps its signing key.</h2>
+      <p class="nx-sub">
+        Every executable helper speaks Nectere’s shared <code>exthelper.RunCLI</code> NDJSON v1 protocol, cross-compiled deterministically for four platforms and pinned by Nectere at build time.
+      </p>
+
+      <div class="nx-metrics">
+        <div class="nx-metric">
+          <span class="nx-metric-val">16</span>
+          <span class="nx-metric-lbl">Signed packages (10 helpers · 4 agents · 1 skill · 1 pipeline)</span>
+        </div>
+        <div class="nx-metric">
+          <span class="nx-metric-val">4 Targets</span>
+          <span class="nx-metric-lbl"><code>darwin/amd64</code> · <code>darwin/arm64</code> · <code>linux/amd64</code> · <code>linux/arm64</code></span>
+        </div>
+        <div class="nx-metric">
+          <span class="nx-metric-val">0 Tokens</span>
+          <span class="nx-metric-lbl">Deterministic verification helpers execute without LLM calls</span>
+        </div>
+        <div class="nx-metric">
+          <span class="nx-metric-val">1 Key Owner</span>
+          <span class="nx-metric-lbl">Member-scoped <code>execauth</code> tokens; host signing key never leaves host</span>
+        </div>
+      </div>
+
+      <ul class="nx-list">
+        <li><strong>Digest-bound witness reviews:</strong> All witness extensions enforce independent assignment and bind reviews to the exact task report digest (<code>expected_report_hash</code>).</li>
+        <li><strong>Zero-<code>os/exec</code> isolation where possible:</strong> <code>memoria-vote-replay</code> and <code>speculum-repro-witness</code> verify content-addressed evidence in pure Go without spawning subprocesses.</li>
+        <li><strong>Deterministic packaging:</strong> <code>build.sh</code> records the checked-out Git revision, enumerates supporting files deterministically for skills and pipelines, and enforces capability/entrypoint invariants matching <code>nectere/internal/extension</code>.</li>
+      </ul>
+    </div>
+  </section>
+
+  <section id="build" class="nx-section" aria-labelledby="cid-ext-build-hd">
+    <div class="nx-wrap">
+      <p class="nx-kicker">TESTING, BUILDING &amp; SIGNING</p>
+      <h2 id="cid-ext-build-hd" class="nx-h2">Test, cross-compile, and verify every package offline.</h2>
+
+      <div class="nx-tabs" role="group" aria-label="Build and verification commands">
+        <button type="button" class="cid-btn" data-nx-cmd="test" aria-pressed="true">1 · Test &amp; Vet</button>
+        <button type="button" class="cid-btn" data-nx-cmd="build" aria-pressed="false">2 · Build All 16</button>
+        <button type="button" class="cid-btn" data-nx-cmd="profiles" aria-pressed="false">3 · Profiles Only (6)</button>
+        <button type="button" class="cid-btn" data-nx-cmd="sign" aria-pressed="false">4 · Publish &amp; Verify</button>
+      </div>
+
+      <pre class="nx-code" data-nx-cmd-panel="test">git clone https://github.com/WillBeebe/nectere-extensions.git
+cd nectere-extensions
+gofmt -l .
+go vet ./...
+go test -race -count=1 ./...</pre>
+
+      <pre class="nx-code" data-nx-cmd-panel="build" hidden># Prepare all 16 unsigned package directories (10 helpers cross-compiled for darwin/linux amd64/arm64)
+./build.sh /absolute/empty/output</pre>
+
+      <pre class="nx-code" data-nx-cmd-panel="profiles" hidden># Build only the 6 non-binary packages (agent profiles, skill, pipeline component)
+./build.sh /absolute/empty/output --profiles-only</pre>
+
+      <pre class="nx-code" data-nx-cmd-panel="sign" hidden># Sign only on the maintainer workstation (increment --sequence for each snapshot)
+nectere-ext publish --registry /path/to/snapshot --sequence 1 \
+  --key /path/to/private-key /absolute/empty/output/*
+nectere-ext verify --registry /path/to/snapshot
+for pkg in /absolute/empty/output/*; do
+  nectere-ext check --json "$pkg"
+done</pre>
+    </div>
+  </section>
+</main>
+
+<footer class="nx-footer">
+  <div class="nx-wrap nx-footer-in">
+    <div style="display:flex;align-items:center;gap:14px">
+      <div class="cid-device-mark" data-cid-device="nectere-extensions"></div>
+      <div>
+        <strong style="color:var(--cid-ink)">17 · Nectere Extensions</strong> — 16 signed packages for Nectere swarms · Apache-2.0.<br>
+        Approved releases are pinned by Nectere at build time. Has not received an independent third-party security audit.
+      </div>
+    </div>
+    <div class="nx-footer-links">
+      <a href="./agents.md">agents.md</a>
+      <a href="https://nectere.fyi/">04 Nectere</a>
+      <a href="https://catena.fyi/">00 Catena 1.0</a>
+      <a href="https://catena.fyi/atlas.html#atlas-identities">19 Identities</a>
+      <a href="https://github.com/WillBeebe/nectere-extensions">GitHub &nearr;</a>
+    </div>
+  </div>
+</footer>
+</body>
+</html>

@@ -1,15 +1,17 @@
 <p align="center">
-  <strong>◈</strong>
+  <img src="assets/logo.svg" width="72" height="72" alt="Nectere Extensions" />
 </p>
 
 <h1 align="center">Nectere Extensions</h1>
 
 <p align="center">
-  <strong>Signed helper binaries, agent profiles, skills, and pipeline components for Nectere swarms.</strong><br />
-  <strong>16 signed packages</strong> across four extension capabilities (`zero-token-helper`, `agent`, `skill`, and `pipeline-component`), spanning 6 baseline packages and 10 Wave 1–4 ecosystem extensions.
+  <em>ex·ten·si·ō·nēs</em> (Lat. “reach”) — <strong>The instrument case · Does this file exist? You could ask a model. Or you could check.</strong><br />
+  <strong>16 signed packages</strong> across four extension capabilities (<code>zero-token-helper</code>, <code>agent</code>, <code>skill</code>, and <code>pipeline-component</code>), spanning 6 baseline packages and 10 Wave 1–4 ecosystem extensions.
 </p>
 
 <p align="center">
+  <a href="https://catena.fyi/extensions/">Website</a> ·
+  <a href="site/agents.md">Agent Brief</a> ·
   <a href="https://nectere.fyi/">Nectere</a> ·
   <a href="https://catena.fyi/">Catena</a> ·
   <a href="https://catena.fyi/engineering.html">Blueprints</a> ·
@@ -19,10 +21,21 @@
   <a href="https://github.com/WillBeebe/catena/blob/main/ROADMAP.md">Roadmap</a>
 </p>
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/stack-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/stack-light.svg" />
+    <img src="assets/stack-dark.svg" width="840" alt="Nectere Extensions dark header plate: The instrument case — three gunmetal slots with raised enamel-red helper tool" />
+  </picture>
+</p>
+
 ---
 
+> **Does this file exist? You could ask a language model. Or you could check.**
+> Pick the gate witness for a file check. Pick the reproduction witness for a pair of builds. Pick the checkpoint witness for a workspace handoff. These helpers run without spending model tokens. They get scoped authority for the job. The host keeps its signing key.
+
 > [!NOTE]
-> **Integration Companion** · Curated packages for [Nectere](https://github.com/WillBeebe/nectere) (`exthelper.RunCLI` NDJSON v1). Approved releases are pinned at build time; witness extensions enforce independent assignment and digest-bound task reports (`expected_report_hash`). Has not received an independent third-party audit.
+> **Integration Companion** · Curated packages for [Nectere](https://github.com/WillBeebe/nectere) (`exthelper.RunCLI` NDJSON v1). Standalone static catalog lives in [`site/`](site/). Approved releases are pinned at build time; witness extensions enforce independent assignment and digest-bound task reports (`expected_report_hash`). Has not received an independent third-party audit.
 
 ## Extension Catalog
 

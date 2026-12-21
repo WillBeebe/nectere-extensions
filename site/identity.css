@@ -1,0 +1,932 @@
+/* Catena 1.0 bespoke world stylesheet — 17 Nectere Extensions (The instrument case) */
+/* Signature polarity: light. Zero external fonts, zero imports. */
+
+[data-world="nectere-extensions"] {
+  --cid-bg: #d3d4cd;
+  --cid-surface: #e6e7e1;
+  --cid-surface-alt: #c1c3bb;
+  --cid-ink: #192226;
+  --cid-ink-muted: #465257;
+  --cid-accent: #bd3413;
+  --cid-accent-2: #192226;
+  --cid-accent-ink: #ffffff;
+  --cid-link: #8f2309;
+  --cid-highlight: #e34b25;
+  --cid-border: #192226;
+  --cid-border-strong: #e34b25;
+  --bg: #d3d4cd;
+  --bg-canvas: #d3d4cd;
+  --bg-panel: #e6e7e1;
+  --bg-card: #e6e7e1;
+  --bg-sec: #c1c3bb;
+  --surface: #e6e7e1;
+  --paper: #d3d4cd;
+  --fg: #192226;
+  --fg-dim: #465257;
+  --fg-mute: #465257;
+  --ink: #192226;
+  --ink-dim: #465257;
+  --ink-mute: #465257;
+  --accent: #bd3413;
+  --second: #192226;
+  --line: #192226;
+  --line-hi: #e34b25;
+  --border: #192226;
+  --cid-font-display: 'Arial Black', 'Segoe UI Black', Arial, Helvetica, sans-serif;
+  --cid-font-body: 'Adwaita Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, Helvetica, sans-serif;
+  --cid-font-mono: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Courier New', monospace;
+  --cid-display-weight: 900;
+  --cid-display-style: normal;
+  --cid-display-tracking: -0.04em;
+  background-color: var(--cid-bg);
+  color: var(--cid-ink);
+  font-family: var(--cid-font-body);
+  min-height: 100%;
+}
+
+[data-world="nectere-extensions"][data-theme="dark"]:not([data-world-mode="native"]),
+:where(:root[data-theme="dark"][data-cid-user-theme="true"]) [data-world="nectere-extensions"]:not([data-world-mode="native"]),
+[data-world="nectere-extensions"][data-world-mode="alt"] {
+  --cid-bg: #151c1f;
+  --cid-surface: #1d262b;
+  --cid-surface-alt: #263238;
+  --cid-ink: #e4e6df;
+  --cid-ink-muted: #a7b3b5;
+  --cid-accent: #f26440;
+  --cid-accent-2: #9fb0b2;
+  --cid-accent-ink: #151c1f;
+  --cid-link: #ff8666;
+  --cid-highlight: #f26440;
+  --cid-border: #3c4b52;
+  --cid-border-strong: #f26440;
+  --bg: #151c1f;
+  --bg-canvas: #151c1f;
+  --bg-panel: #1d262b;
+  --bg-card: #1d262b;
+  --bg-sec: #263238;
+  --surface: #1d262b;
+  --paper: #151c1f;
+  --fg: #e4e6df;
+  --fg-dim: #a7b3b5;
+  --fg-mute: #a7b3b5;
+  --ink: #e4e6df;
+  --ink-dim: #a7b3b5;
+  --ink-mute: #a7b3b5;
+  --accent: #f26440;
+  --second: #9fb0b2;
+  --line: #3c4b52;
+  --line-hi: #f26440;
+  --border: #3c4b52;
+}
+
+[data-world="nectere-extensions"][data-world-mode="native"] {
+  --cid-bg: #d3d4cd;
+  --cid-surface: #e6e7e1;
+  --cid-surface-alt: #c1c3bb;
+  --cid-ink: #192226;
+  --cid-ink-muted: #465257;
+  --cid-accent: #bd3413;
+  --cid-accent-2: #192226;
+  --cid-accent-ink: #ffffff;
+  --cid-link: #8f2309;
+  --cid-highlight: #e34b25;
+  --cid-border: #192226;
+  --cid-border-strong: #e34b25;
+  --bg: #d3d4cd;
+  --bg-canvas: #d3d4cd;
+  --bg-panel: #e6e7e1;
+  --bg-card: #e6e7e1;
+  --bg-sec: #c1c3bb;
+  --surface: #e6e7e1;
+  --paper: #d3d4cd;
+  --fg: #192226;
+  --fg-dim: #465257;
+  --fg-mute: #465257;
+  --ink: #192226;
+  --ink-dim: #465257;
+  --ink-mute: #465257;
+  --accent: #bd3413;
+  --second: #192226;
+  --line: #192226;
+  --line-hi: #e34b25;
+  --border: #192226;
+}
+
+[data-world="nectere-extensions"][data-world-mode="alt"] {
+  --cid-bg: #151c1f;
+  --cid-surface: #1d262b;
+  --cid-surface-alt: #263238;
+  --cid-ink: #e4e6df;
+  --cid-ink-muted: #a7b3b5;
+  --cid-accent: #f26440;
+  --cid-accent-2: #9fb0b2;
+  --cid-accent-ink: #151c1f;
+  --cid-link: #ff8666;
+  --cid-highlight: #f26440;
+  --cid-border: #3c4b52;
+  --cid-border-strong: #f26440;
+  --bg: #151c1f;
+  --bg-canvas: #151c1f;
+  --bg-panel: #1d262b;
+  --bg-card: #1d262b;
+  --bg-sec: #263238;
+  --surface: #1d262b;
+  --paper: #151c1f;
+  --fg: #e4e6df;
+  --fg-dim: #a7b3b5;
+  --fg-mute: #a7b3b5;
+  --ink: #e4e6df;
+  --ink-dim: #a7b3b5;
+  --ink-mute: #a7b3b5;
+  --accent: #f26440;
+  --second: #9fb0b2;
+  --line: #3c4b52;
+  --line-hi: #f26440;
+  --border: #3c4b52;
+}
+
+[data-world="nectere-extensions"] h1,
+[data-world="nectere-extensions"] h2,
+[data-world="nectere-extensions"] .cid-title {
+  font-family: var(--cid-font-display);
+  font-weight: var(--cid-display-weight);
+  font-style: var(--cid-display-style);
+  letter-spacing: var(--cid-display-tracking);
+  color: var(--cid-ink);
+}
+
+[data-world="nectere-extensions"] code,
+[data-world="nectere-extensions"] pre,
+[data-world="nectere-extensions"] .mono,
+[data-world="nectere-extensions"] .cid-mono {
+  font-family: var(--cid-font-mono);
+}
+
+[data-world="nectere-extensions"] a {
+  color: var(--cid-link);
+}
+
+[data-world="nectere-extensions"] a:focus-visible,
+[data-world="nectere-extensions"] button:focus-visible,
+[data-world="nectere-extensions"] input:focus-visible,
+[data-world="nectere-extensions"] select:focus-visible {
+  outline: 3px solid var(--cid-highlight);
+  outline-offset: 3px;
+}
+
+[data-world="nectere-extensions"] .cid-hero {
+  background: var(--cid-bg);
+  color: var(--cid-ink);
+  padding: clamp(24px, 3.8vw, 52px) clamp(16px, 3vw, 40px);
+  border-bottom: 1px solid var(--cid-border);
+}
+
+[data-world="nectere-extensions"] .cid-hero-in {
+  max-width: 1280px;
+  margin: 0 auto;
+  display: grid;
+  grid-template-columns: minmax(0, 1.05fr) minmax(0, 1.25fr);
+  gap: clamp(20px, 3.2vw, 48px);
+  align-items: start;
+}
+
+[data-world="nectere-extensions"] .cid-eyebrow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin: 0 0 12px;
+  font-family: var(--cid-font-mono);
+  font-size: 12px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--cid-ink-muted);
+}
+
+[data-world="nectere-extensions"] .cid-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--cid-border-strong);
+  background: var(--cid-surface-alt);
+  color: var(--cid-ink);
+  font-weight: 700;
+}
+
+[data-world="nectere-extensions"] .cid-title {
+  margin: 0 0 14px;
+  font-size: clamp(30px, 4.2vw, 56px);
+  line-height: 1.04;
+}
+
+[data-world="nectere-extensions"] .cid-headline {
+  margin: 0 0 14px;
+  font-family: var(--cid-font-display);
+  font-size: clamp(19px, 2vw, 25px);
+  line-height: 1.28;
+  color: var(--cid-ink);
+}
+
+[data-world="nectere-extensions"] .cid-lead {
+  display: grid;
+  gap: 10px;
+  margin: 0 0 18px;
+  max-width: 58ch;
+  font-size: 15.5px;
+  line-height: 1.58;
+  color: var(--cid-ink-muted);
+}
+
+[data-world="nectere-extensions"] .cid-lead p {
+  margin: 0;
+}
+
+[data-world="nectere-extensions"] .cid-turn {
+  margin: 0 0 18px;
+  padding: 12px 15px;
+  border-left: 3px solid var(--cid-accent);
+  background: var(--cid-surface);
+  color: var(--cid-ink);
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+[data-world="nectere-extensions"] .cid-stage-card {
+  background: var(--cid-surface);
+  border: 1px solid var(--cid-border);
+  border-radius: 12px;
+  padding: 16px;
+}
+
+[data-world="nectere-extensions"] .cid-stage-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+
+[data-world="nectere-extensions"] .cid-stage-head h2 {
+  margin: 0;
+  font-size: 18px;
+  line-height: 1.25;
+}
+
+[data-world="nectere-extensions"] .cid-stage-help {
+  margin: 0 0 12px;
+  font-size: 13.5px;
+  line-height: 1.48;
+  color: var(--cid-ink-muted);
+}
+
+[data-world="nectere-extensions"] .cid-stage {
+  width: 100%;
+  overflow: hidden;
+  border-radius: 8px;
+  border: 1px solid var(--cid-border);
+  user-select: none;
+  touch-action: pan-y;
+  cursor: pointer;
+}
+
+[data-world="nectere-extensions"] .cid-stage.cid-drag {
+  cursor: ew-resize;
+}
+
+[data-world="nectere-extensions"] .cid-stage.cid-hold {
+  touch-action: none;
+}
+
+[data-world="nectere-extensions"] .cid-stage svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  aspect-ratio: 5 / 3;
+}
+
+[data-world="nectere-extensions"] .cid-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 14px;
+}
+
+[data-world="nectere-extensions"] .cid-btn {
+  min-height: 44px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 0 15px;
+  border: 1.5px solid var(--cid-border-strong);
+  border-radius: 7px;
+  background: var(--cid-surface-alt);
+  color: var(--cid-ink);
+  font-family: var(--cid-font-body);
+  font-size: 14px;
+  font-weight: 600;
+  text-decoration: none;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+[data-world="nectere-extensions"] .cid-btn:hover {
+  border-color: var(--cid-accent);
+  background: var(--cid-bg);
+}
+
+[data-world="nectere-extensions"] .cid-btn[aria-pressed="true"],
+[data-world="nectere-extensions"] .cid-btn.cid-btn-strong {
+  background: var(--cid-accent);
+  color: var(--cid-accent-ink);
+  border-color: var(--cid-accent);
+}
+
+[data-world="nectere-extensions"] .cid-btn-reset {
+  margin-left: auto;
+  border-style: dashed;
+  background: transparent;
+}
+
+[data-world="nectere-extensions"] .cid-slider {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 44px;
+  font-size: 14px;
+  color: var(--cid-ink);
+}
+
+[data-world="nectere-extensions"] .cid-slider input {
+  flex: 1;
+  min-width: 100px;
+  height: 44px;
+  accent-color: var(--cid-accent);
+  cursor: ew-resize;
+}
+
+[data-world="nectere-extensions"] .cid-slider output {
+  font-family: var(--cid-font-mono);
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--cid-link);
+  white-space: nowrap;
+}
+
+[data-world="nectere-extensions"] .cid-reply {
+  margin: 14px 0 0;
+  padding: 12px 14px;
+  border-radius: 8px;
+  background: var(--cid-surface-alt);
+  border: 1px solid var(--cid-border);
+  font-size: 15px;
+  line-height: 1.5;
+  color: var(--cid-ink);
+}
+
+[data-world="nectere-extensions"] .cid-disclosure {
+  margin: 10px 0 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--cid-ink-muted);
+}
+
+[data-world="nectere-extensions"] .cid-device-row {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--cid-border);
+}
+
+[data-world="nectere-extensions"] .cid-device-mark {
+  flex: 0 0 auto;
+  width: 68px;
+}
+
+[data-world="nectere-extensions"] .cid-device-mark svg {
+  display: block;
+  width: 68px;
+  height: auto;
+}
+
+[data-world="nectere-extensions"] .cid-device-meta {
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--cid-ink-muted);
+}
+
+[data-world="nectere-extensions"] .cid-device-meta strong {
+  color: var(--cid-ink);
+}
+
+[data-world="nectere-extensions"] .cid-noscript {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border: 1px dashed var(--cid-border-strong);
+  border-radius: 8px;
+  background: var(--cid-surface-alt);
+  color: var(--cid-ink);
+  font-size: 13.5px;
+  line-height: 1.5;
+}
+
+/* Harmonize host site sections inside [data-world] without overriding .bp-sheet blueprints */
+[data-world="nectere-extensions"] .card,
+[data-world="nectere-extensions"] .panel,
+[data-world="nectere-extensions"] .box,
+[data-world="nectere-extensions"] pre {
+  background-color: var(--cid-surface);
+  border-color: var(--cid-border);
+  color: var(--cid-ink);
+}
+
+[data-world="nectere-extensions"] .cid-stage-card {
+  border: 2.5px solid var(--cid-border);
+  border-radius: 14px;
+  box-shadow: inset 0 2px 6px rgba(25, 34, 38, 0.16);
+}
+[data-world="nectere-extensions"] .cid-btn {
+  border: 2px solid var(--cid-border);
+  border-radius: 8px;
+}
+
+/* Standalone 17 Nectere Extensions machined instrument-case layout (self-contained system typography) */
+*, *::before, *::after {
+  box-sizing: border-box;
+  min-width: 0;
+}
+
+html, body {
+  margin: 0;
+  padding: 0;
+  min-height: 100%;
+  background: var(--cid-bg, #d3d4cd);
+  color: var(--cid-ink, #192226);
+  -webkit-font-smoothing: antialiased;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+[data-world="nectere-extensions"] .nx-skip {
+  position: fixed;
+  top: -64px;
+  left: 16px;
+  z-index: 100;
+  padding: 10px 14px;
+  border-radius: 6px;
+  background: var(--cid-accent);
+  color: var(--cid-accent-ink);
+  font-weight: 700;
+  text-decoration: none;
+}
+
+[data-world="nectere-extensions"] .nx-skip:focus {
+  top: 12px;
+}
+
+[data-world="nectere-extensions"] .nx-wrap {
+  max-width: 1240px;
+  margin: 0 auto;
+  padding: 0 clamp(16px, 3vw, 32px);
+}
+
+[data-world="nectere-extensions"] .nx-rail {
+  border-bottom: 2px solid var(--cid-border);
+  background: var(--cid-surface-alt);
+  font-family: var(--cid-font-mono);
+  font-size: 12px;
+}
+
+[data-world="nectere-extensions"] .nx-rail-in {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 14px;
+  padding-top: 6px;
+  padding-bottom: 6px;
+}
+
+[data-world="nectere-extensions"] .nx-rail-links {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+}
+
+[data-world="nectere-extensions"] .nx-rail a {
+  color: var(--cid-ink-muted);
+  text-decoration: none;
+  padding: 6px 2px;
+  white-space: nowrap;
+}
+
+[data-world="nectere-extensions"] .nx-rail a:hover,
+[data-world="nectere-extensions"] .nx-rail a.is-home {
+  color: var(--cid-ink);
+}
+
+[data-world="nectere-extensions"] .nx-rail a.is-home {
+  font-weight: 700;
+}
+
+[data-world="nectere-extensions"] .nx-toggle {
+  min-height: 36px;
+  padding: 4px 12px;
+  border: 2px solid var(--cid-border);
+  border-radius: 6px;
+  background: var(--cid-surface);
+  color: var(--cid-ink);
+  font-family: var(--cid-font-mono);
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+[data-world="nectere-extensions"] .nx-toggle:hover {
+  background: var(--cid-accent);
+  color: var(--cid-accent-ink);
+  border-color: var(--cid-accent);
+}
+
+[data-world="nectere-extensions"] .nx-header {
+  position: sticky;
+  top: 0;
+  z-index: 30;
+  border-bottom: 2px solid var(--cid-border);
+  background: var(--cid-bg);
+}
+
+[data-world="nectere-extensions"] .nx-header-in {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 18px;
+  padding-top: 10px;
+  padding-bottom: 10px;
+}
+
+[data-world="nectere-extensions"] .nx-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--cid-ink);
+  text-decoration: none;
+  font-family: var(--cid-font-display);
+  font-weight: 900;
+  font-size: 16px;
+  letter-spacing: -0.02em;
+}
+
+[data-world="nectere-extensions"] .nx-badge {
+  padding: 2px 8px;
+  border-radius: 4px;
+  border: 2px solid var(--cid-border);
+  background: var(--cid-surface);
+  color: var(--cid-link);
+  font-family: var(--cid-font-mono);
+  font-size: 12px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+[data-world="nectere-extensions"] .nx-nav {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 14px;
+  font-family: var(--cid-font-mono);
+  font-size: 13px;
+  font-weight: 700;
+}
+
+[data-world="nectere-extensions"] .nx-nav a {
+  color: var(--cid-ink);
+  text-decoration: none;
+  padding: 8px 4px;
+}
+
+[data-world="nectere-extensions"] .nx-nav a:hover {
+  color: var(--cid-link);
+}
+
+[data-world="nectere-extensions"] .nx-brief-wrap {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+[data-world="nectere-extensions"] .nx-status {
+  font-family: var(--cid-font-mono);
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--cid-link);
+}
+
+[data-world="nectere-extensions"] .nx-hero-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 16px;
+}
+
+[data-world="nectere-extensions"] .nx-section {
+  padding: clamp(28px, 4vw, 48px) 0;
+  border-bottom: 2px solid var(--cid-border);
+}
+
+[data-world="nectere-extensions"] .nx-kicker {
+  font-family: var(--cid-font-mono);
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--cid-link);
+  margin: 0 0 8px;
+}
+
+[data-world="nectere-extensions"] .nx-h2 {
+  margin: 0 0 12px;
+  font-size: clamp(24px, 3vw, 34px);
+  line-height: 1.1;
+}
+
+[data-world="nectere-extensions"] .nx-sub {
+  margin: 0 0 20px;
+  max-width: 72ch;
+  font-size: 15px;
+  line-height: 1.56;
+  color: var(--cid-ink-muted);
+}
+
+[data-world="nectere-extensions"] .nx-toolbar {
+  display: grid;
+  gap: 12px;
+  padding: 16px;
+  border: 2px solid var(--cid-border);
+  border-radius: 10px;
+  background: var(--cid-surface);
+  margin-bottom: 18px;
+}
+
+[data-world="nectere-extensions"] .nx-toolbar-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+}
+
+[data-world="nectere-extensions"] .nx-search {
+  flex: 1 1 280px;
+  min-height: 44px;
+  padding: 8px 14px;
+  border: 2px solid var(--cid-border);
+  border-radius: 8px;
+  background: var(--cid-bg);
+  color: var(--cid-ink);
+  font-family: var(--cid-font-mono);
+  font-size: 14px;
+}
+
+[data-world="nectere-extensions"] .nx-count {
+  font-family: var(--cid-font-mono);
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--cid-ink);
+  white-space: nowrap;
+}
+
+[data-world="nectere-extensions"] .nx-filter-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+[data-world="nectere-extensions"] .nx-filter-lbl {
+  font-family: var(--cid-font-mono);
+  font-size: 12px;
+  font-weight: 700;
+  text-transform: uppercase;
+  color: var(--cid-ink-muted);
+  margin-right: 4px;
+}
+
+[data-world="nectere-extensions"] .nx-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+  gap: 14px;
+}
+
+[data-world="nectere-extensions"] .nx-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 16px 18px;
+  border: 2px solid var(--cid-border);
+  border-radius: 10px;
+  background: var(--cid-surface);
+  color: var(--cid-ink);
+}
+
+[data-world="nectere-extensions"] .nx-card.is-featured {
+  border-color: var(--cid-accent);
+  box-shadow: 0 0 0 2px var(--cid-accent);
+}
+
+[data-world="nectere-extensions"] .nx-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+[data-world="nectere-extensions"] .nx-card-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+[data-world="nectere-extensions"] .nx-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1.5px solid var(--cid-border);
+  background: var(--cid-surface-alt);
+  color: var(--cid-ink);
+  font-family: var(--cid-font-mono);
+  font-size: 12px;
+  font-weight: 700;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+[data-world="nectere-extensions"] .nx-pill-accent {
+  border-color: var(--cid-accent);
+  background: var(--cid-accent);
+  color: var(--cid-accent-ink);
+}
+
+[data-world="nectere-extensions"] .nx-card h3 {
+  margin: 0;
+  font-family: var(--cid-font-mono);
+  font-size: 16px;
+  font-weight: 700;
+  line-height: 1.25;
+  color: var(--cid-ink);
+  overflow-wrap: anywhere;
+}
+
+[data-world="nectere-extensions"] .nx-card-desc {
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.52;
+  color: var(--cid-ink);
+  flex: 1;
+}
+
+[data-world="nectere-extensions"] .nx-card-meta {
+  display: grid;
+  gap: 4px;
+  padding-top: 10px;
+  border-top: 1.5px solid var(--cid-border);
+  font-family: var(--cid-font-mono);
+  font-size: 12px;
+  color: var(--cid-ink-muted);
+  overflow-wrap: anywhere;
+}
+
+[data-world="nectere-extensions"] .nx-card-meta strong {
+  color: var(--cid-ink);
+}
+
+[data-world="nectere-extensions"] .nx-empty {
+  padding: 24px;
+  border: 2px dashed var(--cid-border);
+  border-radius: 10px;
+  background: var(--cid-surface);
+  text-align: center;
+  font-size: 15px;
+}
+
+[data-world="nectere-extensions"] .nx-metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 12px;
+  margin-bottom: 18px;
+}
+
+[data-world="nectere-extensions"] .nx-metric {
+  padding: 16px;
+  border: 2px solid var(--cid-border);
+  border-radius: 10px;
+  background: var(--cid-surface);
+}
+
+[data-world="nectere-extensions"] .nx-metric-val {
+  display: block;
+  font-family: var(--cid-font-display);
+  font-size: 24px;
+  font-weight: 900;
+  color: var(--cid-link);
+}
+
+[data-world="nectere-extensions"] .nx-metric-lbl {
+  display: block;
+  margin-top: 4px;
+  font-size: 13.5px;
+  color: var(--cid-ink-muted);
+}
+
+[data-world="nectere-extensions"] .nx-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+
+[data-world="nectere-extensions"] .nx-code {
+  margin: 0;
+  padding: 16px;
+  border: 2px solid var(--cid-border);
+  border-radius: 10px;
+  background: var(--cid-surface);
+  color: var(--cid-ink);
+  font-family: var(--cid-font-mono);
+  font-size: 13px;
+  line-height: 1.55;
+  overflow-x: auto;
+}
+
+[data-world="nectere-extensions"] .nx-list {
+  display: grid;
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+[data-world="nectere-extensions"] .nx-list li {
+  padding: 12px 16px;
+  border-left: 4px solid var(--cid-accent);
+  border-radius: 6px;
+  background: var(--cid-surface);
+  font-size: 14.5px;
+  line-height: 1.55;
+  color: var(--cid-ink);
+}
+
+[data-world="nectere-extensions"] .nx-footer {
+  padding: 28px 0 40px;
+  font-size: 13px;
+  color: var(--cid-ink-muted);
+}
+
+[data-world="nectere-extensions"] .nx-footer-in {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+[data-world="nectere-extensions"] .nx-footer-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  font-family: var(--cid-font-mono);
+  font-weight: 700;
+}
+
+[data-world="nectere-extensions"] .nx-brief-field {
+  position: absolute;
+  left: -9999px;
+}
+
+@media (max-width: 960px) {
+  [data-world="nectere-extensions"] .cid-hero-in {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-world="nectere-extensions"] *,
+  [data-world="nectere-extensions"] *::before,
+  [data-world="nectere-extensions"] *::after {
+    animation: none !important;
+    transition: none !important;
+  }
+}
