@@ -3,7 +3,7 @@ set -eu
 cd "$(dirname "$0")"
 out=${1:?pass an empty absolute output directory outside the checkout}
 mode=${2:-all}
-case "$mode" in all|--profiles-only) ;; *) exit 2;; esac
+case "$mode" in all|--profiles-only|--nectere-v2) ;; *) exit 2;; esac
 case "$out" in /*) ;; *) exit 2;; esac
 python3 - "$PWD" "$out" <<'PY'
 import os, sys
@@ -17,8 +17,15 @@ test -z "$(git status --porcelain)" || { echo 'dirty source tree' >&2; exit 1; }
 mkdir -p "$out"
 test -z "$(ls -A "$out")" || exit 2
 revision=$(git rev-parse HEAD)
-for source in packages/*; do
-  [ -d "$source" ] || continue
+if [ "$mode" = --nectere-v2 ]; then
+  # Keep the exact five approved packages and the two existing witness roles.
+  set -- packages/emergent-knowledge-crystallizer packages/federated-verifier-guild \
+    packages/mobile-accord-concierge packages/throughput-pacer-daemon packages/zero-token-gate-witness
+else
+  set -- packages/*
+fi
+for source in "$@"; do
+  [ -d "$source" ] || { echo "missing package: $source" >&2; exit 1; }
   name=$(basename "$source")
   if [ "$mode" = --profiles-only ] && [ -f "$source/agents/$name/agent.json" ]; then
     continue
@@ -44,12 +51,13 @@ for source in packages/*; do
       fi
       ;;
   esac
-  python3 - "$dir" "$revision" "$cmd" <<'PY'
+  python3 - "$dir" "$revision" "$cmd" "$mode" <<'PY'
 import json, pathlib, sys
 
 directory = pathlib.Path(sys.argv[1])
 revision = sys.argv[2]
 expected_cmd = sys.argv[3]
+v2 = sys.argv[4] == '--nectere-v2'
 name = directory.name
 
 for p in sorted(directory.rglob('*')):
@@ -96,10 +104,10 @@ pkg_version = '1.0.1' if name in version_v101 else '1.0.0'
 manifest = dict(
     schema=1,
     name=name,
-    version=pkg_version,
+    version='1.2.0' if v2 else pkg_version,
     revision=revision,
-    nectere=dict(min='1.8.0', max_exclusive='2.0.0'),
-    nexum=dict(min='3.4.0', max_exclusive='4.0.0'),
+    nectere=dict(min='1.29.0', max_exclusive='3.0.0') if v2 else dict(min='1.8.0', max_exclusive='2.0.0'),
+    nexum=dict(min='3.7.0' if v2 else '3.4.0', max_exclusive='4.0.0'),
     capabilities=caps,
     entry=entry_rel,
 )
@@ -150,7 +158,11 @@ PY
   fi
   for os in darwin linux; do
     for arch in amd64 arm64; do
-      CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -trimpath -buildvcs=true -ldflags="-s -w" -o "$dir/targets/$os/$arch/bin/$cmd" "./cmd/$cmd"
+      GOWORK=off CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -mod=readonly -trimpath -buildvcs=true -ldflags="-s -w" -o "$dir/targets/$os/$arch/bin/$cmd" "./cmd/$cmd"
     done
   done
 done
+test "$revision" = "$(git rev-parse HEAD)" && test -z "$(git status --porcelain)" || {
+  echo 'source changed during build' >&2
+  exit 1
+}
