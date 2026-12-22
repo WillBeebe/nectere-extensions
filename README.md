@@ -84,7 +84,9 @@ The builder records the checked-out commit as the source revision, enumerates su
 
 ### Prepare the five packages for Nectere 2
 
-Use a clean checkout and a fresh destination for the Nectere 2 signing set.
+**Publication deferred, 22 December 2026.** The five-package rehearsal passed. The existing registry publisher must sign the five manifests and the next index before distribution. Apple Developer ID signing and notarization are separate and remain deferred. Review the [Nectere 2 release instructions](https://github.com/WillBeebe/nectere/blob/17509d8c67ccfc0f10787ff73dc727166eb14e68/docs/nectere-2.md#extension-maintainers).
+
+For the v1.2.0 signing set, use a clean checkout of [the reviewed source](https://github.com/WillBeebe/nectere-extensions/tree/c03d2f938b61fc55e1fb21789489b3be2d3a11ff), Go 1.26.0 and an empty destination. The builder embeds the exact Git commit in each manifest. Later documentation revisions have a different commit ID.
 
 ```sh
 ./build.sh /absolute/empty/output --nectere-v2
@@ -92,7 +94,7 @@ Use a clean checkout and a fresh destination for the Nectere 2 signing set.
 
 This selects the three installed profiles, the throughput pacer and the gate witness. Only the verifier guild and gate witness carry witness authority. Package version `1.2.0` supports Nectere `[1.29.0, 3.0.0)` and Nexum `[3.7.0, 4.0.0)`. The helpers still use NDJSON protocol 1 and the published 1.29.0 helper API. The standalone builder keeps the other eleven packages outside the signing set.
 
-Apply Developer ID signatures to both Darwin variants of both helpers before signing the extension manifests. Changing those files afterward invalidates their recorded digests. Verify the current registry and use a new sequence. Retain every previously served object for older hosts.
+Verify the current signed index before building the next snapshot. The publisher signatures bind the final helper bytes on all four targets. Any later binary change, including adding an Apple signature, needs a newly signed manifest and index. Retain the objects and mirrors from both previous sequences for older installations.
 
 To build only the 6 non-binary packages (agent profiles, skills, and pipeline components) without cross-compiling helper binaries:
 
