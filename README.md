@@ -95,6 +95,18 @@ From a clean checkout, prepare all 16 unsigned package directories (including al
 
 The builder records the checked-out commit as the source revision, enumerates supporting files deterministically for skills and pipeline components, and enforces capability and entrypoint invariants matching `nectere/internal/extension`.
 
+### Prepare the five packages for Nectere 2
+
+Use a clean checkout and a fresh destination for the Nectere 2 signing set.
+
+```sh
+./build.sh /absolute/empty/output --nectere-v2
+```
+
+This selects the three installed profiles, the throughput pacer and the gate witness. Only the verifier guild and gate witness carry witness authority. Package version `1.2.0` supports Nectere `[1.29.0, 3.0.0)` and Nexum `[3.7.0, 4.0.0)`. The helpers still use NDJSON protocol 1 and the published 1.29.0 helper API. The standalone builder keeps the other eleven packages outside the signing set.
+
+Apply Developer ID signatures to both Darwin variants of both helpers before signing the extension manifests. Changing those files afterward invalidates their recorded digests. Verify the current registry and use a new sequence. Retain every previously served object for older hosts.
+
 To build only the 6 non-binary packages (agent profiles, skills, and pipeline components) without cross-compiling helper binaries:
 
 ```sh
