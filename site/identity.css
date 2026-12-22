@@ -501,25 +501,27 @@ html, body {
 [data-world="nectere-extensions"] .nx-rail {
   border-bottom: 2px solid var(--cid-border);
   background: var(--cid-surface-alt);
-  font-family: var(--cid-font-mono);
+  font-family: var(--cid-font-body);
   font-size: 12px;
+  font-weight: 550;
 }
 
 [data-world="nectere-extensions"] .nx-rail-in {
+  max-width: 1380px;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px 14px;
-  padding-top: 6px;
-  padding-bottom: 6px;
+  gap: 6px 12px;
+  padding-top: 5px;
+  padding-bottom: 5px;
 }
 
 [data-world="nectere-extensions"] .nx-rail-links {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 4px 12px;
+  gap: 4px 10px;
 }
 
 [data-world="nectere-extensions"] .nx-rail a {
