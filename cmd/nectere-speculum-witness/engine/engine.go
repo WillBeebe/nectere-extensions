@@ -15,6 +15,8 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/WillBeebe/nectere-extensions/cmd/nectere-speculum-witness/engine/internal/speculumw5/filespolicy"
+	"github.com/WillBeebe/nectere-extensions/cmd/nectere-speculum-witness/engine/internal/speculumw5/speculumcore"
 	"github.com/WillBeebe/nectere/v2/exthelper"
 	"github.com/WillBeebe/nexum/v3/nex"
 	"github.com/WillBeebe/speculum"
@@ -210,13 +212,24 @@ func (e *SpeculumWitnessEngine) HandleTurn(ctx context.Context, client exthelper
 		}
 	}
 	if len(rawPayload) == 0 {
-		return exthelper.TurnResponse{Action: "fail_closed", Summary: "speculum-witness payload is required"}, errors.New("speculum-witness: payload is required (fail closed)")
+		routeEmpty, ferr := speculumcore.TryRouteSpeculumTurn(speculumcore.SpeculumRouteIn{PayloadEmpty: true, PeekUtf8Ok: true, ActionUtf8Ok: true})
+		if ferr != nil {
+			return exthelper.TurnResponse{Action: "fail_closed", Summary: "speculum routing error"}, fariInternalError("speculumcore", "RouteSpeculumTurn", ferr)
+		}
+		return exthelper.TurnResponse{Action: routeEmpty.TurnAction, Summary: routeEmpty.Summary}, errors.New(routeEmpty.ErrMsg)
 	}
 	peekedAction, err := peekStrictAction(rawPayload)
 	if err != nil {
 		return exthelper.TurnResponse{Action: "error", Summary: "invalid speculum-witness payload"}, fmt.Errorf("speculum-witness: parse payload: %w", err)
 	}
-	if peekedAction == "verify_checkpoint" || peekedAction == "inspect_checkpoint" {
+	pStr, _, pTooLong, pUTF8 := prepBoundedStr(peekedAction, 64)
+	cpRoute, cerr := speculumcore.TryRouteSpeculumTurn(speculumcore.SpeculumRouteIn{
+		PayloadEmpty: false, PeekAction: pStr, PeekTooLong: pTooLong, PeekUtf8Ok: pUTF8, ActionUtf8Ok: true,
+	})
+	if cerr != nil {
+		return exthelper.TurnResponse{Action: "error", Summary: "speculum routing error"}, fariInternalError("speculumcore", "RouteSpeculumTurn", cerr)
+	}
+	if cpRoute.Mode == "checkpoint" {
 		var cpPayload ConspectusWitnessPayload
 		if err := decodeStrictJSON(rawPayload, &cpPayload, true); err != nil {
 			return exthelper.TurnResponse{Action: "error", Summary: "invalid speculum-witness checkpoint payload"}, fmt.Errorf("speculum-witness: parse checkpoint payload: %w", err)
@@ -239,14 +252,27 @@ func (e *SpeculumWitnessEngine) HandleTurn(ctx context.Context, client exthelper
 	taskName := firstNonEmpty(payload.TaskName, req.TaskName)
 	reportHash := strings.TrimSpace(payload.ExpectedReportHash)
 	action := strings.ToLower(strings.TrimSpace(payload.Action))
-
-	if action != "" && len(payload.Checks) > 0 {
-		return exthelper.TurnResponse{Action: "fail_closed", Summary: "cannot combine action and checks"}, errors.New("speculum-witness: cannot combine action and checks in one turn")
+	aStr, _, aTooLong, aUTF8 := prepBoundedStr(action, 64)
+	route, rerr := speculumcore.TryRouteSpeculumTurn(speculumcore.SpeculumRouteIn{
+		PayloadEmpty: false, PeekAction: pStr, PeekTooLong: pTooLong, PeekUtf8Ok: pUTF8,
+		ActionNorm: aStr, ActionTooLong: aTooLong, ActionUtf8Ok: aUTF8,
+		ChecksCount:     int64(len(payload.Checks)),
+		SubmitReviewSet: payload.SubmitReview != nil,
+		SubmitReviewVal: payload.SubmitReview != nil && *payload.SubmitReview,
+	})
+	if rerr != nil {
+		return exthelper.TurnResponse{Action: "error", Summary: "speculum routing error"}, fariInternalError("speculumcore", "RouteSpeculumTurn", rerr)
 	}
-	if action == "" && len(payload.Checks) == 0 {
-		return exthelper.TurnResponse{Action: "fail_closed", Summary: "action or checks is required"}, errors.New("speculum-witness: action or checks is required (fail closed)")
+	if !route.Ok {
+		if route.Summary == "unsupported speculum-witness action" {
+			return exthelper.TurnResponse{Action: route.TurnAction, Summary: route.Summary}, fmt.Errorf("speculum-witness: unsupported action %q", payload.Action)
+		}
+		if route.Mode == "validate_policy" {
+			return exthelper.TurnResponse{Action: "fail_closed", Summary: "validate_policy cannot submit witness review"}, errors.New("speculum-witness: validate_policy cannot submit nex_witness_review (use verify or verify_reproduction)")
+		}
+		return exthelper.TurnResponse{Action: route.TurnAction, Summary: route.Summary}, errors.New(route.ErrMsg)
 	}
-	if action == "" {
+	if route.Mode == "artifact_checks" {
 		return e.handleArtifactChecks(ctx, client, swarmID, taskName, reportHash, payload, req.Park)
 	}
 
@@ -260,14 +286,10 @@ func (e *SpeculumWitnessEngine) HandleTurn(ctx context.Context, client exthelper
 		return exthelper.TurnResponse{Action: "error", Summary: "invalid now_utc"}, err
 	}
 
-	switch action {
-	case "validate_policy":
+	if route.Mode == "validate_policy" {
 		return e.handleValidatePolicy(workRoot, swarmID, taskName, now, payload)
-	case "verify", "verify_reproduction", "compare":
-		return e.handleVerify(ctx, client, workRoot, swarmID, taskName, reportHash, action, now, payload, req.Park)
-	default:
-		return exthelper.TurnResponse{Action: "error", Summary: "unsupported speculum-witness action"}, fmt.Errorf("speculum-witness: unsupported action %q", payload.Action)
 	}
+	return e.handleVerify(ctx, client, workRoot, swarmID, taskName, reportHash, action, now, payload, req.Park)
 }
 
 func resolveWorkspaceRoot(enforcedRoot, payloadWorkDir string) (string, error) {
@@ -387,9 +409,6 @@ func (e *SpeculumWitnessEngine) validatePolicyInputs(workRoot string, now time.T
 }
 
 func (e *SpeculumWitnessEngine) handleValidatePolicy(workRoot, swarmID, taskName string, now time.Time, payload SpeculumWitnessPayload) (exthelper.TurnResponse, error) {
-	if payload.SubmitReview != nil && *payload.SubmitReview {
-		return exthelper.TurnResponse{Action: "fail_closed", Summary: "validate_policy cannot submit witness review"}, errors.New("speculum-witness: validate_policy cannot submit nex_witness_review (use verify or verify_reproduction)")
-	}
 	vp, issues := e.validatePolicyInputs(workRoot, now, payload)
 	if len(issues) > 0 {
 		out := buildUnverifiableResult("validate_policy", swarmID, taskName, vp, issues)
@@ -427,11 +446,26 @@ func (e *SpeculumWitnessEngine) handleValidatePolicy(workRoot, swarmID, taskName
 	}, nil
 }
 
-func (e *SpeculumWitnessEngine) handleVerify(ctx context.Context, client exthelper.SidecarClient, workRoot, swarmID, taskName, reportHash, action string, now time.Time, payload SpeculumWitnessPayload, reqPark bool) (exthelper.TurnResponse, error) {
-	submitReview := derefOr(payload.SubmitReview, client != nil && taskName != "")
-	if submitReview && (client == nil || taskName == "" || reportHash == "") {
-		return exthelper.TurnResponse{Action: "error", Summary: "sidecar client, task_name, and expected_report_hash required for nex_witness_review"}, errors.New("speculum-witness: sidecar client, task_name, and expected_report_hash are required to submit nex_witness_review")
+func makeVerifyPrecheckIn(client exthelper.SidecarClient, taskName, reportHash string, hasJob bool, payload SpeculumWitnessPayload) speculumcore.VerifyPrecheckIn {
+	return speculumcore.VerifyPrecheckIn{
+		HasClient: client != nil, TaskNameEmpty: taskName == "", ReportHashEmpty: reportHash == "",
+		SubmitReviewSet: payload.SubmitReview != nil, SubmitReviewVal: payload.SubmitReview != nil && *payload.SubmitReview,
+		HasJob: hasJob, RequireFilesSet: payload.RequireFiles != nil, RequireFilesVal: payload.RequireFiles != nil && *payload.RequireFiles,
+		SharedPathEmpty:  strings.TrimSpace(payload.SharedArtifactPath) == "",
+		OwnerPathEmpty:   strings.TrimSpace(payload.OwnerArtifactPath) == "",
+		WitnessPathEmpty: strings.TrimSpace(payload.WitnessArtifactPath) == "",
 	}
+}
+
+func (e *SpeculumWitnessEngine) handleVerify(ctx context.Context, client exthelper.SidecarClient, workRoot, swarmID, taskName, reportHash, action string, now time.Time, payload SpeculumWitnessPayload, reqPark bool) (exthelper.TurnResponse, error) {
+	preSR, perr := speculumcore.TryPrecheckSpeculumVerify(makeVerifyPrecheckIn(client, taskName, reportHash, false, payload))
+	if perr != nil {
+		return exthelper.TurnResponse{Action: "error", Summary: "speculum precheck error"}, fariInternalError("speculumcore", "PrecheckSpeculumVerify", perr)
+	}
+	if preSR.FatalTurn {
+		return exthelper.TurnResponse{Action: "error", Summary: preSR.FatalSummary}, errors.New(preSR.FatalErr)
+	}
+	submitReview := preSR.SubmitReview
 
 	mcpCalls := 0
 	vp, issues := e.validatePolicyInputs(workRoot, now, payload)
@@ -440,22 +474,16 @@ func (e *SpeculumWitnessEngine) handleVerify(ctx context.Context, client exthelp
 		return finishSpeculumTurn(ctx, client, swarmID, taskName, reportHash, action, out, errors.New(out.Error), mcpCalls, submitReview, derefOr(payload.Park, reqPark), payload.ChallengeNote)
 	}
 
-	requireFiles := derefOr(payload.RequireFiles, true)
-	if vp.job != nil && !requireFiles {
-		issues = append(issues, SpeculumIssue{Code: string(speculum.ReasonInvalidInput), Detail: "testis challenge mode requires actual local artifact files (require_files cannot be false)"})
+	prePost, pperr := speculumcore.TryPrecheckSpeculumVerify(makeVerifyPrecheckIn(client, taskName, reportHash, vp.job != nil, payload))
+	if pperr != nil {
+		return exthelper.TurnResponse{Action: "error", Summary: "speculum precheck error"}, fariInternalError("speculumcore", "PrecheckSpeculumVerify", pperr)
+	}
+	if !prePost.Ok {
+		issues = append(issues, SpeculumIssue{Code: prePost.IssueCode, Detail: prePost.IssueDetail})
 		out := buildUnverifiableResult(action, swarmID, taskName, vp, issues)
 		return finishSpeculumTurn(ctx, client, swarmID, taskName, reportHash, action, out, errors.New(out.Error), mcpCalls, submitReview, derefOr(payload.Park, reqPark), payload.ChallengeNote)
 	}
-	if vp.job != nil && strings.TrimSpace(payload.SharedArtifactPath) != "" {
-		issues = append(issues, SpeculumIssue{Code: string(speculum.ReasonInvalidInput), Detail: "testis challenge mode requires separate owner and witness artifact files (shared_artifact_path is not permitted)"})
-		out := buildUnverifiableResult(action, swarmID, taskName, vp, issues)
-		return finishSpeculumTurn(ctx, client, swarmID, taskName, reportHash, action, out, errors.New(out.Error), mcpCalls, submitReview, derefOr(payload.Park, reqPark), payload.ChallengeNote)
-	}
-	if strings.TrimSpace(payload.SharedArtifactPath) != "" && (strings.TrimSpace(payload.OwnerArtifactPath) != "" || strings.TrimSpace(payload.WitnessArtifactPath) != "") {
-		issues = append(issues, SpeculumIssue{Code: string(speculum.ReasonInvalidInput), Detail: "cannot combine shared_artifact_path with owner_artifact_path or witness_artifact_path"})
-		out := buildUnverifiableResult(action, swarmID, taskName, vp, issues)
-		return finishSpeculumTurn(ctx, client, swarmID, taskName, reportHash, action, out, errors.New(out.Error), mcpCalls, submitReview, derefOr(payload.Park, reqPark), payload.ChallengeNote)
-	}
+	requireFiles := prePost.RequireFiles
 
 	ownerEnv, witnessEnv, witnessSupplied, calls, loadIssues := loadAttestations(ctx, client, workRoot, swarmID, taskName, payload)
 	mcpCalls += calls
@@ -576,19 +604,26 @@ func (e *SpeculumWitnessEngine) handleVerify(ctx context.Context, client exthelp
 		out.RequestID = vp.job.ID()
 	}
 
-	if comp.Verdict == speculum.VerdictReproduced {
-		out.Verdict = string(speculum.VerdictReproduced)
-		out.Status = string(speculum.StatusOK)
-		out.Passed = true
-		out.Dissent = false
+	cv, cerr := speculumcore.TryEvaluateComparisonVerdict(speculumcore.CompareVerdictIn{
+		IsUnverifiable: false,
+		IsReproduced:   comp.Verdict == speculum.VerdictReproduced,
+		HasFirstDiff:   fileComp != nil && fileComp.FirstDiffOffset != nil,
+		SubmitReview:   submitReview,
+		HasClient:      client != nil,
+		TaskNameEmpty:  taskName == "",
+	})
+	if cerr != nil {
+		return finishSpeculumTurn(ctx, client, swarmID, taskName, reportHash, action, out, fariInternalError("speculumcore", "EvaluateComparisonVerdict", cerr), mcpCalls, submitReview, derefOr(payload.Park, reqPark), payload.ChallengeNote)
+	}
+	out.Verdict = cv.Verdict
+	out.Status = cv.Status
+	out.Passed = cv.Passed
+	out.Dissent = cv.Dissent
+	if !cv.Dissent {
 		return finishSpeculumTurn(ctx, client, swarmID, taskName, reportHash, action, out, nil, mcpCalls, submitReview, derefOr(payload.Park, reqPark), payload.ChallengeNote)
 	}
 
 	// VerdictSignedMismatch: both independent Ed25519 attestations & local files verified, yet bytes differ.
-	out.Verdict = string(speculum.VerdictSignedMismatch)
-	out.Status = string(speculum.StatusAttention)
-	out.Passed = false
-	out.Dissent = true
 	var firstDiff *int64
 	if fileComp != nil && fileComp.FirstDiffOffset != nil {
 		v := *fileComp.FirstDiffOffset
@@ -671,44 +706,44 @@ func verifyAbsentWitness(action, swarmID, taskName, workRoot string, vp verified
 	return out, unavailErr
 }
 
+func buildRoleAttPinsIn(att speculum.Attestation, vp verifiedPolicy, challengeOK bool, now time.Time) speculumcore.RoleAttPinsIn {
+	when, whenErr := time.Parse(time.RFC3339Nano, att.CreatedAtUTC)
+	in := speculumcore.RoleAttPinsIn{
+		VerifyOk: true, AttSource: att.SourceRevision, PinnedSource: vp.sourceRevision,
+		AttRecipe: att.RecipeDigest, PinnedRecipe: vp.recipeDigest,
+		HasJob: vp.job != nil, ChallengeOk: challengeOK,
+		CreatedValid: whenErr == nil, CreatedAfterNow: whenErr == nil && when.After(now),
+	}
+	if vp.challengeIssued != nil {
+		in.HasIssued = true
+		in.CreatedBeforeIssued = whenErr == nil && when.Before(*vp.challengeIssued)
+		in.NowBeforeExpiry = now.Before(vp.challengeIssued.Add(witness.Lifetime))
+	}
+	return in
+}
+
 func verifySingleRoleAttestation(role string, env *speculum.AttestationEnvelope, pinnedKey nex.Public, vp verifiedPolicy, now time.Time) (speculum.Attestation, string, []SpeculumIssue) {
 	att, pktHash, err := speculum.VerifyAttestation(env, pinnedKey)
 	if err != nil {
-		return speculum.Attestation{}, "", []SpeculumIssue{{
-			Side:   role,
-			Code:   classifySpeculumVerifyErr(err),
-			Detail: fmt.Sprintf("verify %s attestation: %v", role, err),
-		}}
+		return speculum.Attestation{}, "", []SpeculumIssue{{Side: role, Code: classifySpeculumVerifyErr(err), Detail: fmt.Sprintf("verify %s attestation: %v", role, err)}}
+	}
+	var challengeErr error
+	if vp.job != nil {
+		_, challengeErr = vp.job.Verify(role, env, now)
+	}
+	pinRes, perr := speculumcore.TryEvaluateRoleAttestationPins(buildRoleAttPinsIn(att, vp, challengeErr == nil, now))
+	if perr != nil {
+		return speculum.Attestation{}, "", []SpeculumIssue{{Side: role, Code: string(speculum.ReasonInvalidAttestation), Detail: fariInternalError("speculumcore", "EvaluateRoleAttestationPins", perr).Error()}}
 	}
 	var issues []SpeculumIssue
-	if att.SourceRevision != vp.sourceRevision {
-		issues = append(issues, SpeculumIssue{
-			Side:   role,
-			Code:   string(speculum.ReasonExpectedSourceMismatch),
-			Detail: fmt.Sprintf("%s attestation source_revision %q does not match pinned %q", role, att.SourceRevision, vp.sourceRevision),
-		})
+	if pinRes.SourceMismatch {
+		issues = append(issues, SpeculumIssue{Side: role, Code: string(speculum.ReasonExpectedSourceMismatch), Detail: fmt.Sprintf("%s attestation source_revision %q does not match pinned %q", role, att.SourceRevision, vp.sourceRevision)})
 	}
-	if att.RecipeDigest != vp.recipeDigest {
-		issues = append(issues, SpeculumIssue{
-			Side:   role,
-			Code:   string(speculum.ReasonExpectedRecipeMismatch),
-			Detail: fmt.Sprintf("%s attestation recipe_digest %s does not match pinned %s", role, att.RecipeDigest, vp.recipeDigest),
-		})
+	if pinRes.RecipeMismatch {
+		issues = append(issues, SpeculumIssue{Side: role, Code: string(speculum.ReasonExpectedRecipeMismatch), Detail: fmt.Sprintf("%s attestation recipe_digest %s does not match pinned %s", role, att.RecipeDigest, vp.recipeDigest)})
 	}
-	if vp.job != nil {
-		if _, err := vp.job.Verify(role, env, now); err != nil {
-			code := ReasonChallengeInvalid
-			if when, perr := time.Parse(time.RFC3339Nano, att.CreatedAtUTC); perr != nil || when.After(now) {
-				code = ReasonChallengeExpired
-			} else if vp.challengeIssued != nil && (when.Before(*vp.challengeIssued) || !now.Before(vp.challengeIssued.Add(witness.Lifetime))) {
-				code = ReasonChallengeExpired
-			}
-			issues = append(issues, SpeculumIssue{
-				Side:   role,
-				Code:   code,
-				Detail: fmt.Sprintf("verify %s challenge reply: %v", role, err),
-			})
-		}
+	if pinRes.ChallengeFailed {
+		issues = append(issues, SpeculumIssue{Side: role, Code: pinRes.ChallengeCode, Detail: fmt.Sprintf("verify %s challenge reply: %v", role, challengeErr)})
 	}
 	return att, pktHash, issues
 }
@@ -1253,6 +1288,23 @@ func buildUnverifiableResult(action, swarmID, taskName string, vp verifiedPolicy
 }
 
 func collectReasonCodes(issues []SpeculumIssue) []string {
+	if len(issues) == 0 {
+		return nil
+	}
+	raw := make([]string, 0, len(issues))
+	canFari := len(issues) <= 128
+	for _, iss := range issues {
+		if len(iss.Code) > 64 {
+			canFari = false
+		}
+		raw = append(raw, iss.Code)
+	}
+	if canFari {
+		res, err := speculumcore.TryDedupReasonCodes(raw, false)
+		if err == nil && res.Ok {
+			return res.Val
+		}
+	}
 	codes := make([]string, 0, len(issues))
 	seen := make(map[string]bool, len(issues))
 	for _, iss := range issues {
@@ -1318,74 +1370,68 @@ func formatSpeculumAssessment(action, taskName string, out SpeculumVerifyResult,
 }
 
 func classifyPairError(err error, raw *tessera.Pair) string {
-	if raw != nil && len(raw.Owner.Signing) > 0 && len(raw.Witness.Signing) > 0 && speculum.SameSigner(raw.Owner, raw.Witness) {
-		return string(speculum.ReasonSameSigner)
-	}
+	sameSignerObj := raw != nil && len(raw.Owner.Signing) > 0 && len(raw.Witness.Signing) > 0 && speculum.SameSigner(raw.Owner, raw.Witness)
 	msg := err.Error()
-	switch {
-	case strings.Contains(msg, "share a signing key"):
-		return string(speculum.ReasonSameSigner)
-	case strings.Contains(msg, "fingerprint does not match pin"):
-		return ReasonPairFingerprintMismatch
-	case strings.Contains(msg, "share an encryption key"), strings.Contains(msg, "invalid key"):
-		return string(speculum.ReasonInvalidKey)
-	case strings.Contains(msg, "noncanonical"), strings.Contains(msg, "unexpected pairing schema"):
-		return string(speculum.ReasonInvalidJSON)
-	default:
+	code, ferr := speculumcore.TryClassifyPairErrorCode(
+		sameSignerObj,
+		strings.Contains(msg, "share a signing key"),
+		strings.Contains(msg, "fingerprint does not match pin"),
+		strings.Contains(msg, "share an encryption key"),
+		strings.Contains(msg, "invalid key"),
+		strings.Contains(msg, "noncanonical"),
+		strings.Contains(msg, "unexpected pairing schema"),
+	)
+	if ferr != nil {
 		return string(speculum.ReasonInvalidInput)
 	}
+	return code
 }
 
 func classifyChallengeError(err error) string {
-	msg := err.Error()
-	if strings.Contains(msg, "outside its time window") {
-		return ReasonChallengeExpired
+	code, ferr := speculumcore.TryClassifyChallengeErrorCode(strings.Contains(err.Error(), "outside its time window"))
+	if ferr != nil {
+		return ReasonChallengeInvalid
 	}
-	return ReasonChallengeInvalid
+	return code
 }
 
 func classifySpeculumVerifyErr(err error) string {
-	switch {
-	case errors.Is(err, speculum.ErrSignatureInvalid):
-		return string(speculum.ReasonSignatureInvalid)
-	case errors.Is(err, speculum.ErrTamperedAttestation):
-		return string(speculum.ReasonTamperedAttestation)
-	case errors.Is(err, speculum.ErrInvalidKey):
-		return string(speculum.ReasonInvalidKey)
-	case errors.Is(err, speculum.ErrMissingData):
-		return string(speculum.ReasonMissingData)
-	default:
+	code, ferr := speculumcore.TryClassifySpeculumVerifyCode(
+		errors.Is(err, speculum.ErrSignatureInvalid),
+		errors.Is(err, speculum.ErrTamperedAttestation),
+		errors.Is(err, speculum.ErrInvalidKey),
+		errors.Is(err, speculum.ErrMissingData),
+	)
+	if ferr != nil {
 		return string(speculum.ReasonInvalidAttestation)
 	}
+	return code
 }
 
 func classifyLocalFileError(err error) string {
-	switch {
-	case errors.Is(err, errSymlinkRejected):
-		return ReasonSymlinkRejected
-	case errors.Is(err, errPathEscape):
-		return ReasonPathEscape
-	case errors.Is(err, speculum.ErrMissingData), errors.Is(err, os.ErrNotExist):
-		return string(speculum.ReasonArtifactFileMissing)
-	default:
+	code, ferr := speculumcore.TryClassifyLocalFileCode(
+		errors.Is(err, errSymlinkRejected),
+		errors.Is(err, errPathEscape),
+		errors.Is(err, speculum.ErrMissingData) || errors.Is(err, os.ErrNotExist),
+	)
+	if ferr != nil {
 		return string(speculum.ReasonInvalidInput)
 	}
+	return code
 }
 
 func validateSourceRevision(val string) error {
-	if len(val) == 0 {
-		return errors.New("source_revision must not be empty")
+	hasCtl := strings.IndexFunc(val, func(r rune) bool { return r == 0 || unicode.IsControl(r) }) >= 0
+	s, empty, tooLong, utf8OK := prepBoundedStr(val, 512)
+	res, err := speculumcore.TryValidateSourceRevision(s, empty, tooLong, utf8OK, strings.TrimSpace(val) != val, hasCtl, int64(speculum.MaxSourceRevisionBytes))
+	if err != nil {
+		return fariInternalError("speculumcore", "ValidateSourceRevision", err)
 	}
-	if len(val) > speculum.MaxSourceRevisionBytes {
-		return fmt.Errorf("source_revision exceeds %d bytes", speculum.MaxSourceRevisionBytes)
-	}
-	if strings.TrimSpace(val) != val {
-		return errors.New("source_revision must not have leading or trailing whitespace")
-	}
-	for _, r := range val {
-		if r == 0 || unicode.IsControl(r) {
-			return errors.New("source_revision contains disallowed control characters")
+	if !res.Ok {
+		if len(val) > speculum.MaxSourceRevisionBytes {
+			return fmt.Errorf("source_revision exceeds %d bytes", speculum.MaxSourceRevisionBytes)
 		}
+		return errors.New(res.Message)
 	}
 	return nil
 }
@@ -1420,6 +1466,12 @@ func setIfNonEmpty(m map[string]any, k, v string) {
 }
 
 func countLines(s string) int {
+	if len(s) <= 65536 {
+		res, err := filespolicy.TryCountLinesBounded(s, true)
+		if err == nil && res.Ok {
+			return int(res.Val)
+		}
+	}
 	if s == "" {
 		return 0
 	}

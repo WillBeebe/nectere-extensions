@@ -12,8 +12,8 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"time"
 
+	"github.com/WillBeebe/nectere-extensions/cmd/nectere-speculum-witness/engine/internal/speculumw5/conspectus"
 	"github.com/WillBeebe/nectere/v2/exthelper"
 )
 
@@ -345,26 +345,46 @@ func (c *ConspectusCheckpoint) Verify(pub ed25519.PublicKey) (string, error) {
 	if err := conspectusValidateCheckpointStructure(c); err != nil {
 		return "", err
 	}
-	if !isLowerHex64(c.HistoryHead) {
-		return "", errors.New("conspectus: checkpoint history_head must be lowercase 64-hex SHA-256")
+	hhStr, _, hhTooLong, hhUTF8 := prepBoundedStr(c.HistoryHead, 128)
+	pkStr, pkEmpty, pkTooLong, pkUTF8 := prepBoundedStr(c.ObserverPubKey, 128)
+	pinnedHex := hex.EncodeToString(pub)
+
+	sigVerified := false
+	var digest string
+	var canonical []byte
+	sigBytes, sigErr := conspectusDecodeSignature(c.Signature)
+	if sigErr == nil {
+		var cerr error
+		canonical, cerr = conspectusCanonicalUnsignedBytes(c)
+		if cerr != nil {
+			return "", cerr
+		}
+		sigVerified = ed25519.Verify(pub, conspectusSigningPreimage(canonical), sigBytes)
+		if sigVerified {
+			digest = conspectusDigestBytes(canonical, sigBytes)
+		}
 	}
-	if c.ObserverPubKey != "" && c.ObserverPubKey != hex.EncodeToString(pub) {
-		return "", fmt.Errorf("conspectus: checkpoint observer_pub_key %q does not match pinned observer key", c.ObserverPubKey)
+	verRes, verr := conspectus.TryVerifyCheckpointSigAndHead(conspectus.VerifySigMetaIn{
+		IsNil: false, PubLen: int64(len(pub)),
+		HistoryHead: hhStr, HistoryHeadTooLong: hhTooLong, HistoryHeadUtf8Ok: hhUTF8,
+		ObserverPubKey: pkStr, ObserverPubKeyEmpty: pkEmpty, ObserverPubKeyTooLong: pkTooLong, ObserverPubKeyUtf8Ok: pkUTF8,
+		PinnedPubHex: pinnedHex, SigVerified: sigVerified && sigErr == nil, ComputedDigest: digest,
+	})
+	if verr != nil {
+		return "", fariInternalError("conspectus", "VerifyCheckpointSigAndHead", verr)
 	}
-	sigBytes, err := conspectusDecodeSignature(c.Signature)
-	if err != nil {
-		return "", err
-	}
-	canonical, err := conspectusCanonicalUnsignedBytes(c)
-	if err != nil {
-		return "", err
-	}
-	if !ed25519.Verify(pub, conspectusSigningPreimage(canonical), sigBytes) {
-		return "", errors.New("conspectus: invalid Ed25519 checkpoint signature")
-	}
-	digest := conspectusDigestBytes(canonical, sigBytes)
-	if c.HistoryHead != digest {
-		return "", fmt.Errorf("conspectus: checkpoint history_head mismatch: got %s want %s", c.HistoryHead, digest)
+	if !verRes.Ok {
+		switch verRes.Code {
+		case "sig_invalid":
+			if sigErr != nil {
+				return "", sigErr
+			}
+			return "", errors.New(verRes.Message)
+		case "digest_mismatch":
+			return "", fmt.Errorf("conspectus: checkpoint history_head mismatch: got %s want %s", c.HistoryHead, digest)
+		default:
+			return "", errors.New(verRes.Message)
+		}
 	}
 	return digest, nil
 }
@@ -372,23 +392,45 @@ func (c *ConspectusCheckpoint) Verify(pub ed25519.PublicKey) (string, error) {
 // ComputeChangedByteRanges computes the minimal 0-based enclosing byte range [Offset, Offset+Length)
 // covering all differences between before and after. Identical slices return nil.
 func ComputeChangedByteRanges(before, after []byte) []ConspectusByteRange {
-	if bytes.Equal(before, after) {
-		return nil
+	if len(before) <= streamChunkSize && len(after) <= streamChunkSize {
+		out, err := conspectus.TryComputeChangedRangeBounded(before, after)
+		if err != nil || !out.Changed {
+			return nil
+		}
+		return []ConspectusByteRange{{Offset: out.Offset, Length: out.Length}}
 	}
 	minLen := min(len(before), len(after))
 	prefix := 0
-	for prefix < minLen && before[prefix] == after[prefix] {
-		prefix++
+	for prefix < minLen {
+		n := min(streamChunkSize, minLen-prefix)
+		p, err := conspectus.TryChunkCommonPrefix(before[prefix:prefix+n], after[prefix:prefix+n])
+		if err != nil {
+			break
+		}
+		prefix += int(p)
+		if int(p) < n {
+			break
+		}
 	}
 	suffix, maxSuffix := 0, minLen-prefix
-	for suffix < maxSuffix && before[len(before)-1-suffix] == after[len(after)-1-suffix] {
-		suffix++
+	for suffix < maxSuffix {
+		n := min(streamChunkSize, maxSuffix-suffix)
+		endB := len(before) - suffix
+		endA := len(after) - suffix
+		s, err := conspectus.TryChunkCommonSuffix(before[endB-n:endB], after[endA-n:endA], int64(n))
+		if err != nil {
+			break
+		}
+		suffix += int(s)
+		if int(s) < n {
+			break
+		}
 	}
-	length := int64(max(len(before), len(after)) - suffix - prefix)
-	if length <= 0 {
+	fin, err := conspectus.TryFinalizeChangedRange(int64(len(before)), int64(len(after)), int64(prefix), int64(suffix))
+	if err != nil || !fin.Changed {
 		return nil
 	}
-	return []ConspectusByteRange{{Offset: int64(prefix), Length: length}}
+	return []ConspectusByteRange{{Offset: fin.Offset, Length: fin.Length}}
 }
 
 // VerifyConspectusCheckpoints performs full fail-closed cryptographic, history-chain,
@@ -431,23 +473,37 @@ func VerifyConspectusCheckpoints(pre, post *ConspectusCheckpoint, params Conspec
 	}
 	out.PostDigest, out.HistoryHead = postDigest, postDigest
 
-	switch {
-	case pre.Phase != "pre":
-		return fail(fmt.Errorf("conspectus: pre checkpoint phase = %q, want \"pre\"", pre.Phase))
-	case post.Phase != "post":
-		return fail(fmt.Errorf("conspectus: post checkpoint phase = %q, want \"post\"", post.Phase))
-	case post.Sequence <= pre.Sequence:
-		return fail(fmt.Errorf("conspectus: post sequence %d must exceed pre sequence %d", post.Sequence, pre.Sequence))
-	case params.ExpectedPrevHead != "" && pre.PrevHead != params.ExpectedPrevHead:
-		return fail(fmt.Errorf("conspectus: pre prev_head mismatch: got %s want %s", pre.PrevHead, params.ExpectedPrevHead))
-	case post.PrevHead != preDigest:
-		return fail(fmt.Errorf("conspectus: broken history chain: post.prev_head %s != pre.digest %s", post.PrevHead, preDigest))
-	case postDigest != params.ExpectedHistoryHead:
-		return fail(fmt.Errorf("conspectus: stale or mismatched history_head: got %s want %s", postDigest, params.ExpectedHistoryHead))
-	case pre.LeaseGeneration != params.ExpectedLeaseGeneration || post.LeaseGeneration != params.ExpectedLeaseGeneration:
-		return fail(fmt.Errorf("conspectus: lease_generation mismatch: pre=%d post=%d want=%d", pre.LeaseGeneration, post.LeaseGeneration, params.ExpectedLeaseGeneration))
-	case pre.GrantDigest != params.ExpectedGrantDigest || post.GrantDigest != params.ExpectedGrantDigest:
-		return fail(fmt.Errorf("conspectus: substituted or mismatched grant_digest: pre=%s post=%s want=%s", pre.GrantDigest, post.GrantDigest, params.ExpectedGrantDigest))
+	chainRes, cerr := conspectus.TryVerifyChainInvariants(conspectus.ChainMetaIn{
+		PrePhase: pre.Phase, PostPhase: post.Phase, PreSeq: pre.Sequence, PostSeq: post.Sequence,
+		ExpectedPrevHead: params.ExpectedPrevHead, PrePrevHead: pre.PrevHead, PostPrevHead: post.PrevHead,
+		PreDigest: preDigest, PostDigest: postDigest, ExpectedHistoryHead: params.ExpectedHistoryHead,
+		PreLeaseGen: pre.LeaseGeneration, PostLeaseGen: post.LeaseGeneration, ExpectedLeaseGen: params.ExpectedLeaseGeneration,
+		PreGrantDigest: pre.GrantDigest, PostGrantDigest: post.GrantDigest, ExpectedGrantDigest: params.ExpectedGrantDigest,
+	})
+	if cerr != nil {
+		return fail(fariInternalError("conspectus", "VerifyChainInvariants", cerr))
+	}
+	if !chainRes.Ok {
+		switch chainRes.Code {
+		case "pre_phase":
+			return fail(fmt.Errorf("conspectus: pre checkpoint phase = %q, want \"pre\"", pre.Phase))
+		case "post_phase":
+			return fail(fmt.Errorf("conspectus: post checkpoint phase = %q, want \"post\"", post.Phase))
+		case "seq_order":
+			return fail(fmt.Errorf("conspectus: post sequence %d must exceed pre sequence %d", post.Sequence, pre.Sequence))
+		case "prev_head":
+			return fail(fmt.Errorf("conspectus: pre prev_head mismatch: got %s want %s", pre.PrevHead, params.ExpectedPrevHead))
+		case "broken_chain":
+			return fail(fmt.Errorf("conspectus: broken history chain: post.prev_head %s != pre.digest %s", post.PrevHead, preDigest))
+		case "stale_head":
+			return fail(fmt.Errorf("conspectus: stale or mismatched history_head: got %s want %s", postDigest, params.ExpectedHistoryHead))
+		case "lease_gen":
+			return fail(fmt.Errorf("conspectus: lease_generation mismatch: pre=%d post=%d want=%d", pre.LeaseGeneration, post.LeaseGeneration, params.ExpectedLeaseGeneration))
+		case "grant_digest":
+			return fail(fmt.Errorf("conspectus: substituted or mismatched grant_digest: pre=%s post=%s want=%s", pre.GrantDigest, post.GrantDigest, params.ExpectedGrantDigest))
+		default:
+			return fail(errors.New(chainRes.Message))
+		}
 	}
 	if err := conspectusVerifyBindings(pre, post, params); err != nil {
 		return fail(err)
@@ -486,44 +542,52 @@ func (e *ConspectusWitnessEngine) HandleTurn(ctx context.Context, client exthelp
 	taskName := firstNonEmpty(payload.TaskName, req.TaskName)
 	reportHash := strings.TrimSpace(payload.ExpectedReportHash)
 	action := strings.ToLower(strings.TrimSpace(payload.Action))
-
-	if action != "" && len(payload.Checks) > 0 {
-		return exthelper.TurnResponse{Action: "fail_closed", Summary: "cannot combine action and checks"}, errors.New("conspectus-witness: cannot combine action and checks in one turn")
+	actStr, _, actTooLong, actUTF8 := prepBoundedStr(action, 64)
+	route, rerr := conspectus.TryRouteConspectusTurn(conspectus.TurnRouteIn{
+		PayloadEmpty: false, ChecksCount: int64(len(payload.Checks)),
+		ActionNorm: actStr, ActionTooLong: actTooLong, ActionUtf8Ok: actUTF8,
+		SubmitReviewSet: payload.SubmitReview != nil, SubmitReviewVal: payload.SubmitReview != nil && *payload.SubmitReview,
+		HasClient: client != nil, TaskNameEmpty: taskName == "", ReportHashEmpty: reportHash == "",
+		BundleShaPresent: payload.ExpectedBundleSHA256 != "", BundleShaValidHex64: isLowerHex64(payload.ExpectedBundleSHA256),
+	})
+	if rerr != nil {
+		return exthelper.TurnResponse{Action: "error", Summary: "conspectus routing failure"}, fariInternalError("conspectus", "RouteConspectusTurn", rerr)
 	}
-	if action == "" && len(payload.Checks) == 0 {
-		return exthelper.TurnResponse{Action: "fail_closed", Summary: "action or checks is required"}, errors.New("conspectus-witness: action or checks is required (fail closed)")
+	if !route.Ok && route.Mode != "inspect" && route.Mode != "verify" {
+		if route.Summary == "unsupported conspectus-witness action" {
+			return exthelper.TurnResponse{Action: route.TurnAction, Summary: route.Summary}, fmt.Errorf("conspectus-witness: unsupported action %q", payload.Action)
+		}
+		return exthelper.TurnResponse{Action: route.TurnAction, Summary: route.Summary}, errors.New(route.ErrMsg)
 	}
-	if action == "" {
+	if route.Mode == "artifact_checks" {
 		return e.handleArtifactChecks(ctx, client, swarmID, taskName, reportHash, payload, req.Park)
 	}
-	switch action {
-	case "inspect", "verify", "inspect_checkpoint", "verify_checkpoint":
-		return handleCheckpointTurn(ctx, client, auth, req, swarmID, taskName, reportHash, action, payload, conspectusAgentName)
-	default:
-		return exthelper.TurnResponse{Action: "error", Summary: "unsupported conspectus-witness action"}, fmt.Errorf("conspectus-witness: unsupported action %q", payload.Action)
-	}
+	return handleCheckpointTurn(ctx, client, auth, req, swarmID, taskName, reportHash, action, payload, conspectusAgentName)
 }
 
 func handleCheckpointTurn(ctx context.Context, client exthelper.SidecarClient, auth exthelper.ExecAuthEnvelope, req exthelper.TurnRequest, swarmID, taskName, reportHash, action string, payload ConspectusWitnessPayload, agentLabel string) (exthelper.TurnResponse, error) {
-	submitReview := false
-	isInspect := action == "inspect" || action == "inspect_checkpoint"
-	if isInspect {
-		if payload.SubmitReview != nil && *payload.SubmitReview {
-			return exthelper.TurnResponse{Action: "fail_closed", Summary: "inspect cannot submit witness review"}, errors.New("conspectus-witness: inspect cannot submit nex_witness_review (use verify or verify_checkpoint)")
-		}
-	} else {
-		submitReview = derefOr(payload.SubmitReview, client != nil && taskName != "")
-		if submitReview && (client == nil || taskName == "" || reportHash == "") {
-			return exthelper.TurnResponse{Action: "error", Summary: "sidecar client, task_name, and expected_report_hash required for nex_witness_review"}, errors.New("conspectus-witness: sidecar client, task_name, and expected_report_hash are required to submit nex_witness_review")
-		}
+	actStr, _, actTooLong, actUTF8 := prepBoundedStr(action, 64)
+	route, rerr := conspectus.TryRouteConspectusTurn(conspectus.TurnRouteIn{
+		PayloadEmpty: false, ChecksCount: 0,
+		ActionNorm: actStr, ActionTooLong: actTooLong, ActionUtf8Ok: actUTF8,
+		SubmitReviewSet: payload.SubmitReview != nil, SubmitReviewVal: payload.SubmitReview != nil && *payload.SubmitReview,
+		HasClient: client != nil, TaskNameEmpty: taskName == "", ReportHashEmpty: reportHash == "",
+		BundleShaPresent: payload.ExpectedBundleSHA256 != "", BundleShaValidHex64: isLowerHex64(payload.ExpectedBundleSHA256),
+	})
+	if rerr != nil {
+		return exthelper.TurnResponse{Action: "error", Summary: "conspectus routing failure"}, fariInternalError("conspectus", "RouteConspectusTurn", rerr)
 	}
+	if !route.Ok && route.Summary != "invalid expected_bundle_sha256 format" {
+		return exthelper.TurnResponse{Action: route.TurnAction, Summary: route.Summary}, errors.New(route.ErrMsg)
+	}
+	submitReview := route.SubmitReview
 
 	params := conspectusParamsFromPayload(payload, auth, req, swarmID, taskName)
 	if _, _, _, _, err := conspectusValidateVerifyPins(params); err != nil {
 		return exthelper.TurnResponse{Action: "fail_closed", Summary: "invalid conspectus verification pins"}, err
 	}
-	if payload.ExpectedBundleSHA256 != "" && !isLowerHex64(payload.ExpectedBundleSHA256) {
-		return exthelper.TurnResponse{Action: "fail_closed", Summary: "invalid expected_bundle_sha256 format"}, errors.New("conspectus-witness: expected_bundle_sha256 must be lowercase 64-hex SHA-256")
+	if !route.Ok {
+		return exthelper.TurnResponse{Action: route.TurnAction, Summary: route.Summary}, errors.New(route.ErrMsg)
 	}
 	if err := conspectusCheckSourceAmbiguity(payload); err != nil {
 		return exthelper.TurnResponse{Action: "fail_closed", Summary: "ambiguous checkpoint input source"}, err
@@ -574,82 +638,5 @@ func handleCheckpointTurn(ctx context.Context, client exthelper.SidecarClient, a
 }
 
 func (e *ConspectusWitnessEngine) handleArtifactChecks(ctx context.Context, client exthelper.SidecarClient, swarmID, taskName, reportHash string, payload ConspectusWitnessPayload, reqPark bool) (exthelper.TurnResponse, error) {
-	submitReview := derefOr(payload.SubmitReview, client != nil && taskName != "")
-	if submitReview && (client == nil || taskName == "" || reportHash == "") {
-		return exthelper.TurnResponse{Action: "error", Summary: "sidecar client, task_name, and expected_report_hash required for nex_witness_review"}, errors.New("conspectus-witness: sidecar client, task_name, and expected_report_hash are required to submit nex_witness_review")
-	}
-	results := make([]ArtifactCheckResult, 0, len(payload.Checks))
-	passedAllRequired, passedCount, failedCount, mcpCalls := true, 0, 0, 0
-	for idx, chk := range payload.Checks {
-		res, calls := runConspectusArtifactCheck(ctx, client, swarmID, taskName, firstNonEmpty(chk.Name, fmt.Sprintf("check_%d", idx+1)), chk)
-		mcpCalls += calls
-		results = append(results, res)
-		if res.Passed {
-			passedCount++
-		} else {
-			failedCount++
-			passedAllRequired = passedAllRequired && !res.Required
-		}
-	}
-	dissent := !passedAllRequired
-	assessment := formatConspectusGateAssessment(taskName, passedCount, len(results), results, payload.ChallengeNote)
-	out := ArtifactWitnessResult{
-		SwarmID: swarmID, TaskName: taskName, Passed: passedAllRequired, Dissent: dissent,
-		ChecksTotal: len(results), ChecksPassed: passedCount, ChecksFailed: failedCount,
-		Assessment: assessment, Results: results,
-	}
-	if submitReview {
-		if err := ctx.Err(); err != nil {
-			return exthelper.TurnResponse{Action: "review_failed", Summary: "context cancelled before nex_witness_review", Data: out, MCPCalls: mcpCalls}, err
-		}
-		if err := postWitnessReview(ctx, client, swarmID, taskName, dissent, assessment, derefOr(payload.Park, reqPark), reportHash); err != nil {
-			return exthelper.TurnResponse{Action: "review_failed", Summary: "artifact checks ran but nex_witness_review failed", Data: out, MCPCalls: mcpCalls + 1}, err
-		}
-		mcpCalls++
-		out.ReviewSubmitted = true
-	}
-	action := "approve"
-	if dissent {
-		action = "dissent"
-	}
-	return exthelper.TurnResponse{
-		Action: action, Data: out, MCPCalls: mcpCalls,
-		Summary: fmt.Sprintf("conspectus-witness %s on %s (%d/%d checks passed, review_submitted=%v)", action, firstNonEmpty(taskName, "<local>"), passedCount, len(results), out.ReviewSubmitted),
-	}, nil
-}
-
-func runConspectusArtifactCheck(ctx context.Context, client exthelper.SidecarClient, swarmID, taskName, name string, chk ArtifactCheckSpec) (res ArtifactCheckResult, mcpCalls int) {
-	start := time.Now()
-	defer func() { res.DurationMs = time.Since(start).Milliseconds() }()
-	kind := strings.ToLower(strings.TrimSpace(chk.Kind))
-	res = ArtifactCheckResult{Name: name, Kind: kind, Required: derefOr(chk.Required, true)}
-	if kind != "artifact_check" {
-		res.Detail = fmt.Sprintf("unsupported check kind %q (conspectus-checkpoint-witness allows artifact_check only)", chk.Kind)
-		return
-	}
-	if strings.TrimSpace(chk.Path) != "" {
-		res.Detail = "filesystem path reads are not permitted by conspectus-checkpoint-witness artifact_check"
-		return
-	}
-	var content string
-	var err error
-	if chk.InlineContent != "" {
-		content = chk.InlineContent
-	} else {
-		var raw []byte
-		raw, mcpCalls, err = readVerifiedMCPArtifact(ctx, client, swarmID, taskName, strings.TrimSpace(chk.Slot))
-		if err == nil {
-			content = string(raw)
-		}
-	}
-	if err == nil {
-		err = evaluateContentAssertions(content, chk)
-	}
-	if err != nil {
-		res.Detail = err.Error()
-		return
-	}
-	res.Passed = true
-	res.Detail = fmt.Sprintf("artifact_check verified (%d bytes)", len(content))
-	return
+	return runArtifactChecksTurn(ctx, client, swarmID, taskName, reportHash, payload.Checks, payload.SubmitReview, payload.Park, payload.ChallengeNote, reqPark, conspectusAgentName, "conspectus-witness")
 }

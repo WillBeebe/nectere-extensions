@@ -1,0 +1,520 @@
+fari 5
+
+export application speculum_witness_core
+
+profile
+    name "speculum_witness_core"
+    max_loop_steps 262144
+    max_alloc_bytes 33554432
+    max_call_depth 24
+end
+
+export record CoreErr
+    ok: Bool
+    code: Utf8<0, 64>
+    message: Utf8<0, 512>
+end
+
+export record SpeculumRouteIn
+    payload_empty: Bool
+    peek_action: Utf8<0, 64>
+    peek_too_long: Bool
+    peek_utf8_ok: Bool
+    action_norm: Utf8<0, 64>
+    action_too_long: Bool
+    action_utf8_ok: Bool
+    checks_count: Int64
+    submit_review_set: Bool
+    submit_review_val: Bool
+end
+
+export record SpeculumRouteOut
+    ok: Bool
+    mode: Utf8<0, 32>
+    turn_action: Utf8<0, 32>
+    summary: Utf8<0, 128>
+    err_msg: Utf8<0, 256>
+end
+
+export record VerifyPrecheckIn
+    has_client: Bool
+    task_name_empty: Bool
+    report_hash_empty: Bool
+    submit_review_set: Bool
+    submit_review_val: Bool
+    has_job: Bool
+    require_files_set: Bool
+    require_files_val: Bool
+    shared_path_empty: Bool
+    owner_path_empty: Bool
+    witness_path_empty: Bool
+end
+
+export record VerifyPrecheckOut
+    ok: Bool
+    submit_review: Bool
+    require_files: Bool
+    issue_code: Utf8<0, 64>
+    issue_detail: Utf8<0, 256>
+    fatal_turn: Bool
+    fatal_summary: Utf8<0, 128>
+    fatal_err: Utf8<0, 256>
+end
+
+export record ContentAssertIn
+    content_bytes: Int64
+    content_lines: Int64
+    actual_sha256: Utf8<0, 128>
+    min_bytes: Int64
+    max_bytes: Int64
+    max_lines: Int64
+    expected_sha256_lower: Utf8<0, 128>
+    expected_sha_empty: Bool
+    expected_sha_too_long: Bool
+    expected_sha_utf8_ok: Bool
+    missing_required_substr: Bool
+    missing_substr_empty: Bool
+    found_banned_substr: Bool
+    banned_substr_empty: Bool
+end
+
+export record CheckTallyItemIn
+    required: Bool
+    passed: Bool
+end
+
+export record CheckTallyOut
+    ok: Bool
+    passed: Int64
+    total: Int64
+    dissent: Bool
+    verdict: Utf8<0, 16>
+end
+
+export record RoleAttPinsIn
+    verify_ok: Bool
+    att_source: Utf8<0, 512>
+    pinned_source: Utf8<0, 512>
+    att_recipe: Utf8<0, 128>
+    pinned_recipe: Utf8<0, 128>
+    has_job: Bool
+    challenge_ok: Bool
+    created_valid: Bool
+    created_after_now: Bool
+    has_issued: Bool
+    created_before_issued: Bool
+    now_before_expiry: Bool
+end
+
+export record RoleAttPinsOut
+    ok: Bool
+    source_mismatch: Bool
+    recipe_mismatch: Bool
+    challenge_failed: Bool
+    challenge_code: Utf8<0, 64>
+end
+
+export record CompareVerdictIn
+    is_unverifiable: Bool
+    is_reproduced: Bool
+    has_first_diff: Bool
+    first_diff: Int64
+    submit_review: Bool
+    has_client: Bool
+    task_name_empty: Bool
+end
+
+export record CompareVerdictOut
+    verdict: Utf8<0, 32>
+    status: Utf8<0, 32>
+    passed: Bool
+    dissent: Bool
+    final_turn_action: Utf8<0, 32>
+end
+
+export pure fn agent_name() -> Utf8<0, 32>
+    "speculum-repro-witness"
+end
+
+export pure fn method_domain() -> Utf8<0, 32>
+    "nectere/speculum/v1"
+end
+
+export pure fn default_evidence_slot() -> Utf8<0, 32>
+    "reproduction"
+end
+
+export pure fn max_assessment_bytes() -> Int64
+    4000i64
+end
+
+pure fn ok_core() -> CoreErr
+    CoreErr { ok: true, code: "", message: "" }
+end
+
+pure fn err_core(code: Utf8<0, 64>, msg: Utf8<0, 512>) -> CoreErr
+    CoreErr { ok: false, code: code, message: msg }
+end
+
+pure fn has_nul_byte(s: Utf8<0, 512>) -> Bool
+    let n: UInt64 = s.byte_len()
+    repeat max_iters 513 with i: UInt64 = 0u64
+        let ci: UInt64 = i
+        if ci >= n then
+            break false
+        end
+        if s.byte_at(ci).unwrap_or(0u8) == 0u8 then
+            break true
+        end
+        continue(ci + 1u64)
+    end
+end
+
+export pure fn route_speculum_turn(in: SpeculumRouteIn) -> SpeculumRouteOut
+    if in.payload_empty then
+        return SpeculumRouteOut {
+            ok: false, mode: "", turn_action: "fail_closed",
+            summary: "speculum-witness payload is required",
+            err_msg: "speculum-witness: payload is required (fail closed)",
+        }
+    end
+    if !in.peek_too_long && in.peek_utf8_ok then
+        if str_eq(in.peek_action, "verify_checkpoint") || str_eq(in.peek_action, "inspect_checkpoint") then
+            return SpeculumRouteOut { ok: true, mode: "checkpoint", turn_action: "", summary: "", err_msg: "" }
+        end
+    end
+    if in.action_too_long || !in.action_utf8_ok then
+        return SpeculumRouteOut {
+            ok: false, mode: "", turn_action: "error",
+            summary: "unsupported speculum-witness action",
+            err_msg: "speculum-witness: unsupported action",
+        }
+    end
+    let act_empty: Bool = str_eq(in.action_norm, "")
+    if !act_empty && in.checks_count > 0i64 then
+        return SpeculumRouteOut {
+            ok: false, mode: "", turn_action: "fail_closed",
+            summary: "cannot combine action and checks",
+            err_msg: "speculum-witness: cannot combine action and checks in one turn",
+        }
+    end
+    if act_empty && in.checks_count <= 0i64 then
+        return SpeculumRouteOut {
+            ok: false, mode: "", turn_action: "fail_closed",
+            summary: "action or checks is required",
+            err_msg: "speculum-witness: action or checks is required (fail closed)",
+        }
+    end
+    if act_empty then
+        return SpeculumRouteOut { ok: true, mode: "artifact_checks", turn_action: "", summary: "", err_msg: "" }
+    end
+    if str_eq(in.action_norm, "validate_policy") then
+        if in.submit_review_set && in.submit_review_val then
+            return SpeculumRouteOut {
+                ok: false, mode: "validate_policy", turn_action: "fail_closed",
+                summary: "validate_policy cannot submit witness review",
+                err_msg: "speculum-witness: validate_policy is read-only and cannot submit nex_witness_review",
+            }
+        end
+        return SpeculumRouteOut { ok: true, mode: "validate_policy", turn_action: "", summary: "", err_msg: "" }
+    end
+    if str_eq(in.action_norm, "verify") || str_eq(in.action_norm, "verify_reproduction") || str_eq(in.action_norm, "compare") then
+        return SpeculumRouteOut { ok: true, mode: "verify", turn_action: "", summary: "", err_msg: "" }
+    end
+    SpeculumRouteOut {
+        ok: false, mode: "", turn_action: "error",
+        summary: "unsupported speculum-witness action",
+        err_msg: "speculum-witness: unsupported action",
+    }
+end
+
+export pure fn precheck_speculum_verify(in: VerifyPrecheckIn) -> VerifyPrecheckOut
+    let sr: Bool = if in.submit_review_set then in.submit_review_val else in.has_client && !in.task_name_empty end
+    if sr && (!in.has_client || in.task_name_empty || in.report_hash_empty) then
+        return VerifyPrecheckOut {
+            ok: false, submit_review: sr, require_files: true,
+            issue_code: "", issue_detail: "", fatal_turn: true,
+            fatal_summary: "sidecar client, task_name, and expected_report_hash required for nex_witness_review",
+            fatal_err: "speculum-witness: sidecar client, task_name, and expected_report_hash are required to submit nex_witness_review",
+        }
+    end
+    let req_files: Bool = if in.require_files_set then in.require_files_val else true end
+    if in.has_job && !req_files then
+        return VerifyPrecheckOut {
+            ok: false, submit_review: sr, require_files: req_files,
+            issue_code: "invalid_input",
+            issue_detail: "testis challenge mode requires actual local artifact files (require_files cannot be false)",
+            fatal_turn: false, fatal_summary: "", fatal_err: "",
+        }
+    end
+    if in.has_job && !in.shared_path_empty then
+        return VerifyPrecheckOut {
+            ok: false, submit_review: sr, require_files: req_files,
+            issue_code: "invalid_input",
+            issue_detail: "testis challenge mode requires separate owner and witness artifact files (shared_artifact_path is not permitted)",
+            fatal_turn: false, fatal_summary: "", fatal_err: "",
+        }
+    end
+    if !in.shared_path_empty && (!in.owner_path_empty || !in.witness_path_empty) then
+        return VerifyPrecheckOut {
+            ok: false, submit_review: sr, require_files: req_files,
+            issue_code: "invalid_input",
+            issue_detail: "cannot combine shared_artifact_path with owner_artifact_path or witness_artifact_path",
+            fatal_turn: false, fatal_summary: "", fatal_err: "",
+        }
+    end
+    VerifyPrecheckOut {
+        ok: true, submit_review: sr, require_files: req_files,
+        issue_code: "", issue_detail: "", fatal_turn: false, fatal_summary: "", fatal_err: "",
+    }
+end
+
+export pure fn validate_source_revision(val: Utf8<0, 512>, empty: Bool, too_long: Bool, utf8_ok: Bool, has_trim_ws: Bool, has_ctl: Bool, max_bytes: Int64) -> CoreErr
+    if empty then
+        return err_core("invalid_input", "source_revision must not be empty")
+    end
+    if too_long || !utf8_ok || max_bytes <= 0i64 || (val.byte_len() > (max_bytes as UInt64)) then
+        return err_core("invalid_input", "source_revision exceeds max bytes")
+    end
+    if has_trim_ws then
+        return err_core("invalid_input", "source_revision must not have leading or trailing whitespace")
+    end
+    if has_ctl || has_nul_byte(val) then
+        return err_core("invalid_input", "source_revision contains disallowed control characters")
+    end
+    ok_core()
+end
+
+export pure fn validate_artifact_check_spec(kind: Utf8<0, 64>, kind_empty: Bool, kind_too_long: Bool, kind_utf8_ok: Bool, path_empty: Bool) -> CoreErr
+    if kind_empty || kind_too_long || !kind_utf8_ok || !str_eq(kind, "artifact_check") then
+        return err_core("unsupported_kind", "unsupported check kind")
+    end
+    if !path_empty then
+        return err_core("path_forbidden", "filesystem path reads are not permitted")
+    end
+    ok_core()
+end
+
+export pure fn evaluate_content_assertions(in: ContentAssertIn) -> CoreErr
+    if in.min_bytes > 0i64 && in.content_bytes < in.min_bytes then
+        return err_core("min_bytes", "size < min_bytes")
+    end
+    if in.max_bytes > 0i64 && in.content_bytes > in.max_bytes then
+        return err_core("max_bytes", "size > max_bytes")
+    end
+    if in.max_lines > 0i64 && in.content_lines > in.max_lines then
+        return err_core("max_lines", "lines > max_lines")
+    end
+    if !in.expected_sha_empty then
+        if in.expected_sha_too_long || !in.expected_sha_utf8_ok || !str_eq(in.actual_sha256, in.expected_sha256_lower) then
+            return err_core("sha256_mismatch", "sha256 mismatch")
+        end
+    end
+    if in.missing_required_substr && !in.missing_substr_empty then
+        return err_core("must_contain", "output missing required substring")
+    end
+    if in.found_banned_substr && !in.banned_substr_empty then
+        return err_core("must_not_contain", "output contains forbidden substring")
+    end
+    ok_core()
+end
+
+export pure fn eval_checks_tally(items: Seq<CheckTallyItemIn, 0, 1024>, too_many: Bool) -> CheckTallyOut
+    if too_many then
+        return CheckTallyOut { ok: false, passed: 0i64, total: 0i64, dissent: true, verdict: "DISSENT" }
+    end
+    let n: UInt64 = items.len()
+    let def_item: CheckTallyItemIn = CheckTallyItemIn { required: false, passed: false }
+    let res: (Int64, Int64, Bool) = repeat max_iters 1025 with i: UInt64 = 0u64, passed: Int64 = 0i64, req_ok: Bool = true
+        let ci: UInt64 = i
+        let cp: Int64 = passed
+        let cr: Bool = req_ok
+        if ci >= n then
+            break (cp, 0i64, cr)
+        end
+        let it: CheckTallyItemIn = items.get(ci).unwrap_or(def_item)
+        let np: Int64 = if it.passed then cp + 1i64 else cp end
+        let nr: Bool = if it.required && !it.passed then false else cr end
+        continue(ci + 1u64, np, nr)
+    end
+    let total: Int64 = n as Int64
+    let dissent: Bool = !res.2
+    let verdict: Utf8<0, 16> = if dissent then "DISSENT" else "APPROVE" end
+    CheckTallyOut { ok: true, passed: res.0, total: total, dissent: dissent, verdict: verdict }
+end
+
+export pure fn eval_checks_tally_chunk(acc: CheckTallyOut, items: Seq<CheckTallyItemIn, 0, 1024>) -> CheckTallyOut
+    let part: CheckTallyOut = eval_checks_tally(items, false)
+    let passed: Int64 = acc.passed + part.passed
+    let total: Int64 = acc.total + part.total
+    let dissent: Bool = acc.dissent || part.dissent
+    let verdict: Utf8<0, 16> = if dissent then "DISSENT" else "APPROVE" end
+    CheckTallyOut { ok: acc.ok && part.ok, passed: passed, total: total, dissent: dissent, verdict: verdict }
+end
+
+export pure fn evaluate_role_attestation_pins(in: RoleAttPinsIn) -> RoleAttPinsOut
+    if !in.verify_ok then
+        return RoleAttPinsOut { ok: false, source_mismatch: false, recipe_mismatch: false, challenge_failed: false, challenge_code: "" }
+    end
+    let src_bad: Bool = !str_eq(in.att_source, in.pinned_source)
+    let rec_bad: Bool = !str_eq(in.att_recipe, in.pinned_recipe)
+    let ch_bad: Bool = in.has_job && !in.challenge_ok
+    let expired: Bool = ch_bad && (!in.created_valid || in.created_after_now || (in.has_issued && (in.created_before_issued || !in.now_before_expiry)))
+    let ch_code: Utf8<0, 64> = if !ch_bad then "" else if expired then "challenge_expired" else "challenge_invalid" end end
+    RoleAttPinsOut {
+        ok: !src_bad && !rec_bad && !ch_bad,
+        source_mismatch: src_bad,
+        recipe_mismatch: rec_bad,
+        challenge_failed: ch_bad,
+        challenge_code: ch_code,
+    }
+end
+
+export pure fn classify_pair_error_code(same_signer_obj: Bool, share_sign_msg: Bool, pin_mismatch_msg: Bool, share_enc_msg: Bool, invalid_key_msg: Bool, noncanon_msg: Bool, schema_msg: Bool) -> Utf8<0, 64>
+    if same_signer_obj || share_sign_msg then
+        return "same_signer"
+    end
+    if pin_mismatch_msg then
+        return "pair_fingerprint_mismatch"
+    end
+    if share_enc_msg || invalid_key_msg then
+        return "invalid_key"
+    end
+    if noncanon_msg || schema_msg then
+        return "invalid_json"
+    end
+    "invalid_input"
+end
+
+export pure fn classify_challenge_error_code(outside_window: Bool) -> Utf8<0, 64>
+    if outside_window then "challenge_expired" else "challenge_invalid" end
+end
+
+export pure fn classify_speculum_verify_code(is_sig_invalid: Bool, is_tampered: Bool, is_invalid_key: Bool, is_missing: Bool) -> Utf8<0, 64>
+    if is_sig_invalid then
+        return "signature_invalid"
+    end
+    if is_tampered then
+        return "tampered_attestation"
+    end
+    if is_invalid_key then
+        return "invalid_key"
+    end
+    if is_missing then
+        return "missing_data"
+    end
+    "invalid_attestation"
+end
+
+export pure fn classify_local_file_code(is_symlink: Bool, is_path_escape: Bool, is_missing_or_not_exist: Bool) -> Utf8<0, 64>
+    if is_symlink then
+        return "symlink_rejected"
+    end
+    if is_path_escape then
+        return "path_escape"
+    end
+    if is_missing_or_not_exist then
+        return "artifact_file_missing"
+    end
+    "invalid_input"
+end
+
+export pure fn evaluate_comparison_verdict(in: CompareVerdictIn) -> CompareVerdictOut
+    let verdict: Utf8<0, 32> = if in.is_reproduced then "reproduced" else "signed_mismatch" end
+    let status: Utf8<0, 32> = if in.is_reproduced then "ok" else "attention" end
+    let passed: Bool = in.is_reproduced
+    let dissent: Bool = !in.is_reproduced
+    let turn_act: Utf8<0, 32> = if in.submit_review then
+        if dissent then "dissent" else "approve" end
+    else
+        if dissent then "dissent" else "approve" end
+    end
+    CompareVerdictOut { verdict: verdict, status: status, passed: passed, dissent: dissent, final_turn_action: turn_act }
+end
+
+export pure fn dedup_reason_codes(codes: Seq<Utf8<0, 64>, 0, 128>, too_many: Bool) -> Result<Seq<Utf8<0, 64>, 0, 128>, Utf8<0, 64>>
+    if too_many then
+        return Err("too many reason codes")
+    end
+    let n: UInt64 = codes.len()
+    let init_set: Set<Utf8<0, 64>, 128> = set_new()
+    let init_out: Seq<Utf8<0, 64>, 0, 128> = []
+    let acc_res: Result<Seq<Utf8<0, 64>, 0, 128>, Utf8<0, 64>> = repeat max_iters 129 with i: UInt64 = 0u64, seen: Set<Utf8<0, 64>, 128> = init_set, out: Seq<Utf8<0, 64>, 0, 128> = init_out
+        let ci: UInt64 = i
+        if ci >= n then
+            break Ok(out)
+        end
+        let c: Utf8<0, 64> = codes.get(ci).unwrap_or("")
+        if str_eq(c, "") || seen.has(c) then
+            continue(ci + 1u64, seen, out)
+        end
+        let next_seen_r: Result<Set<Utf8<0, 64>, 128>, Unit> = seen.add(c)
+        let next_out_r: Result<Seq<Utf8<0, 64>, 0, 128>, Unit> = out.append(c)
+        let s_ok: Bool = match next_seen_r
+            Ok(_) -> true
+            Err(_) -> false
+        end
+        let o_ok: Bool = match next_out_r
+            Ok(_) -> true
+            Err(_) -> false
+        end
+        if !s_ok || !o_ok then
+            break Err("reason code set overflow")
+        end
+        let ns: Set<Utf8<0, 64>, 128> = match next_seen_r
+            Ok(v) -> v
+            Err(_) -> seen
+        end
+        let no: Seq<Utf8<0, 64>, 0, 128> = match next_out_r
+            Ok(v) -> v
+            Err(_) -> out
+        end
+        continue(ci + 1u64, ns, no)
+    end
+    acc_res
+end
+
+export pure fn spec_route_mode_is(act: Utf8<0, 64>, checks: Int64, sr_set: Bool, sr_val: Bool, want_mode: Utf8<0, 32>) -> Bool
+    let out: SpeculumRouteOut = route_speculum_turn(SpeculumRouteIn {
+        payload_empty: false, peek_action: act, peek_too_long: false, peek_utf8_ok: true,
+        action_norm: act, action_too_long: false, action_utf8_ok: true,
+        checks_count: checks, submit_review_set: sr_set, submit_review_val: sr_val,
+    })
+    out.ok && str_eq(out.mode, want_mode)
+end
+
+export pure fn spec_precheck_ok(has_job: Bool, req_files: Bool, shared_empty: Bool, owner_empty: Bool, witness_empty: Bool) -> Bool
+    precheck_speculum_verify(VerifyPrecheckIn {
+        has_client: true, task_name_empty: false, report_hash_empty: false,
+        submit_review_set: false, submit_review_val: false,
+        has_job: has_job, require_files_set: true, require_files_val: req_files,
+        shared_path_empty: shared_empty, owner_path_empty: owner_empty, witness_path_empty: witness_empty,
+    }).ok
+end
+
+export pure fn spec_assert_bounds(cbytes: Int64) -> Bool
+    evaluate_content_assertions(ContentAssertIn {
+        content_bytes: cbytes, content_lines: 1i64, actual_sha256: "aa",
+        min_bytes: 10i64, max_bytes: 100i64, max_lines: 5i64,
+        expected_sha256_lower: "", expected_sha_empty: true, expected_sha_too_long: false, expected_sha_utf8_ok: true,
+        missing_required_substr: false, missing_substr_empty: true, found_banned_substr: false, banned_substr_empty: true,
+    }).ok == (cbytes >= 10i64 && cbytes <= 100i64)
+end
+
+export pure fn spec_tally_dissent(req: Bool, passed: Bool) -> Bool
+    eval_checks_tally([CheckTallyItemIn { required: req, passed: passed }], false).dissent
+end
+
+export pure fn spec_tally_chunk_merge() -> Bool
+    let c1: CheckTallyOut = eval_checks_tally([CheckTallyItemIn { required: false, passed: true }], false)
+    let c2: CheckTallyOut = eval_checks_tally_chunk(c1, [CheckTallyItemIn { required: true, passed: false }])
+    c2.ok && c2.passed == 1i64 && c2.total == 2i64 && c2.dissent && str_eq(c2.verdict, "DISSENT")
+end
+
+export pure fn spec_dedup_count() -> Int64
+    let r: Result<Seq<Utf8<0, 64>, 0, 128>, Utf8<0, 64>> = dedup_reason_codes(["a", "b", "a", "", "c"], false)
+    match r
+        Ok(xs) -> xs.len() as Int64
+        Err(_) -> -1i64
+    end
+end
