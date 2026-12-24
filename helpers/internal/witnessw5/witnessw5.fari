@@ -1,0 +1,905 @@
+fari 5
+export application witnessw5
+
+profile
+  name "nectere_extensions_witnessw5"
+  max_loop_steps 4194304
+  max_alloc_bytes 536870912
+  max_call_depth 32
+end
+
+# Shared WitnessResult sentinel codes:
+#   0 = ok
+#   1 = generic fail / invalid argument / policy violation
+#   2 = ErrPortusMissingApproval
+#   3 = ErrPortusMissingIssuer
+#   4 = ErrPortusMissingClock
+#   5 = ErrPortusInvalidReceipt
+#   6 = ErrPortusScopeMismatch
+#   7 = grant.ErrLeaseEvicted
+#   8 = portus.ErrIntegrity
+#   9 = ErrPortusDestination
+#  10 = ErrPortusOrphanedPartial
+#  11 = ErrPortusUnfinalizedLink
+#  12 = action_error ("error" response action)
+#  13 = fail_closed ("fail_closed" response action)
+
+export record WitnessResult
+  ok: Bool
+  action_code: Int64
+  sentinel: Int64
+  reason_code: Int64
+  int_val: Int64
+  int_val2: Int64
+  bool_val: Bool
+  detail_tag: Utf8<0, 128>
+end
+
+export record InstantiaCaseIn
+  input: Utf8<0, 512>
+  input_valid_utf8: Bool
+  input_too_long: Bool
+  input_len: Int64
+  expected: Utf8<0, 512>
+  expected_valid_utf8: Bool
+  expected_too_long: Bool
+  expected_len: Int64
+end
+
+export record InstantiaPlanReq
+  rule_empty: Bool
+  rule_valid_utf8: Bool
+  rule_too_long: Bool
+  rule_len: Int64
+  candidate_sha256: Utf8<0, 128>
+  candidate_valid_utf8: Bool
+  candidate_too_long: Bool
+  candidate_len: Int64
+  case_count: Int64
+  cases: Seq<InstantiaCaseIn, 0, 65>
+end
+
+export record InstantiaTermsReq
+  schema: Utf8<0, 64>
+  schema_valid: Bool
+  schema_too_long: Bool
+  nonce: Utf8<0, 128>
+  nonce_empty: Bool
+  nonce_valid_utf8: Bool
+  nonce_too_long: Bool
+  nonce_len: Int64
+  plan: InstantiaPlanReq
+  owner_len: Int64
+  challenger_len: Int64
+  reviewer_len: Int64
+  owner_eq_challenger: Bool
+  owner_eq_reviewer: Bool
+  challenger_eq_reviewer: Bool
+end
+
+export record InstantiaClaimReq
+  terms: InstantiaTermsReq
+  pin: Utf8<0, 128>
+  pin_empty: Bool
+  pin_valid_utf8: Bool
+  pin_too_long: Bool
+  pin_len: Int64
+  pin_eq_digest: Bool
+  trusted_plan_valid: Bool
+  plan_wire_eq_trusted: Bool
+  owner_sig_valid: Bool
+end
+
+export record InstantiaObsReq
+  claim_match: Bool
+  pred_match: Bool
+  available: Bool
+  actual_count: Int64
+  plan_cases_count: Int64
+  actual_is_nil: Bool
+  all_texts_valid: Bool
+  sig_valid: Bool
+end
+
+export record InstantiaOutcomeIn
+  input: Utf8<0, 512>
+  expected: Utf8<0, 512>
+  first_actual: Utf8<0, 512>
+  replay_actual: Utf8<0, 512>
+  local_actual: Utf8<0, 512>
+end
+
+export record InstantiaVerdictOut
+  verdict: Utf8<0, 64>
+  inconclusive_reason: Utf8<0, 128>
+  cases: Int64
+  failures: Int64
+  has_smallest: Bool
+  smallest_index: Int64
+  smallest_input: Utf8<0, 512>
+  smallest_expected: Utf8<0, 512>
+  smallest_actual: Utf8<0, 512>
+end
+
+export record InstantiaPrecondReq
+  has_client: Bool
+  task_empty: Bool
+  report_hash_empty: Bool
+  submit_review_set: Bool
+  submit_review_val: Bool
+  claim_sha: Utf8<0, 128>
+  claim_sha_empty: Bool
+  claim_sha_valid: Bool
+  claim_sha_too_long: Bool
+  claim_sha_len: Int64
+  cand_sha: Utf8<0, 128>
+  cand_sha_empty: Bool
+  cand_sha_valid: Bool
+  cand_sha_too_long: Bool
+  cand_sha_len: Int64
+  proof_sha: Utf8<0, 128>
+  proof_sha_empty: Bool
+  proof_sha_valid: Bool
+  proof_sha_too_long: Bool
+  proof_sha_len: Int64
+  check_output_sha: Bool
+  output_sha: Utf8<0, 128>
+  output_sha_empty: Bool
+  output_sha_valid: Bool
+  output_sha_too_long: Bool
+  output_sha_len: Int64
+end
+
+export record InstantiaCmdSpecReq
+  plan_valid: Bool
+  ws_empty_or_nul: Bool
+  candidate_path_empty: Bool
+  exec_sha_empty: Bool
+  exec_sha_eq_plan: Bool
+  timeout_seconds: Int64
+  max_output_bytes: Int64
+  input_mode: Utf8<0, 32>
+  input_mode_empty: Bool
+  input_mode_valid: Bool
+  input_mode_too_long: Bool
+  trim_nl_set: Bool
+  trim_nl_val: Bool
+end
+
+export record PortusApprovalReq
+  has_approval: Bool
+  sha256: Utf8<0, 128>
+  sha256_empty: Bool
+  sha256_valid_utf8: Bool
+  sha256_too_long: Bool
+  sha256_len: Int64
+  size: Int64
+end
+
+export record PortusIssuersReq
+  has_single: Bool
+  list_len: Int64
+  expected_id: Utf8<0, 128>
+  expected_id_empty: Bool
+  expected_id_valid: Bool
+  expected_id_too_long: Bool
+  expected_id_len: Int64
+end
+
+export record PortusScopeNormReq
+  peer_empty: Bool
+  peer_alias_empty: Bool
+  peer_conflict: Bool
+  swarm_empty: Bool
+  task_empty: Bool
+  slot_empty: Bool
+  slot_trimmed_eq: Bool
+  lease_generation: UInt64
+  min_lease_generation: UInt64
+  fence_empty: Bool
+  fence_trimmed_eq: Bool
+end
+
+export record PortusReceiptReq
+  schema: Utf8<0, 128>
+  schema_empty: Bool
+  schema_valid: Bool
+  schema_too_long: Bool
+  protocol_used: Utf8<0, 64>
+  protocol_empty: Bool
+  protocol_valid: Bool
+  protocol_too_long: Bool
+  fallback_from_v2: Bool
+  has_result: Bool
+  resumed_bytes: Int64
+  written_bytes: Int64
+  already_published: Bool
+  result_sha256: Utf8<0, 128>
+  result_sha_empty: Bool
+  result_sha_valid: Bool
+  result_sha_too_long: Bool
+  result_sha_len: Int64
+  result_sha_eq_approved: Bool
+  approved_size: Int64
+  has_sender_sha: Bool
+  sender_sha_hex_ok: Bool
+  sender_sha_eq_approved: Bool
+  has_sender_size: Bool
+  sender_size: Int64
+end
+
+export record PortusPrecondReq
+  mode: Int64
+  has_client: Bool
+  task_empty: Bool
+  report_hash_empty: Bool
+  submit_review_set: Bool
+  submit_review_val: Bool
+  exp_rcpt_sha: Utf8<0, 128>
+  exp_rcpt_empty: Bool
+  exp_rcpt_valid: Bool
+  exp_rcpt_too_long: Bool
+  exp_rcpt_len: Int64
+  dest_path_empty: Bool
+end
+
+export record PortusDestAuditReq
+  has_target: Bool
+  is_symlink: Bool
+  is_regular: Bool
+  same_file: Bool
+  uid_known: Bool
+  uid_match: Bool
+  nlink: UInt64
+  orphaned_partials: Int64
+  file_size: Int64
+  approved_size: Int64
+  digest_match: Bool
+end
+
+pure fn ok_w() -> WitnessResult
+  WitnessResult {
+    ok: true, action_code: 0i64, sentinel: 0i64, reason_code: 0i64,
+    int_val: 0i64, int_val2: 0i64, bool_val: false, detail_tag: ""
+  }
+end
+
+pure fn ok_w_act(action_code: Int64, bool_val: Bool, v1: Int64, v2: Int64) -> WitnessResult
+  WitnessResult {
+    ok: true, action_code: action_code, sentinel: 0i64, reason_code: 0i64,
+    int_val: v1, int_val2: v2, bool_val: bool_val, detail_tag: ""
+  }
+end
+
+pure fn err_w(action_code: Int64, sentinel: Int64, reason: Int64, tag: Utf8<0, 128>) -> WitnessResult
+  WitnessResult {
+    ok: false, action_code: action_code, sentinel: sentinel, reason_code: reason,
+    int_val: 0i64, int_val2: 0i64, bool_val: false, detail_tag: tag
+  }
+end
+
+pure fn is_lower_hex_byte(b: UInt8) -> Bool
+  (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+end
+
+export pure fn is_lower_hex64(s: Utf8<0, 128>) -> Bool
+  if s.byte_len() != 64u64 then
+    return false
+  end
+  repeat max_iters 66 with i: UInt64 = 0u64
+    if i >= 64u64 then
+      break true
+    end
+    let b: UInt8 = s.byte_at(i).unwrap_or(0u8)
+    if !is_lower_hex_byte(b) then
+      break false
+    end
+    continue(i + 1u64)
+  end
+end
+
+export pure fn check_lower_hex64(s: Utf8<0, 128>, byte_len: Int64, valid_utf8: Bool, too_long: Bool) -> Bool
+  if !valid_utf8 || too_long || byte_len != 64i64 then
+    return false
+  end
+  is_lower_hex64(s)
+end
+
+# witness_kind: 0=instantia, 1=portus
+export pure fn route_turn_envelope(
+  witness_kind: Int64,
+  has_payload: Bool,
+  action_low: Utf8<0, 64>,
+  action_empty: Bool,
+  action_valid_utf8: Bool,
+  action_too_long: Bool,
+  checks_len: Int64
+) -> WitnessResult
+  if !has_payload then
+    return err_w(13i64, 13i64, 1i64, "payload_required")
+  end
+  if !action_empty && checks_len > 0i64 then
+    return err_w(13i64, 13i64, 2i64, "cannot_combine_action_and_checks")
+  end
+  if action_empty && checks_len == 0i64 then
+    return err_w(13i64, 13i64, 3i64, "action_or_checks_required")
+  end
+  if action_empty then
+    return ok_w_act(1i64, false, 0i64, 0i64)
+  end
+  if !action_valid_utf8 || action_too_long then
+    return err_w(12i64, 12i64, 4i64, "unsupported_action")
+  end
+  if witness_kind == 0i64 then
+    if action_low.eq("verify_claim") then
+      return ok_w_act(10i64, false, 0i64, 0i64)
+    end
+    if action_low.eq("verify_evidence") then
+      return ok_w_act(11i64, false, 0i64, 0i64)
+    end
+    if action_low.eq("revalidate") then
+      return ok_w_act(12i64, false, 0i64, 0i64)
+    end
+    return err_w(12i64, 12i64, 4i64, "unsupported_action")
+  end
+  if action_low.eq("verify_transfer") then
+    return ok_w_act(20i64, false, 0i64, 0i64)
+  end
+  if action_low.eq("verify_grant") then
+    return ok_w_act(21i64, false, 0i64, 0i64)
+  end
+  if action_low.eq("verify_destination") then
+    return ok_w_act(22i64, false, 0i64, 0i64)
+  end
+  err_w(12i64, 12i64, 4i64, "unsupported_action")
+end
+
+export pure fn check_artifact_check_spec(kind_low: Utf8<0, 64>, kind_valid: Bool, kind_too_long: Bool, has_path: Bool) -> WitnessResult
+  if !kind_valid || kind_too_long || !kind_low.eq("artifact_check") then
+    return err_w(1i64, 1i64, 5i64, "unsupported_check_kind")
+  end
+  if has_path then
+    return err_w(1i64, 1i64, 6i64, "filesystem_path_not_permitted")
+  end
+  ok_w()
+end
+
+# Instantia Witness Core Rules
+
+export pure fn validate_instantia_text(valid_utf8: Bool, too_long: Bool, byte_len: Int64, is_empty: Bool, allow_empty: Bool) -> Bool
+  if !valid_utf8 || too_long || byte_len < 0i64 || byte_len > 512i64 then
+    return false
+  end
+  if !allow_empty && (is_empty || byte_len == 0i64) then
+    return false
+  end
+  true
+end
+
+export pure fn validate_instantia_plan(req: InstantiaPlanReq) -> WitnessResult
+  if !validate_instantia_text(req.rule_valid_utf8, req.rule_too_long, req.rule_len, req.rule_empty, false) then
+    return err_w(1i64, 1i64, 10i64, "invalid_plan_rule")
+  end
+  if !check_lower_hex64(req.candidate_sha256, req.candidate_len, req.candidate_valid_utf8, req.candidate_too_long) then
+    return err_w(1i64, 1i64, 11i64, "invalid_candidate_sha256")
+  end
+  if req.case_count < 1i64 || req.case_count > 64i64 then
+    return err_w(1i64, 1i64, 12i64, "invalid_case_count")
+  end
+  let n: UInt64 = req.cases.len()
+  let n_i64: Int64 = repeat max_iters 66 with i: UInt64 = 0u64, c_i64: Int64 = 0i64
+    if i >= n then
+      break c_i64
+    end
+    continue(i + 1u64, c_i64 + 1i64)
+  end
+  if n_i64 != req.case_count then
+    return err_w(1i64, 1i64, 12i64, "case_count_mismatch")
+  end
+  let bounds_ok: Bool = repeat max_iters 66 with i: UInt64 = 0u64
+    if i >= n then
+      break true
+    end
+    let c: InstantiaCaseIn = req.cases.get(i).unwrap_or(InstantiaCaseIn {
+      input: "", input_valid_utf8: false, input_too_long: true, input_len: 0i64,
+      expected: "", expected_valid_utf8: false, expected_too_long: true, expected_len: 0i64
+    })
+    let in_ok: Bool = validate_instantia_text(c.input_valid_utf8, c.input_too_long, c.input_len, false, true)
+    let ex_ok: Bool = validate_instantia_text(c.expected_valid_utf8, c.expected_too_long, c.expected_len, false, true)
+    if !in_ok || !ex_ok then
+      break false
+    end
+    continue(i + 1u64)
+  end
+  if !bounds_ok then
+    return err_w(1i64, 1i64, 13i64, "invalid_case_text")
+  end
+  let has_dup: Bool = repeat max_iters 66 with i: UInt64 = 0u64
+    if i >= n then
+      break false
+    end
+    let ci: InstantiaCaseIn = req.cases.get(i).unwrap_or(InstantiaCaseIn {
+      input: "", input_valid_utf8: true, input_too_long: false, input_len: 0i64,
+      expected: "", expected_valid_utf8: true, expected_too_long: false, expected_len: 0i64
+    })
+    let inner_dup: Bool = repeat max_iters 66 with j: UInt64 = i + 1u64
+      if j >= n then
+        break false
+      end
+      let cj: InstantiaCaseIn = req.cases.get(j).unwrap_or(InstantiaCaseIn {
+        input: "", input_valid_utf8: true, input_too_long: false, input_len: 0i64,
+        expected: "", expected_valid_utf8: true, expected_too_long: false, expected_len: 0i64
+      })
+      if ci.input.eq(cj.input) then
+        break true
+      end
+      continue(j + 1u64)
+    end
+    if inner_dup then
+      break true
+    end
+    continue(i + 1u64)
+  end
+  if has_dup then
+    return err_w(1i64, 1i64, 14i64, "duplicate_case_input")
+  end
+  ok_w()
+end
+
+export pure fn validate_instantia_terms(req: InstantiaTermsReq) -> WitnessResult
+  if !req.schema_valid || req.schema_too_long || !req.schema.eq("instantia/claim/v1") then
+    return err_w(1i64, 1i64, 15i64, "invalid_claim_schema")
+  end
+  if req.nonce_empty || !check_lower_hex64(req.nonce, req.nonce_len, req.nonce_valid_utf8, req.nonce_too_long) then
+    return err_w(1i64, 1i64, 16i64, "invalid_claim_nonce")
+  end
+  if req.owner_len != 32i64 || req.challenger_len != 32i64 || req.reviewer_len != 32i64 then
+    return err_w(1i64, 1i64, 17i64, "invalid_role_public_key")
+  end
+  if req.owner_eq_challenger || req.owner_eq_reviewer || req.challenger_eq_reviewer then
+    return err_w(1i64, 1i64, 18i64, "roles_must_be_distinct")
+  end
+  validate_instantia_plan(req.plan)
+end
+
+export pure fn check_instantia_claim(req: InstantiaClaimReq) -> WitnessResult
+  let rt: WitnessResult = validate_instantia_terms(req.terms)
+  if !rt.ok then
+    return rt
+  end
+  if req.pin_empty || !check_lower_hex64(req.pin, req.pin_len, req.pin_valid_utf8, req.pin_too_long) || !req.pin_eq_digest then
+    return err_w(1i64, 1i64, 19i64, "claim_pin_mismatch")
+  end
+  if !req.trusted_plan_valid || !req.plan_wire_eq_trusted then
+    return err_w(1i64, 1i64, 20i64, "trusted_plan_mismatch")
+  end
+  if !req.owner_sig_valid then
+    return err_w(1i64, 1i64, 21i64, "invalid_owner_signature")
+  end
+  ok_w()
+end
+
+export pure fn check_instantia_obs(req: InstantiaObsReq) -> WitnessResult
+  let shape_ok: Bool = (req.available && req.actual_count == req.plan_cases_count) || (!req.available && req.actual_is_nil)
+  if !req.claim_match || !req.pred_match || !shape_ok then
+    return err_w(1i64, 1i64, 22i64, "run_does_not_match_pinned_challenge")
+  end
+  if !req.all_texts_valid then
+    return err_w(1i64, 1i64, 23i64, "invalid_observation_output")
+  end
+  if !req.sig_valid then
+    return err_w(1i64, 1i64, 24i64, "invalid_observation_signature")
+  end
+  ok_w()
+end
+
+pure fn str_lt_bytes(a: Utf8<0, 512>, b: Utf8<0, 512>) -> Bool
+  let na: UInt64 = a.byte_len()
+  let nb: UInt64 = b.byte_len()
+  let lim: UInt64 = if na < nb then na else nb end
+  repeat max_iters 514 with i: UInt64 = 0u64
+    if i >= lim then
+      break na < nb
+    end
+    let ba: UInt8 = a.byte_at(i).unwrap_or(0u8)
+    let bb: UInt8 = b.byte_at(i).unwrap_or(0u8)
+    if ba != bb then
+      break ba < bb
+    end
+    continue(i + 1u64)
+  end
+end
+
+export pure fn evaluate_instantia_verdict(
+  first_available: Bool,
+  replay_available: Bool,
+  local_available: Bool,
+  outcomes: Seq<InstantiaOutcomeIn, 0, 65>
+) -> InstantiaVerdictOut
+  if !first_available then
+    return InstantiaVerdictOut {
+      verdict: "inconclusive", inconclusive_reason: "challenger observation unavailable (available=false)",
+      cases: 0i64, failures: 0i64, has_smallest: false, smallest_index: -1i64,
+      smallest_input: "", smallest_expected: "", smallest_actual: ""
+    }
+  end
+  if !replay_available then
+    return InstantiaVerdictOut {
+      verdict: "inconclusive", inconclusive_reason: "replay observation unavailable (available=false)",
+      cases: 0i64, failures: 0i64, has_smallest: false, smallest_index: -1i64,
+      smallest_input: "", smallest_expected: "", smallest_actual: ""
+    }
+  end
+  if !local_available then
+    return InstantiaVerdictOut {
+      verdict: "inconclusive", inconclusive_reason: "local runner unavailable",
+      cases: 0i64, failures: 0i64, has_smallest: false, smallest_index: -1i64,
+      smallest_input: "", smallest_expected: "", smallest_actual: ""
+    }
+  end
+  let n: UInt64 = outcomes.len()
+  let empty_out: InstantiaOutcomeIn = InstantiaOutcomeIn {
+    input: "", expected: "", first_actual: "", replay_actual: "", local_actual: ""
+  }
+  let chal_replay_agree: Bool = repeat max_iters 66 with i: UInt64 = 0u64
+    if i >= n then
+      break true
+    end
+    let cur: InstantiaOutcomeIn = outcomes.get(i).unwrap_or(empty_out)
+    if !cur.first_actual.eq(cur.replay_actual) then
+      break false
+    end
+    continue(i + 1u64)
+  end
+  if !chal_replay_agree then
+    return InstantiaVerdictOut {
+      verdict: "inconclusive", inconclusive_reason: "challenger and replay observations disagreed",
+      cases: 0i64, failures: 0i64, has_smallest: false, smallest_index: -1i64,
+      smallest_input: "", smallest_expected: "", smallest_actual: ""
+    }
+  end
+  let local_agree: Bool = repeat max_iters 66 with i: UInt64 = 0u64
+    if i >= n then
+      break true
+    end
+    let cur: InstantiaOutcomeIn = outcomes.get(i).unwrap_or(empty_out)
+    if !cur.local_actual.eq(cur.first_actual) then
+      break false
+    end
+    continue(i + 1u64)
+  end
+  if !local_agree then
+    return InstantiaVerdictOut {
+      verdict: "inconclusive", inconclusive_reason: "local runner output disagreed with signed observations",
+      cases: 0i64, failures: 0i64, has_smallest: false, smallest_index: -1i64,
+      smallest_input: "", smallest_expected: "", smallest_actual: ""
+    }
+  end
+  let final_res: InstantiaVerdictOut = repeat max_iters 66 with i: UInt64 = 0u64, idx: Int64 = 0i64, b_idx: Int64 = -1i64, fail_cnt: Int64 = 0i64, best_out: InstantiaOutcomeIn = empty_out
+    if i >= n then
+      if b_idx < 0i64 then
+        break InstantiaVerdictOut {
+          verdict: "no_counterexample_in_suite", inconclusive_reason: "",
+          cases: idx, failures: 0i64, has_smallest: false, smallest_index: -1i64,
+          smallest_input: "", smallest_expected: "", smallest_actual: ""
+        }
+      else
+        break InstantiaVerdictOut {
+          verdict: "confirmed_counterexample", inconclusive_reason: "",
+          cases: idx, failures: fail_cnt, has_smallest: true, smallest_index: b_idx,
+          smallest_input: best_out.input, smallest_expected: best_out.expected, smallest_actual: best_out.local_actual
+        }
+      end
+    end
+    let cur: InstantiaOutcomeIn = outcomes.get(i).unwrap_or(empty_out)
+    if cur.local_actual.eq(cur.expected) then
+      continue(i + 1u64, idx + 1i64, b_idx, fail_cnt, best_out)
+    else
+      let take: Bool = if b_idx < 0i64 then
+        true
+      else
+        if cur.input.byte_len() < best_out.input.byte_len() then
+          true
+        else
+          if cur.input.byte_len() == best_out.input.byte_len() then
+            str_lt_bytes(cur.input, best_out.input)
+          else
+            false
+          end
+        end
+      end
+      if take then
+        continue(i + 1u64, idx + 1i64, idx, fail_cnt + 1i64, cur)
+      else
+        continue(i + 1u64, idx + 1i64, b_idx, fail_cnt + 1i64, best_out)
+      end
+    end
+  end
+  final_res
+end
+
+export pure fn check_instantia_preconditions(req: InstantiaPrecondReq, is_claim_action: Bool) -> WitnessResult
+  if is_claim_action then
+    if req.submit_review_set && req.submit_review_val then
+      return err_w(13i64, 13i64, 30i64, "verify_claim_cannot_submit_review")
+    end
+    if !req.claim_sha_empty && !check_lower_hex64(req.claim_sha, req.claim_sha_len, req.claim_sha_valid, req.claim_sha_too_long) then
+      return err_w(13i64, 13i64, 31i64, "invalid_claim_sha256")
+    end
+    if !req.cand_sha_empty && !check_lower_hex64(req.cand_sha, req.cand_sha_len, req.cand_sha_valid, req.cand_sha_too_long) then
+      return err_w(13i64, 13i64, 32i64, "invalid_expected_candidate_sha256")
+    end
+    return ok_w()
+  end
+  let submit_review: Bool = if req.submit_review_set then req.submit_review_val else req.has_client && !req.task_empty end
+  if req.claim_sha_empty || !check_lower_hex64(req.claim_sha, req.claim_sha_len, req.claim_sha_valid, req.claim_sha_too_long) then
+    return err_w(13i64, 13i64, 31i64, "invalid_claim_sha256")
+  end
+  if !req.cand_sha_empty && !check_lower_hex64(req.cand_sha, req.cand_sha_len, req.cand_sha_valid, req.cand_sha_too_long) then
+    return err_w(13i64, 13i64, 32i64, "invalid_expected_candidate_sha256")
+  end
+  if !req.proof_sha_empty && !check_lower_hex64(req.proof_sha, req.proof_sha_len, req.proof_sha_valid, req.proof_sha_too_long) then
+    return err_w(13i64, 13i64, 33i64, "invalid_expected_proof_sha256")
+  end
+  if req.check_output_sha && !req.output_sha_empty && !check_lower_hex64(req.output_sha, req.output_sha_len, req.output_sha_valid, req.output_sha_too_long) then
+    return err_w(13i64, 13i64, 34i64, "invalid_expected_output_sha256")
+  end
+  if submit_review && (!req.has_client || req.task_empty || req.report_hash_empty) then
+    return err_w(12i64, 12i64, 35i64, "review_credentials_required")
+  end
+  ok_w_act(0i64, submit_review, 0i64, 0i64)
+end
+
+export pure fn normalize_instantia_cmd_spec(req: InstantiaCmdSpecReq) -> WitnessResult
+  if !req.plan_valid then
+    return err_w(1i64, 1i64, 40i64, "invalid_cmd_plan")
+  end
+  if req.ws_empty_or_nul then
+    return err_w(1i64, 1i64, 41i64, "workspace_root_required")
+  end
+  if req.candidate_path_empty && !req.exec_sha_empty && !req.exec_sha_eq_plan then
+    return err_w(1i64, 1i64, 42i64, "exec_sha_conflicts_with_plan")
+  end
+  let mode_ok: Bool = if req.input_mode_empty then
+    true
+  else
+    req.input_mode_valid && !req.input_mode_too_long && (req.input_mode.eq("arg") || req.input_mode.eq("stdin"))
+  end
+  if !mode_ok then
+    return err_w(1i64, 1i64, 43i64, "unsupported_input_mode")
+  end
+  let timeout_s: Int64 = if req.timeout_seconds <= 0i64 then
+    10i64
+  else
+    if req.timeout_seconds > 60i64 then 60i64 else req.timeout_seconds end
+  end
+  let max_out: Int64 = if req.max_output_bytes <= 0i64 then
+    4096i64
+  else
+    if req.max_output_bytes > 65536i64 then 65536i64 else req.max_output_bytes end
+  end
+  let trim_nl: Bool = if req.trim_nl_set then req.trim_nl_val else true end
+  ok_w_act(0i64, trim_nl, timeout_s, max_out)
+end
+
+# Portus Witness Core Rules
+
+pure fn portus_empty_sha256() -> Utf8<64, 64>
+  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+end
+
+export pure fn validate_portus_approval(req: PortusApprovalReq) -> WitnessResult
+  if !req.has_approval then
+    return err_w(13i64, 2i64, 50i64, "missing_approval")
+  end
+  if req.sha256_empty || !check_lower_hex64(req.sha256, req.sha256_len, req.sha256_valid_utf8, req.sha256_too_long) then
+    return err_w(13i64, 2i64, 51i64, "invalid_approval_sha256")
+  end
+  if req.size < 0i64 then
+    return err_w(13i64, 2i64, 52i64, "negative_approval_size")
+  end
+  if req.size == 0i64 && !req.sha256.eq(portus_empty_sha256()) then
+    return err_w(13i64, 2i64, 53i64, "zero_size_nonempty_sha256")
+  end
+  ok_w()
+end
+
+export pure fn validate_portus_issuers_pre(req: PortusIssuersReq) -> WitnessResult
+  if req.has_single && req.list_len > 0i64 then
+    return err_w(13i64, 3i64, 54i64, "conflicting_issuer_fields")
+  end
+  if !req.has_single && req.list_len <= 0i64 then
+    return err_w(13i64, 3i64, 55i64, "missing_issuers")
+  end
+  if !req.expected_id_empty && !check_lower_hex64(req.expected_id, req.expected_id_len, req.expected_id_valid, req.expected_id_too_long) then
+    return err_w(13i64, 3i64, 56i64, "invalid_expected_issuer_id")
+  end
+  ok_w()
+end
+
+export pure fn validate_portus_scope_norm(req: PortusScopeNormReq) -> WitnessResult
+  if !req.peer_empty && !req.peer_alias_empty && req.peer_conflict then
+    return err_w(13i64, 6i64, 60i64, "conflicting_peer_fields")
+  end
+  if req.peer_empty && req.peer_alias_empty then
+    return err_w(13i64, 6i64, 61i64, "missing_audience_peer")
+  end
+  if req.swarm_empty then
+    return err_w(13i64, 6i64, 62i64, "missing_swarm_id")
+  end
+  if req.task_empty then
+    return err_w(13i64, 6i64, 63i64, "missing_task_name")
+  end
+  if !req.slot_empty && !req.slot_trimmed_eq then
+    return err_w(13i64, 6i64, 64i64, "untrimmed_slot")
+  end
+  if req.lease_generation == 0u64 && req.min_lease_generation == 0u64 then
+    return err_w(13i64, 6i64, 65i64, "missing_lease_generation")
+  end
+  if req.lease_generation > 0u64 && req.min_lease_generation > 0u64 && req.lease_generation < req.min_lease_generation then
+    return err_w(13i64, 7i64, 66i64, "lease_below_min_generation")
+  end
+  if req.fence_empty || !req.fence_trimmed_eq then
+    return err_w(13i64, 6i64, 67i64, "missing_fence_token")
+  end
+  ok_w()
+end
+
+export pure fn validate_portus_receipt(req: PortusReceiptReq) -> WitnessResult
+  if !req.schema_empty && (!req.schema_valid || req.schema_too_long || !req.schema.eq("portus.transfer-receipt/v2")) then
+    return err_w(1i64, 5i64, 70i64, "unsupported_schema")
+  end
+  if !req.protocol_empty then
+    let proto_ok: Bool = req.protocol_valid && !req.protocol_too_long && (req.protocol_used.eq("portus/v2-binary") || req.protocol_used.eq("portus/v1-range") || req.protocol_used.eq("portus/local"))
+    if !proto_ok then
+      return err_w(1i64, 5i64, 71i64, "unsupported_protocol")
+    end
+  end
+  if req.fallback_from_v2 && (req.protocol_empty || !req.protocol_valid || req.protocol_too_long || !req.protocol_used.eq("portus/v1-range")) then
+    return err_w(1i64, 5i64, 72i64, "inconsistent_fallback_flag")
+  end
+  if !req.has_result then
+    return err_w(1i64, 5i64, 73i64, "missing_result")
+  end
+  if req.resumed_bytes < 0i64 || req.written_bytes < 0i64 then
+    return err_w(1i64, 5i64, 74i64, "negative_bytes")
+  end
+  if req.result_sha_empty then
+    return err_w(1i64, 5i64, 75i64, "empty_result_sha256")
+  end
+  if !check_lower_hex64(req.result_sha256, req.result_sha_len, req.result_sha_valid, req.result_sha_too_long) then
+    return err_w(1i64, 5i64, 76i64, "invalid_result_sha256")
+  end
+  if !req.result_sha_eq_approved then
+    return err_w(1i64, 8i64, 77i64, "result_sha256_mismatch")
+  end
+  if req.approved_size < 0i64 || req.resumed_bytes > req.approved_size || req.written_bytes > (req.approved_size - req.resumed_bytes) then
+    return err_w(1i64, 8i64, 78i64, "transferred_exceeds_approved")
+  end
+  let total: Int64 = req.resumed_bytes + req.written_bytes
+  if req.already_published then
+    if total != 0i64 && total != req.approved_size then
+      return err_w(1i64, 5i64, 79i64, "already_published_bytes_inconsistent")
+    end
+  else
+    if total != req.approved_size then
+      return err_w(1i64, 5i64, 80i64, "incomplete_transfer_bytes")
+    end
+  end
+  if req.has_sender_sha && (!req.sender_sha_hex_ok || !req.sender_sha_eq_approved) then
+    return err_w(1i64, 8i64, 81i64, "sender_sha_mismatch")
+  end
+  if req.has_sender_size && req.sender_size != req.approved_size then
+    return err_w(1i64, 8i64, 82i64, "sender_size_mismatch")
+  end
+  ok_w()
+end
+
+# mode: 20=verify_transfer, 21=verify_grant, 22=verify_destination
+export pure fn check_portus_preconditions(req: PortusPrecondReq) -> WitnessResult
+  let submit_review: Bool = if req.submit_review_set then req.submit_review_val else req.has_client && !req.task_empty end
+  if submit_review && (!req.has_client || req.task_empty || req.report_hash_empty) then
+    return err_w(12i64, 12i64, 85i64, "review_credentials_required")
+  end
+  if req.mode == 20i64 && !req.exp_rcpt_empty && !check_lower_hex64(req.exp_rcpt_sha, req.exp_rcpt_len, req.exp_rcpt_valid, req.exp_rcpt_too_long) then
+    return err_w(13i64, 13i64, 86i64, "invalid_expected_receipt_sha256")
+  end
+  if req.mode == 22i64 && req.dest_path_empty then
+    return err_w(13i64, 9i64, 87i64, "destination_path_required")
+  end
+  ok_w_act(0i64, submit_review, 0i64, 0i64)
+end
+
+export pure fn evaluate_portus_dest_policy(req: PortusDestAuditReq) -> WitnessResult
+  if !req.has_target then
+    if req.orphaned_partials > 0i64 then
+      return err_w(1i64, 10i64, 90i64, "orphaned_partial")
+    end
+    return err_w(1i64, 9i64, 91i64, "destination_missing")
+  end
+  if req.is_symlink then
+    return err_w(1i64, 9i64, 92i64, "destination_symlink")
+  end
+  if !req.is_regular then
+    return err_w(1i64, 9i64, 93i64, "destination_not_regular")
+  end
+  if !req.same_file then
+    return err_w(1i64, 9i64, 94i64, "destination_concurrently_replaced")
+  end
+  if !req.uid_known then
+    return err_w(1i64, 9i64, 95i64, "destination_uid_unavailable")
+  end
+  if !req.uid_match then
+    return err_w(1i64, 9i64, 96i64, "destination_uid_mismatch")
+  end
+  if req.nlink != 1u64 then
+    if req.nlink == 2u64 && req.orphaned_partials > 0i64 then
+      return err_w(1i64, 11i64, 97i64, "destination_unfinalized_link")
+    end
+    return err_w(1i64, 9i64, 98i64, "destination_unexpected_nlink")
+  end
+  if req.file_size != req.approved_size then
+    return err_w(1i64, 8i64, 99i64, "destination_size_mismatch")
+  end
+  if !req.digest_match then
+    return err_w(1i64, 8i64, 100i64, "destination_sha256_mismatch")
+  end
+  ok_w_act(0i64, req.orphaned_partials > 0i64, 0i64, 0i64)
+end
+
+# Properties & Scenario Helpers
+
+export pure fn prop_instantia_case_bound_valid(n: Int64) -> Bool
+  let c: InstantiaCaseIn = InstantiaCaseIn {
+    input: "x", input_valid_utf8: true, input_too_long: false, input_len: 1i64,
+    expected: "x", expected_valid_utf8: true, expected_too_long: false, expected_len: 1i64
+  }
+  let res: WitnessResult = validate_instantia_plan(InstantiaPlanReq {
+    rule_empty: false, rule_valid_utf8: true, rule_too_long: false, rule_len: 4i64,
+    candidate_sha256: portus_empty_sha256(), candidate_valid_utf8: true, candidate_too_long: false, candidate_len: 64i64,
+    case_count: n, cases: [c]
+  })
+  if n == 1i64 then
+    res.ok
+  else
+    !res.ok && res.reason_code == 12i64
+  end
+end
+
+export pure fn prop_portus_receipt_size_valid(written: Int64) -> Bool
+  let r: WitnessResult = validate_portus_receipt(PortusReceiptReq {
+    schema: "portus.transfer-receipt/v2", schema_empty: false, schema_valid: true, schema_too_long: false,
+    protocol_used: "portus/v2-binary", protocol_empty: false, protocol_valid: true, protocol_too_long: false,
+    fallback_from_v2: false, has_result: true,
+    resumed_bytes: 0i64, written_bytes: written, already_published: false,
+    result_sha256: portus_empty_sha256(), result_sha_empty: false, result_sha_valid: true, result_sha_too_long: false, result_sha_len: 64i64,
+    result_sha_eq_approved: true, approved_size: 16i64,
+    has_sender_sha: false, sender_sha_hex_ok: false, sender_sha_eq_approved: false,
+    has_sender_size: false, sender_size: 0i64
+  })
+  if written == 16i64 then r.ok else !r.ok end
+end
+
+export pure fn sample_witnessw5_lifecycle(seed: Int64) -> Bool
+  let h: Utf8<0, 128> = portus_empty_sha256()
+  let r_env: WitnessResult = route_turn_envelope(0i64, true, "verify_evidence", false, true, false, 0i64)
+  let c1: InstantiaOutcomeIn = InstantiaOutcomeIn {
+    input: "zzz", expected: "Z", first_actual: "zzz", replay_actual: "zzz", local_actual: "zzz"
+  }
+  let c2: InstantiaOutcomeIn = InstantiaOutcomeIn {
+    input: "a", expected: "A", first_actual: "a", replay_actual: "a", local_actual: "a"
+  }
+  let c3: InstantiaOutcomeIn = InstantiaOutcomeIn {
+    input: "z", expected: "Z", first_actual: "z", replay_actual: "z", local_actual: "z"
+  }
+  let v: InstantiaVerdictOut = evaluate_instantia_verdict(true, true, true, [c1, c2, c3])
+  let ap_ok: Bool = validate_portus_approval(PortusApprovalReq {
+    has_approval: true, sha256: h, sha256_empty: false, sha256_valid_utf8: true, sha256_too_long: false, sha256_len: 64i64, size: 0i64
+  }).ok
+  let dest_orphan: WitnessResult = evaluate_portus_dest_policy(PortusDestAuditReq {
+    has_target: false, is_symlink: false, is_regular: false, same_file: false,
+    uid_known: true, uid_match: true, nlink: 0u64, orphaned_partials: 1i64,
+    file_size: 0i64, approved_size: 0i64, digest_match: false
+  })
+  seed >= 0i64 && r_env.ok && r_env.action_code == 11i64 && v.verdict.eq("confirmed_counterexample") && v.failures == 3i64 && v.smallest_input.eq("a") && ap_ok && !dest_orphan.ok && dest_orphan.sentinel == 10i64
+end
