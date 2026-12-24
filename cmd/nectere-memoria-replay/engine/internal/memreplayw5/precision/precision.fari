@@ -1,0 +1,566 @@
+fari 5
+export application precision
+
+export record PrecisionEvalOut
+  total: Int64
+  auto_places: Int64
+  places: Int64
+  abstain: Bool
+  unique: Bool
+  leader: Utf8<4>
+  rates: Seq<Int64, 3>
+  percentages: Seq<Utf8<32>, 3>
+  prompt: Utf8<384>
+end
+
+fn pow10(digits: Int64) -> Int64
+  match digits
+    0 -> 1
+    1 -> 10
+    2 -> 100
+    3 -> 1000
+    4 -> 10000
+    5 -> 100000
+    _ -> 1
+  end
+end
+
+fn digit_str(d: Int64) -> Utf8<4>
+  match d
+    0 -> "0"
+    1 -> "1"
+    2 -> "2"
+    3 -> "3"
+    4 -> "4"
+    5 -> "5"
+    6 -> "6"
+    7 -> "7"
+    8 -> "8"
+    _ -> "9"
+  end
+end
+
+fn symbol_char_ok(ch: UInt8) -> Bool
+  ch == 65u8 || ch == 66u8 || ch == 67u8
+end
+
+fn symbol_char_str(ch: UInt8) -> Utf8<4>
+  if ch == 65u8 then
+    "A"
+  else
+    if ch == 66u8 then
+      "B"
+    else
+      "C"
+    end
+  end
+end
+
+fn validate_history_str(history: Utf8<16>, too_long: Bool) -> Bool
+  let n = history.byte_len()
+  if too_long || n < 2u64 || n > 6u64 then
+    false
+  else
+    let mut i: UInt64 = 0
+    let mut ok = true
+    repeat max_iters 8
+      if i >= n then
+        break
+      end
+      let ch = match history.byte_at(i)
+        Some(v) -> v
+        None -> 0u8
+      end
+      if !symbol_char_ok(ch) then
+        ok = false
+        break
+      end
+      i = i + 1
+    end
+    ok
+  end
+end
+
+export fn precision_rate(count: Int64, total: Int64, digits: Int64) -> Result<Int64, Utf8<128>>
+  let bad = total <= 0 || total > 12000000 || count < 0 || count > total || digits < 0 || digits > 5
+  if bad then
+    Err("memoria: invalid precision rate parameters")
+  else
+    let scale = pow10(digits)
+    Ok((200 * count * scale + total) / (2 * total))
+  end
+end
+
+export fn precision_places(a: Int64, b: Int64, c: Int64) -> Int64
+  let bad_ind = a < 0 || b < 0 || c < 0 || a > 12000000 || b > 12000000 || c > 12000000
+  if bad_ind then
+    -1
+  else
+    let n = a + b + c
+    if n <= 0 || n > 12000000 then
+      -1
+    else
+      let denom = 2 * n
+      let mut d: Int64 = 0
+      let mut found: Int64 = -1
+      repeat max_iters 7
+        if d > 5 then
+          break
+        end
+        let scale = pow10(d)
+        let x = (200 * a * scale + n) / denom
+        let y = (200 * b * scale + n) / denom
+        let z = (200 * c * scale + n) / denom
+        if (x > y && x > z) || (y > x && y > z) || (z > x && z > y) then
+          found = d
+          break
+        end
+        d = d + 1
+      end
+      found
+    end
+  end
+end
+
+export fn format_scaled_rate(q: Int64, digits: Int64) -> Result<Utf8<32>, Utf8<64>>
+  if q < 0 || q > 100000000 || digits < 0 || digits > 5 then
+    Err("memoria: invalid scaled rate")
+  else
+    let mut rev_digits: Seq<Int64, 16> = []
+    let mut rem = q
+    let mut steps: Int64 = 0
+    let mut err_flag = false
+    repeat max_iters 17
+      let next_d = rem % 10
+      let app: Result<Seq<Int64, 16>, Utf8<64>> = rev_digits.append(next_d)
+      match app
+        Ok(s) -> do
+          rev_digits = s
+        end
+        Err(_) -> do
+          err_flag = true
+          break
+        end
+      end
+      rem = rem / 10
+      steps = steps + 1
+      if rem == 0 then
+        break
+      end
+      if steps >= 16 then
+        err_flag = true
+        break
+      end
+    end
+    if err_flag then
+      Err("memoria: format rate overflow")
+    else
+      let need_min = digits + 1
+      repeat max_iters 8
+        if (rev_digits.len() as Int64) >= need_min then
+          break
+        end
+        let pad: Result<Seq<Int64, 16>, Utf8<64>> = rev_digits.append(0)
+        match pad
+          Ok(s) -> do
+            rev_digits = s
+          end
+          Err(_) -> do
+            err_flag = true
+            break
+          end
+        end
+      end
+      if err_flag then
+        Err("memoria: format pad overflow")
+      else
+        let total_len = rev_digits.len() as Int64
+        let cut = total_len - digits
+        let mut out: Utf8<32> = ""
+        let mut idx: Int64 = 0
+        repeat max_iters 18
+          if idx >= total_len then
+            break
+          end
+          if digits > 0 && idx == cut then
+            let dot_res: Result<Utf8<32>, Utf8<64>> = out.concat(".")
+            match dot_res
+              Ok(s) -> do
+                out = s
+              end
+              Err(_) -> do
+                err_flag = true
+                break
+              end
+            end
+          end
+          let rev_pos = (total_len - 1 - idx) as UInt64
+          let dval = match rev_digits.get(rev_pos)
+            Some(v) -> v
+            None -> 0
+          end
+          let dch = digit_str(dval)
+          let cat_res: Result<Utf8<32>, Utf8<64>> = out.concat(dch)
+          match cat_res
+            Ok(s) -> do
+              out = s
+            end
+            Err(_) -> do
+              err_flag = true
+              break
+            end
+          end
+          idx = idx + 1
+        end
+        if err_flag then
+          Err("memoria: format string overflow")
+        else
+          Ok(out)
+        end
+      end
+    end
+  end
+end
+
+export fn format_percentages(a: Int64, b: Int64, c: Int64, digits: Int64) -> Result<Seq<Utf8<32>, 3>, Utf8<128>>
+  let bad_ind = digits < 0 || digits > 5 || a < 0 || b < 0 || c < 0 || a > 12000000 || b > 12000000 || c > 12000000
+  if bad_ind then
+    Err("memoria: invalid percentages parameters")
+  else
+    let total = a + b + c
+    if total <= 0 || total > 12000000 then
+      Err("memoria: invalid total count")
+    else
+      let q0 = match precision_rate(a, total, digits)
+        Ok(v) -> v
+        Err(e) -> do
+          return Err(e)
+        end
+      end
+      let q1 = match precision_rate(b, total, digits)
+        Ok(v) -> v
+        Err(e) -> do
+          return Err(e)
+        end
+      end
+      let q2 = match precision_rate(c, total, digits)
+        Ok(v) -> v
+        Err(e) -> do
+          return Err(e)
+        end
+      end
+      let s0 = match format_scaled_rate(q0, digits)
+        Ok(s) -> s
+        Err(e) -> do
+          return Err(e)
+        end
+      end
+      let s1 = match format_scaled_rate(q1, digits)
+        Ok(s) -> s
+        Err(e) -> do
+          return Err(e)
+        end
+      end
+      let s2 = match format_scaled_rate(q2, digits)
+        Ok(s) -> s
+        Err(e) -> do
+          return Err(e)
+        end
+      end
+      Ok([s0, s1, s2])
+    end
+  end
+end
+
+fn str_cat(dst: Utf8<384>, tail: Utf8<256>) -> Result<Utf8<384>, Utf8<128>>
+  let r: Result<Utf8<384>, Utf8<64>> = dst.concat(tail)
+  match r
+    Ok(s) -> Ok(s)
+    Err(_) -> Err("memoria: prompt formatting capacity exceeded")
+  end
+end
+
+export fn format_prompt(history: Utf8<16>, hist_too_long: Bool, a: Int64, b: Int64, c: Int64, digits: Int64) -> Result<Utf8<384>, Utf8<128>>
+  if !validate_history_str(history, hist_too_long) then
+    Err("memoria: history must be 2..6 symbols from ABC")
+  else
+    let pcts = match format_percentages(a, b, c, digits)
+      Ok(p) -> p
+      Err(e) -> do
+        return Err(e)
+      end
+    end
+    let p0 = match pcts.get(0u64)
+      Some(s) -> s
+      None -> ""
+    end
+    let p1 = match pcts.get(1u64)
+      Some(s) -> s
+      None -> ""
+    end
+    let p2 = match pcts.get(2u64)
+      Some(s) -> s
+      None -> ""
+    end
+    let n = history.byte_len()
+    let mut out: Utf8<384> = if n == 6u64 then
+      "Last six: "
+    else
+      "Recent symbols: "
+    end
+    let mut i: UInt64 = 0
+    let mut fail_cat = false
+    repeat max_iters 8
+      if i >= n then
+        break
+      end
+      if i > 0u64 then
+        match str_cat(out, " ")
+          Ok(s) -> do
+            out = s
+          end
+          Err(_) -> do
+            fail_cat = true
+            break
+          end
+        end
+      end
+      let ch = match history.byte_at(i)
+        Some(v) -> v
+        None -> 0u8
+      end
+      match str_cat(out, symbol_char_str(ch))
+        Ok(s) -> do
+          out = s
+        end
+        Err(_) -> do
+          fail_cat = true
+          break
+        end
+      end
+      i = i + 1
+    end
+    if fail_cat then
+      Err("memoria: prompt formatting failed")
+    else
+      let mut s1 = match str_cat(out, ". For this context historical frequencies were A ")
+        Ok(s) -> s
+        Err(e) -> do
+          return Err(e)
+        end
+      end
+      s1 = match str_cat(s1, p0)
+        Ok(s) -> s
+        Err(e) -> do
+          return Err(e)
+        end
+      end
+      s1 = match str_cat(s1, "%, B ")
+        Ok(s) -> s
+        Err(e) -> do
+          return Err(e)
+        end
+      end
+      s1 = match str_cat(s1, p1)
+        Ok(s) -> s
+        Err(e) -> do
+          return Err(e)
+        end
+      end
+      s1 = match str_cat(s1, "%, C ")
+        Ok(s) -> s
+        Err(e) -> do
+          return Err(e)
+        end
+      end
+      s1 = match str_cat(s1, p2)
+        Ok(s) -> s
+        Err(e) -> do
+          return Err(e)
+        end
+      end
+      str_cat(s1, "%. Which symbol has the highest probability of occurring next? Answer with one letter only: A, B or C.")
+    end
+  end
+end
+
+export fn score_precision_eval(a: Int64, b: Int64, c: Int64, has_requested: Bool, requested_digits: Int64, has_claimed: Bool, claimed_digits: Int64, has_history: Bool, history: Utf8<16>, hist_too_long: Bool) -> Result<PrecisionEvalOut, Utf8<192>>
+  let bad_counts = a < 0 || b < 0 || c < 0 || a > 12000000 || b > 12000000 || c > 12000000
+  if bad_counts then
+    Err("memoria: count out of range 0..12000000")
+  else
+    let total = a + b + c
+    if total > 12000000 then
+      Err("memoria: total counts exceeds max 12000000")
+    else
+      if has_requested && (requested_digits < 0 || requested_digits > 5) then
+        Err("memoria: requested_digits must be in 0..5")
+      else
+        if has_history && !validate_history_str(history, hist_too_long) then
+          Err("memoria: invalid history in score_precision")
+        else
+          let auto_places = precision_places(a, b, c)
+          let places = if has_requested then
+            requested_digits
+          else
+            auto_places
+          end
+          if has_claimed && claimed_digits != places then
+            Err("memoria: artifact requested_digits claim mismatches verified places")
+          else
+            if total <= 0 || places < 0 then
+              Ok(PrecisionEvalOut {
+                total: total,
+                auto_places: auto_places,
+                places: -1,
+                abstain: true,
+                unique: false,
+                leader: "",
+                rates: [0, 0, 0],
+                percentages: ["", "", ""],
+                prompt: ""
+              })
+            else
+              let r0 = match precision_rate(a, total, places)
+                Ok(v) -> v
+                Err(e) -> do
+                  return Err(e)
+                end
+              end
+              let r1 = match precision_rate(b, total, places)
+                Ok(v) -> v
+                Err(e) -> do
+                  return Err(e)
+                end
+              end
+              let r2 = match precision_rate(c, total, places)
+                Ok(v) -> v
+                Err(e) -> do
+                  return Err(e)
+                end
+              end
+              let pcts = match format_percentages(a, b, c, places)
+                Ok(p) -> p
+                Err(e) -> do
+                  return Err(e)
+                end
+              end
+              let leader = if r0 > r1 && r0 > r2 then
+                "A"
+              else
+                if r1 > r0 && r1 > r2 then
+                  "B"
+                else
+                  if r2 > r0 && r2 > r1 then
+                    "C"
+                  else
+                    ""
+                  end
+                end
+              end
+              if leader == "" then
+                Ok(PrecisionEvalOut {
+                  total: total,
+                  auto_places: auto_places,
+                  places: places,
+                  abstain: true,
+                  unique: false,
+                  leader: "",
+                  rates: [r0, r1, r2],
+                  percentages: pcts,
+                  prompt: ""
+                })
+              else
+                let prompt = if has_history then
+                  match format_prompt(history, hist_too_long, a, b, c, places)
+                    Ok(pr) -> pr
+                    Err(e) -> do
+                      return Err(e)
+                    end
+                  end
+                else
+                  ""
+                end
+                Ok(PrecisionEvalOut {
+                  total: total,
+                  auto_places: auto_places,
+                  places: places,
+                  abstain: false,
+                  unique: true,
+                  leader: leader,
+                  rates: [r0, r1, r2],
+                  percentages: pcts,
+                  prompt: prompt
+                })
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+end
+
+fn spec_rate_in_bounds(c: Int64, extra: Int64, d: Int64) -> Bool
+  let total = c + extra
+  if total <= 0 || total > 12000000 then
+    true
+  else
+    let scale = pow10(d)
+    match precision_rate(c, total, d)
+      Ok(r) -> r >= 0 && r <= 100 * scale
+      Err(_) -> false
+    end
+  end
+end
+
+fn spec_ladder_digit(d: Int64) -> Bool
+  let delta = pow10(5 - d)
+  precision_places(4000000, 4000000 + delta, 2000000 - delta) == d
+end
+
+fn spec_pct_match(a: Int64, b: Int64, c: Int64, d: Int64, w0: Utf8<32>, w1: Utf8<32>, w2: Utf8<32>) -> Bool
+  match format_percentages(a, b, c, d)
+    Ok(p) -> do
+      let p0 = match p.get(0u64)
+        Some(s) -> s
+        None -> ""
+      end
+      let p1 = match p.get(1u64)
+        Some(s) -> s
+        None -> ""
+      end
+      let p2 = match p.get(2u64)
+        Some(s) -> s
+        None -> ""
+      end
+      p0 == w0 && p1 == w1 && p2 == w2
+    end
+    Err(_) -> false
+  end
+end
+
+fn spec_max_bank_ties() -> Bool
+  let t1 = precision_places(1, 1, 0) == -1
+  let t2 = precision_places(0, 0, 0) == -1
+  let t3 = precision_places(4000000, 4000000, 4000000) == -1
+  let t4 = precision_places(12000000, 0, 1) == -1
+  let t5 = precision_places(12000000, 0, 0) == 0
+  let t6 = match precision_rate(12000000, 12000000, 5)
+    Ok(r) -> r == 10000000
+    Err(_) -> false
+  end
+  t1 && t2 && t3 && t4 && t5 && t6
+end
+
+fn spec_score_claim_mismatch() -> Bool
+  let bad = match score_precision_eval(4000000, 4000100, 1999900, false, 0, true, 5, false, "", false)
+    Ok(_) -> false
+    Err(_) -> true
+  end
+  let ok = match score_precision_eval(4000000, 4000100, 1999900, false, 0, true, 3, true, "CABAAB", false)
+    Ok(res) -> res.places == 3 && res.leader == "B" && res.unique && !res.abstain
+    Err(_) -> false
+  end
+  bad && ok
+end
