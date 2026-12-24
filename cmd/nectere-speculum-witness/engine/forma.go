@@ -47,10 +47,10 @@ func toFariFormaRecipe(r FormaRecipe) formapolicy.FormaRecipeIn {
 		Goos: goos, GoosEmpty: goosEmpty, GoosTooLong: goosTooLong, GoosUtf8Ok: goosUTF8,
 		Goarch: goarch, GoarchEmpty: goarchEmpty, GoarchTooLong: goarchTooLong, GoarchUtf8Ok: goarchUTF8,
 		Goamd64: goamd64, Goamd64Empty: goamd64Empty, Goamd64TooLong: goamd64TooLong, Goamd64Utf8Ok: goamd64UTF8,
-		CgoEnabled:            r.CGOEnabled,
-		BuildFlags:            flags,
-		BuildFlagsTooMany:     flagsTooMany,
-		BuildFlagsAnyTooLong:  flagsAnyTooLong,
+		CgoEnabled:           r.CGOEnabled,
+		BuildFlags:           flags,
+		BuildFlagsTooMany:    flagsTooMany,
+		BuildFlagsAnyTooLong: flagsAnyTooLong,
 	}
 }
 

@@ -178,7 +178,7 @@ func normalizeRelativePath(absRoot, evalRoot, rawPath string) (string, error) {
 		RelEvalErr: relEvalErr, RelEvalIsLocal: !relEvalErr && filepath.IsLocal(relEval), RelEvalHasParentPrefix: strings.HasPrefix(relEval, sepPrefix),
 		HasAltRoot: absRoot != evalRoot,
 		RelAbs:     aStr, RelAbsEmpty: aEmpty, RelAbsTooLong: aTooLong, RelAbsUtf8Ok: aUTF8,
-		RelAbsErr:  relAbsErr, RelAbsIsLocal: !relAbsErr && filepath.IsLocal(relAbs), RelAbsHasParentPrefix: strings.HasPrefix(relAbs, sepPrefix),
+		RelAbsErr: relAbsErr, RelAbsIsLocal: !relAbsErr && filepath.IsLocal(relAbs), RelAbsHasParentPrefix: strings.HasPrefix(relAbs, sepPrefix),
 	})
 	if ferr != nil {
 		return "", fmt.Errorf("%w: %v", errPathEscape, ferr)
