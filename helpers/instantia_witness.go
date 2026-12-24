@@ -22,8 +22,20 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/WillBeebe/nectere-extensions/helpers/internal/witnessw5"
 	"github.com/WillBeebe/nectere/v2/exthelper"
 )
+
+func w5TextBounds(s string, maxBytes int) (bounded string, isEmpty, validUTF8, tooLong bool, byteLen int64) {
+	isEmpty = s == ""
+	validUTF8 = utf8.ValidString(s)
+	byteLen = int64(len(s))
+	tooLong = len(s) > maxBytes
+	if validUTF8 && !tooLong {
+		bounded = s
+	}
+	return
+}
 
 const (
 	// Wire schema, method domain, and reserved artifact slots (matching catena/instantia and nectere/internal/swarm).
@@ -163,7 +175,11 @@ func InstantiaDecode[T InstantiaClaim | InstantiaChallenge | InstantiaEvidence](
 	return v, nil
 }
 
-func instantiaText(s string) bool { return len(s) <= InstantiaMaxTextBytes && utf8.ValidString(s) }
+func instantiaText(s string) bool {
+	_, empty, validUTF8, tooLong, byteLen := w5TextBounds(s, InstantiaMaxTextBytes)
+	ok, err := witnessw5.TryValidateInstantiaText(validUTF8, tooLong, byteLen, empty, true)
+	return err == nil && ok
+}
 func validInstantiaPrivateKey(k ed25519.PrivateKey) bool {
 	return len(k) == ed25519.PrivateKeySize && bytes.Equal(ed25519.NewKeyFromSeed(k.Seed()), k)
 }
@@ -172,34 +188,109 @@ func cloneInstantiaPlan(p InstantiaPlan) InstantiaPlan {
 	return p
 }
 
+func toW5InstantiaPlanReq(p InstantiaPlan) witnessw5.InstantiaPlanReq {
+	_, ruleEmpty, ruleValid, ruleTooLong, ruleLen := w5TextBounds(p.Rule, InstantiaMaxTextBytes)
+	candB, _, candValid, candTooLong, candLen := w5TextBounds(p.CandidateSHA256, 128)
+	capLen := min(len(p.Cases), InstantiaMaxCases+1)
+	cases := make([]witnessw5.InstantiaCaseIn, 0, capLen)
+	for i := 0; i < capLen; i++ {
+		tc := p.Cases[i]
+		inB, _, inValid, inTooLong, inLen := w5TextBounds(tc.Input, InstantiaMaxTextBytes)
+		exB, _, exValid, exTooLong, exLen := w5TextBounds(tc.Expected, InstantiaMaxTextBytes)
+		cases = append(cases, witnessw5.InstantiaCaseIn{
+			Input:             inB,
+			InputValidUtf8:    inValid,
+			InputTooLong:      inTooLong,
+			InputLen:          inLen,
+			Expected:          exB,
+			ExpectedValidUtf8: exValid,
+			ExpectedTooLong:   exTooLong,
+			ExpectedLen:       exLen,
+		})
+	}
+	return witnessw5.InstantiaPlanReq{
+		RuleEmpty:          ruleEmpty,
+		RuleValidUtf8:      ruleValid,
+		RuleTooLong:        ruleTooLong,
+		RuleLen:            ruleLen,
+		CandidateSha256:    candB,
+		CandidateValidUtf8: candValid,
+		CandidateTooLong:   candTooLong,
+		CandidateLen:       candLen,
+		CaseCount:          int64(len(p.Cases)),
+		Cases:              cases,
+	}
+}
+
+func toW5InstantiaTermsReq(t InstantiaTerms) witnessw5.InstantiaTermsReq {
+	schemaB, _, schemaValid, schemaTooLong, _ := w5TextBounds(t.Schema, 64)
+	nonceB, nonceEmpty, nonceValid, nonceTooLong, nonceLen := w5TextBounds(t.Nonce, 128)
+	return witnessw5.InstantiaTermsReq{
+		Schema:               schemaB,
+		SchemaValid:          schemaValid,
+		SchemaTooLong:        schemaTooLong,
+		Nonce:                nonceB,
+		NonceEmpty:           nonceEmpty,
+		NonceValidUtf8:       nonceValid,
+		NonceTooLong:         nonceTooLong,
+		NonceLen:             nonceLen,
+		Plan:                 toW5InstantiaPlanReq(t.Plan),
+		OwnerLen:             int64(len(t.Owner)),
+		ChallengerLen:        int64(len(t.Challenger)),
+		ReviewerLen:          int64(len(t.Reviewer)),
+		OwnerEqChallenger:    bytes.Equal(t.Owner, t.Challenger),
+		OwnerEqReviewer:      bytes.Equal(t.Owner, t.Reviewer),
+		ChallengerEqReviewer: bytes.Equal(t.Challenger, t.Reviewer),
+	}
+}
+
+func mapW5InstantiaErr(res witnessw5.WitnessResult) error {
+	switch res.ReasonCode {
+	case 10, 11, 12:
+		return errors.New("invalid plan")
+	case 13, 14:
+		return errors.New("invalid or repeated case")
+	case 15, 16:
+		return errors.New("invalid schema or nonce")
+	case 17, 18:
+		return errors.New("three distinct role keys required")
+	case 19, 21:
+		return errors.New("claim pin or signature mismatch")
+	case 20:
+		return errors.New("local rule, candidate or cases differ from claim")
+	case 22:
+		return errors.New("run does not match pinned challenge")
+	case 23:
+		return errors.New("invalid output")
+	case 24:
+		return errors.New("invalid observation signature")
+	default:
+		return fmt.Errorf("instantia witness verification failed (%s)", res.DetailTag)
+	}
+}
+
 // Validate enforces Instantia plan bounds: non-empty rule (<=512 bytes UTF-8),
 // lowercase 64-hex candidate_sha256, 1..64 unique bounded cases.
 func (p InstantiaPlan) Validate() error {
-	if !instantiaText(p.Rule) || p.Rule == "" || !isLowerHex64(p.CandidateSHA256) || len(p.Cases) < 1 || len(p.Cases) > InstantiaMaxCases {
-		return errors.New("invalid plan")
+	res, err := witnessw5.TryValidateInstantiaPlan(toW5InstantiaPlanReq(p))
+	if err != nil {
+		return err
 	}
-	seen := make(map[string]bool, len(p.Cases))
-	for _, tc := range p.Cases {
-		if !instantiaText(tc.Input) || !instantiaText(tc.Expected) || seen[tc.Input] {
-			return errors.New("invalid or repeated case")
-		}
-		seen[tc.Input] = true
+	if !res.Ok {
+		return mapW5InstantiaErr(res)
 	}
 	return nil
 }
 
 func (t InstantiaTerms) validate() error {
-	if t.Schema != InstantiaSchema || !isLowerHex64(t.Nonce) {
-		return errors.New("invalid schema or nonce")
+	res, err := witnessw5.TryValidateInstantiaTerms(toW5InstantiaTermsReq(t))
+	if err != nil {
+		return err
 	}
-	seen := make(map[string]bool, 3)
-	for _, k := range []ed25519.PublicKey{t.Owner, t.Challenger, t.Reviewer} {
-		if len(k) != ed25519.PublicKeySize || seen[string(k)] {
-			return errors.New("three distinct role keys required")
-		}
-		seen[string(k)] = true
+	if !res.Ok {
+		return mapW5InstantiaErr(res)
 	}
-	return t.Plan.Validate()
+	return nil
 }
 
 // InstantiaOpen creates a fresh nonce-bound, owner-signed InstantiaClaim.
@@ -231,14 +322,28 @@ func InstantiaOpen(plan InstantiaPlan, owner ed25519.PrivateKey, challenger, rev
 // Check validates claim terms, exact pin equality, owner Ed25519 signature, and
 // canonical equality against the locally trusted plan.
 func (c InstantiaClaim) Check(pin string, trusted InstantiaPlan) error {
-	if err := c.Terms.validate(); err != nil {
+	pinB, pinEmpty, pinValid, pinTooLong, pinLen := w5TextBounds(pin, 128)
+	pinEqDigest := c.Digest() == pin
+	sigOK := len(c.Terms.Owner) == ed25519.PublicKeySize && ed25519.Verify(c.Terms.Owner, instantiaSigningBytes("claim", c.Terms), c.Signature)
+	trustedOK := trusted.Validate() == nil
+	planWireEq := trustedOK && bytes.Equal(instantiaWire(c.Terms.Plan), instantiaWire(trusted))
+	res, err := witnessw5.TryCheckInstantiaClaim(witnessw5.InstantiaClaimReq{
+		Terms:             toW5InstantiaTermsReq(c.Terms),
+		Pin:               pinB,
+		PinEmpty:          pinEmpty,
+		PinValidUtf8:      pinValid,
+		PinTooLong:        pinTooLong,
+		PinLen:            pinLen,
+		PinEqDigest:       pinEqDigest,
+		TrustedPlanValid:  trustedOK,
+		PlanWireEqTrusted: planWireEq,
+		OwnerSigValid:     sigOK,
+	})
+	if err != nil {
 		return err
 	}
-	if !isLowerHex64(pin) || c.Digest() != pin || !ed25519.Verify(c.Terms.Owner, instantiaSigningBytes("claim", c.Terms), c.Signature) {
-		return errors.New("claim pin or signature mismatch")
-	}
-	if trusted.Validate() != nil || !bytes.Equal(instantiaWire(c.Terms.Plan), instantiaWire(trusted)) {
-		return errors.New("local rule, candidate or cases differ from claim")
+	if !res.Ok {
+		return mapW5InstantiaErr(res)
 	}
 	return nil
 }
@@ -282,16 +387,29 @@ func instantiaObserve(ctx context.Context, k ed25519.PrivateKey, want ed25519.Pu
 
 func (o InstantiaObservation) check(pub ed25519.PublicKey, pin, prev string, n int) error {
 	r := o.Run
-	if r.ClaimSHA256 != pin || r.Predecessor != prev || (r.Available && len(r.Actual) != n) || (!r.Available && r.Actual != nil) {
-		return errors.New("run does not match pinned challenge")
-	}
+	allTextsValid := true
 	for _, v := range r.Actual {
 		if !instantiaText(v) {
-			return errors.New("invalid output")
+			allTextsValid = false
+			break
 		}
 	}
-	if !ed25519.Verify(pub, instantiaSigningBytes("run", r), o.Signature) {
-		return errors.New("invalid observation signature")
+	sigOK := allTextsValid && len(pub) == ed25519.PublicKeySize && ed25519.Verify(pub, instantiaSigningBytes("run", r), o.Signature)
+	res, err := witnessw5.TryCheckInstantiaObs(witnessw5.InstantiaObsReq{
+		ClaimMatch:     r.ClaimSHA256 == pin,
+		PredMatch:      r.Predecessor == prev,
+		Available:      r.Available,
+		ActualCount:    int64(len(r.Actual)),
+		PlanCasesCount: int64(n),
+		ActualIsNil:    r.Actual == nil,
+		AllTextsValid:  allTextsValid,
+		SigValid:       sigOK,
+	})
+	if err != nil {
+		return err
+	}
+	if !res.Ok {
+		return mapW5InstantiaErr(res)
 	}
 	return nil
 }
@@ -354,40 +472,48 @@ func instantiaVerifyDetailed(ctx context.Context, e InstantiaEvidence, pin strin
 		ClaimSHA256:     pin,
 		CandidateSHA256: r.Plan.CandidateSHA256,
 	}
-	switch {
-	case !ch.First.Run.Available:
-		return res, "challenger observation unavailable (available=false)", nil
-	case !e.Replay.Run.Available:
-		return res, "replay observation unavailable (available=false)", nil
-	case !r.available():
-		return res, "local runner unavailable", nil
+	var local InstantiaRun
+	localAvail := r.available()
+	if ch.First.Run.Available && e.Replay.Run.Available && localAvail &&
+		bytes.Equal(instantiaWire(ch.First.Run.Actual), instantiaWire(e.Replay.Run.Actual)) {
+		r.Plan = cloneInstantiaPlan(r.Plan)
+		var evalErr error
+		local, evalErr = instantiaEvaluate(ctx, pin, "", r)
+		if evalErr != nil {
+			return InstantiaResult{}, "", evalErr
+		}
 	}
-	r.Plan = cloneInstantiaPlan(r.Plan)
-	signed := instantiaWire(ch.First.Run.Actual)
-	if !bytes.Equal(signed, instantiaWire(e.Replay.Run.Actual)) {
-		return res, "challenger and replay observations disagreed", nil
+	outcomes := make([]witnessw5.InstantiaOutcomeIn, len(r.Plan.Cases))
+	for i, tc := range r.Plan.Cases {
+		var fa, ra, la string
+		if ch.First.Run.Available && i < len(ch.First.Run.Actual) {
+			fa = ch.First.Run.Actual[i]
+		}
+		if e.Replay.Run.Available && i < len(e.Replay.Run.Actual) {
+			ra = e.Replay.Run.Actual[i]
+		}
+		if local.Available && i < len(local.Actual) {
+			la = local.Actual[i]
+		}
+		outcomes[i] = witnessw5.InstantiaOutcomeIn{
+			Input: tc.Input, Expected: tc.Expected,
+			FirstActual: fa, ReplayActual: ra, LocalActual: la,
+		}
 	}
-	local, err := instantiaEvaluate(ctx, pin, "", r)
+	vOut, err := witnessw5.TryEvaluateInstantiaVerdict(ch.First.Run.Available, e.Replay.Run.Available, localAvail, outcomes)
 	if err != nil {
 		return InstantiaResult{}, "", err
 	}
-	if !bytes.Equal(instantiaWire(local.Actual), signed) {
-		return res, "local runner output disagreed with signed observations", nil
-	}
-	res.Verdict = InstantiaVerdictSurvived
-	res.Cases = len(r.Plan.Cases)
-	for i, tc := range r.Plan.Cases {
-		if local.Actual[i] == tc.Expected {
-			continue
-		}
-		res.Verdict = InstantiaVerdictConfirmed
-		res.Failures++
-		best := res.Smallest
-		if best == nil || len(tc.Input) < len(best.Input) || (len(tc.Input) == len(best.Input) && tc.Input < best.Input) {
-			res.Smallest = &InstantiaFinding{InstantiaCase: tc, Actual: local.Actual[i]}
+	res.Verdict = vOut.Verdict
+	res.Cases = int(vOut.Cases)
+	res.Failures = int(vOut.Failures)
+	if vOut.HasSmallest {
+		res.Smallest = &InstantiaFinding{
+			InstantiaCase: InstantiaCase{Input: vOut.SmallestInput, Expected: vOut.SmallestExpected},
+			Actual:        vOut.SmallestActual,
 		}
 	}
-	return res, "", nil
+	return res, vOut.InconclusiveReason, nil
 }
 
 // --- Built-in Deterministic Reference Calendar Runner ---
@@ -674,29 +800,54 @@ func (r *InstantiaRunnerRegistry) Resolve(ctx context.Context, name, workspaceRo
 // os.OpenRoot + O_NOFOLLOW + SameFile + candidate SHA-256 pinning) and constructs
 // a bounded deterministic InstantiaRunner for spec.
 func ResolveInstantiaCommandRunner(workspaceRoot string, spec InstantiaCommandRunnerSpec) (InstantiaRunner, error) {
-	if err := spec.Plan.Validate(); err != nil {
-		return InstantiaRunner{}, fmt.Errorf("invalid command runner plan: %w", err)
-	}
+	planErr := spec.Plan.Validate()
 	wsRoot := strings.TrimSpace(workspaceRoot)
-	if wsRoot == "" || strings.ContainsRune(wsRoot, 0) {
-		return InstantiaRunner{}, errors.New("command runner requires workspace_root")
+	candEmpty := strings.TrimSpace(spec.CandidatePath) == ""
+	inputMode := strings.ToLower(strings.TrimSpace(spec.InputMode))
+	modeB, modeEmpty, modeValid, modeTooLong, _ := w5TextBounds(inputMode, 32)
+	cmdRes, cerr := witnessw5.TryNormalizeInstantiaCmdSpec(witnessw5.InstantiaCmdSpecReq{
+		PlanValid:          planErr == nil,
+		WsEmptyOrNul:       wsRoot == "" || strings.ContainsRune(wsRoot, 0),
+		CandidatePathEmpty: candEmpty,
+		ExecShaEmpty:       spec.ExecutableSHA256 == "",
+		ExecShaEqPlan:      spec.ExecutableSHA256 == spec.Plan.CandidateSHA256,
+		TimeoutSeconds:     int64(spec.TimeoutSeconds),
+		MaxOutputBytes:     int64(spec.MaxOutputBytes),
+		InputMode:          modeB,
+		InputModeEmpty:     modeEmpty,
+		InputModeValid:     modeValid,
+		InputModeTooLong:   modeTooLong,
+		TrimNlSet:          spec.TrimTrailingNewline != nil,
+		TrimNlVal:          derefOr(spec.TrimTrailingNewline, true),
+	})
+	if cerr != nil {
+		return InstantiaRunner{}, cerr
+	}
+	if !cmdRes.Ok {
+		switch cmdRes.ReasonCode {
+		case 40:
+			return InstantiaRunner{}, fmt.Errorf("invalid command runner plan: %w", planErr)
+		case 41:
+			return InstantiaRunner{}, errors.New("command runner requires workspace_root")
+		case 42:
+			return InstantiaRunner{}, errors.New("executable_sha256 conflicts with plan candidate_sha256")
+		default:
+			return InstantiaRunner{}, fmt.Errorf("unsupported input_mode %q", spec.InputMode)
+		}
 	}
 	absRoot, err := filepath.Abs(wsRoot)
 	if err != nil {
 		return InstantiaRunner{}, fmt.Errorf("invalid workspace_root: %w", err)
 	}
 	execWantSHA := spec.ExecutableSHA256
-	if strings.TrimSpace(spec.CandidatePath) == "" {
-		if execWantSHA != "" && execWantSHA != spec.Plan.CandidateSHA256 {
-			return InstantiaRunner{}, errors.New("executable_sha256 conflicts with plan candidate_sha256")
-		}
+	if candEmpty {
 		execWantSHA = spec.Plan.CandidateSHA256
 	}
 	execPath, execInfo, _, err := verifyWorkspaceContainedFile(absRoot, spec.Executable, true, execWantSHA)
 	if err != nil {
 		return InstantiaRunner{}, fmt.Errorf("runner executable: %w", err)
 	}
-	if strings.TrimSpace(spec.CandidatePath) != "" {
+	if !candEmpty {
 		if _, _, _, err := verifyWorkspaceContainedFile(absRoot, spec.CandidatePath, false, spec.Plan.CandidateSHA256); err != nil {
 			return InstantiaRunner{}, fmt.Errorf("runner candidate_path: %w", err)
 		}
@@ -708,19 +859,12 @@ func ResolveInstantiaCommandRunner(workspaceRoot string, spec InstantiaCommandRu
 			return InstantiaRunner{}, fmt.Errorf("runner work_dir: %w", err)
 		}
 	}
-	timeout := defaultInstantiaRunnerTimeout
-	if spec.TimeoutSeconds > 0 {
-		timeout = min(time.Duration(spec.TimeoutSeconds)*time.Second, maxInstantiaRunnerTimeout)
-	}
-	maxOut := defaultInstantiaOutputBytes
-	if spec.MaxOutputBytes > 0 {
-		maxOut = min(spec.MaxOutputBytes, maxInstantiaOutputBytes)
-	}
-	inputMode := strings.ToLower(strings.TrimSpace(spec.InputMode))
+	timeout := time.Duration(cmdRes.IntVal) * time.Second
+	maxOut := int(cmdRes.IntVal2)
 	if inputMode == "" {
 		inputMode = "arg"
 	}
-	trimNL := derefOr(spec.TrimTrailingNewline, true)
+	trimNL := cmdRes.BoolVal
 	baseArgs := slices.Clone(spec.Args)
 
 	return InstantiaRunner{
@@ -1035,6 +1179,10 @@ func (e *InstantiaWitnessEngine) HandleTurn(ctx context.Context, client exthelpe
 		}
 	}
 	if len(rawPayload) == 0 {
+		_, rerr := witnessw5.TryRouteTurnEnvelope(0, false, "", true, true, false, 0)
+		if rerr != nil {
+			return exthelper.TurnResponse{Action: "fail_closed", Summary: "instantia-witness payload is required"}, rerr
+		}
 		return exthelper.TurnResponse{Action: "fail_closed", Summary: "instantia-witness payload is required"}, errors.New("instantia-witness: payload is required (fail closed)")
 	}
 	var payload InstantiaWitnessPayload
@@ -1047,38 +1195,84 @@ func (e *InstantiaWitnessEngine) HandleTurn(ctx context.Context, client exthelpe
 	workspaceRoot := firstNonEmpty(req.WorkspaceRoot, auth.WorkspaceRoot)
 	reportHash := strings.TrimSpace(payload.ExpectedReportHash)
 	action := strings.ToLower(strings.TrimSpace(payload.Action))
-
-	if action != "" && len(payload.Checks) > 0 {
-		return exthelper.TurnResponse{Action: "fail_closed", Summary: "cannot combine action and checks"}, errors.New("instantia-witness: cannot combine action and checks in one turn")
+	actB, actEmpty, actValid, actTooLong, _ := w5TextBounds(action, 64)
+	routeRes, err := witnessw5.TryRouteTurnEnvelope(0, true, actB, actEmpty, actValid, actTooLong, int64(len(payload.Checks)))
+	if err != nil {
+		return exthelper.TurnResponse{Action: "error", Summary: "witnessw5 router error"}, err
 	}
-	if action == "" && len(payload.Checks) == 0 {
-		return exthelper.TurnResponse{Action: "fail_closed", Summary: "action or checks is required"}, errors.New("instantia-witness: action or checks is required (fail closed)")
+	if !routeRes.Ok {
+		switch routeRes.ReasonCode {
+		case 2:
+			return exthelper.TurnResponse{Action: "fail_closed", Summary: "cannot combine action and checks"}, errors.New("instantia-witness: cannot combine action and checks in one turn")
+		case 3:
+			return exthelper.TurnResponse{Action: "fail_closed", Summary: "action or checks is required"}, errors.New("instantia-witness: action or checks is required (fail closed)")
+		default:
+			return exthelper.TurnResponse{Action: "error", Summary: "unsupported instantia-witness action"}, fmt.Errorf("instantia-witness: unsupported action %q", payload.Action)
+		}
 	}
-	if action == "" {
+	switch routeRes.ActionCode {
+	case 1:
 		return e.handleArtifactChecks(ctx, client, swarmID, taskName, reportHash, payload, req.Park)
-	}
-
-	switch action {
-	case "verify_claim":
+	case 10:
 		return e.handleVerifyClaim(ctx, client, swarmID, taskName, workspaceRoot, payload)
-	case "verify_evidence":
+	case 11:
 		return e.handleVerifyEvidence(ctx, client, swarmID, taskName, workspaceRoot, reportHash, payload, req.Park)
-	case "revalidate":
+	case 12:
 		return e.handleRevalidate(ctx, client, swarmID, taskName, workspaceRoot, reportHash, payload, req.Park)
 	default:
 		return exthelper.TurnResponse{Action: "error", Summary: "unsupported instantia-witness action"}, fmt.Errorf("instantia-witness: unsupported action %q", payload.Action)
 	}
 }
 
+func buildW5InstantiaPrecond(payload InstantiaWitnessPayload, client exthelper.SidecarClient, taskName, reportHash string, checkOutputSHA bool) witnessw5.InstantiaPrecondReq {
+	cB, cEmpty, cValid, cTooLong, cLen := w5TextBounds(payload.ClaimSHA256, 128)
+	cdB, cdEmpty, cdValid, cdTooLong, cdLen := w5TextBounds(payload.ExpectedCandidateSHA256, 128)
+	pB, pEmpty, pValid, pTooLong, pLen := w5TextBounds(payload.ExpectedProofSHA256, 128)
+	oB, oEmpty, oValid, oTooLong, oLen := w5TextBounds(payload.ExpectedOutputSHA256, 128)
+	return witnessw5.InstantiaPrecondReq{
+		HasClient:         client != nil,
+		TaskEmpty:         taskName == "",
+		ReportHashEmpty:   reportHash == "",
+		SubmitReviewSet:   payload.SubmitReview != nil,
+		SubmitReviewVal:   derefOr(payload.SubmitReview, false),
+		ClaimSha:          cB,
+		ClaimShaEmpty:     cEmpty,
+		ClaimShaValid:     cValid,
+		ClaimShaTooLong:   cTooLong,
+		ClaimShaLen:       cLen,
+		CandSha:           cdB,
+		CandShaEmpty:      cdEmpty,
+		CandShaValid:      cdValid,
+		CandShaTooLong:    cdTooLong,
+		CandShaLen:        cdLen,
+		ProofSha:          pB,
+		ProofShaEmpty:     pEmpty,
+		ProofShaValid:     pValid,
+		ProofShaTooLong:   pTooLong,
+		ProofShaLen:       pLen,
+		CheckOutputSha:    checkOutputSHA,
+		OutputSha:         oB,
+		OutputShaEmpty:    oEmpty,
+		OutputShaValid:    oValid,
+		OutputShaTooLong:  oTooLong,
+		OutputShaLen:      oLen,
+	}
+}
+
 func (e *InstantiaWitnessEngine) handleVerifyClaim(ctx context.Context, client exthelper.SidecarClient, swarmID, taskName, workspaceRoot string, payload InstantiaWitnessPayload) (exthelper.TurnResponse, error) {
-	if payload.SubmitReview != nil && *payload.SubmitReview {
-		return exthelper.TurnResponse{Action: "fail_closed", Summary: "verify_claim cannot submit witness review"}, errors.New("instantia-witness: verify_claim cannot submit nex_witness_review (use verify_evidence or revalidate)")
+	preRes, preErr := witnessw5.TryCheckInstantiaPreconditions(buildW5InstantiaPrecond(payload, client, taskName, "", false), true)
+	if preErr != nil {
+		return exthelper.TurnResponse{Action: "fail_closed", Summary: "instantia precondition error"}, preErr
 	}
-	if payload.ClaimSHA256 != "" && !isLowerHex64(payload.ClaimSHA256) {
-		return exthelper.TurnResponse{Action: "fail_closed", Summary: "invalid claim_sha256 format"}, errors.New("instantia-witness: claim_sha256 must be lowercase 64-hex SHA-256")
-	}
-	if payload.ExpectedCandidateSHA256 != "" && !isLowerHex64(payload.ExpectedCandidateSHA256) {
-		return exthelper.TurnResponse{Action: "fail_closed", Summary: "invalid expected_candidate_sha256 format"}, errors.New("instantia-witness: expected_candidate_sha256 must be lowercase 64-hex SHA-256")
+	if !preRes.Ok {
+		switch preRes.ReasonCode {
+		case 30:
+			return exthelper.TurnResponse{Action: "fail_closed", Summary: "verify_claim cannot submit witness review"}, errors.New("instantia-witness: verify_claim cannot submit nex_witness_review (use verify_evidence or revalidate)")
+		case 31:
+			return exthelper.TurnResponse{Action: "fail_closed", Summary: "invalid claim_sha256 format"}, errors.New("instantia-witness: claim_sha256 must be lowercase 64-hex SHA-256")
+		default:
+			return exthelper.TurnResponse{Action: "fail_closed", Summary: "invalid expected_candidate_sha256 format"}, errors.New("instantia-witness: expected_candidate_sha256 must be lowercase 64-hex SHA-256")
+		}
 	}
 
 	out := InstantiaWitnessResult{Action: "verify_claim", MethodDomain: InstantiaMethodDomain, SwarmID: swarmID, TaskName: taskName}
@@ -1123,29 +1317,31 @@ func (e *InstantiaWitnessEngine) handleVerifyClaim(ctx context.Context, client e
 }
 
 func validateInstantiaReviewPreconditions(action string, payload InstantiaWitnessPayload, client exthelper.SidecarClient, taskName, reportHash string, checkOutputSHA bool) (bool, *exthelper.TurnResponse, error) {
-	submitReview := derefOr(payload.SubmitReview, client != nil && taskName != "")
-	if !isLowerHex64(payload.ClaimSHA256) {
-		r := exthelper.TurnResponse{Action: "fail_closed", Summary: action + " requires lowercase SHA-256 claim_sha256"}
-		return false, &r, errors.New("instantia-witness: claim_sha256 must be lowercase 64-hex SHA-256")
+	preRes, preErr := witnessw5.TryCheckInstantiaPreconditions(buildW5InstantiaPrecond(payload, client, taskName, reportHash, checkOutputSHA), false)
+	if preErr != nil {
+		r := exthelper.TurnResponse{Action: "fail_closed", Summary: "instantia precondition error"}
+		return false, &r, preErr
 	}
-	for _, field := range []struct {
-		name, val string
-		enabled   bool
-	}{
-		{"expected_candidate_sha256", payload.ExpectedCandidateSHA256, true},
-		{"expected_proof_sha256", payload.ExpectedProofSHA256, true},
-		{"expected_output_sha256", payload.ExpectedOutputSHA256, checkOutputSHA},
-	} {
-		if field.enabled && field.val != "" && !isLowerHex64(field.val) {
-			r := exthelper.TurnResponse{Action: "fail_closed", Summary: "invalid " + field.name + " format"}
-			return false, &r, fmt.Errorf("instantia-witness: %s must be lowercase 64-hex SHA-256", field.name)
+	if !preRes.Ok {
+		switch preRes.ReasonCode {
+		case 31:
+			r := exthelper.TurnResponse{Action: "fail_closed", Summary: action + " requires lowercase SHA-256 claim_sha256"}
+			return false, &r, errors.New("instantia-witness: claim_sha256 must be lowercase 64-hex SHA-256")
+		case 32:
+			r := exthelper.TurnResponse{Action: "fail_closed", Summary: "invalid expected_candidate_sha256 format"}
+			return false, &r, errors.New("instantia-witness: expected_candidate_sha256 must be lowercase 64-hex SHA-256")
+		case 33:
+			r := exthelper.TurnResponse{Action: "fail_closed", Summary: "invalid expected_proof_sha256 format"}
+			return false, &r, errors.New("instantia-witness: expected_proof_sha256 must be lowercase 64-hex SHA-256")
+		case 34:
+			r := exthelper.TurnResponse{Action: "fail_closed", Summary: "invalid expected_output_sha256 format"}
+			return false, &r, errors.New("instantia-witness: expected_output_sha256 must be lowercase 64-hex SHA-256")
+		default:
+			r := exthelper.TurnResponse{Action: "error", Summary: "sidecar client, task_name, and expected_report_hash required for nex_witness_review"}
+			return false, &r, errors.New("instantia-witness: sidecar client, task_name, and expected_report_hash are required to submit nex_witness_review")
 		}
 	}
-	if submitReview && (client == nil || taskName == "" || reportHash == "") {
-		r := exthelper.TurnResponse{Action: "error", Summary: "sidecar client, task_name, and expected_report_hash required for nex_witness_review"}
-		return false, &r, errors.New("instantia-witness: sidecar client, task_name, and expected_report_hash are required to submit nex_witness_review")
-	}
-	return submitReview, nil, nil
+	return preRes.BoolVal, nil, nil
 }
 
 func (e *InstantiaWitnessEngine) handleVerifyEvidence(ctx context.Context, client exthelper.SidecarClient, swarmID, taskName, workspaceRoot, reportHash string, payload InstantiaWitnessPayload, reqPark bool) (exthelper.TurnResponse, error) {
@@ -1364,12 +1560,18 @@ func runInstantiaArtifactCheck(ctx context.Context, client exthelper.SidecarClie
 	defer func() { res.DurationMs = time.Since(start).Milliseconds() }()
 	kind := strings.ToLower(strings.TrimSpace(chk.Kind))
 	res = GateCheckResult{Name: name, Kind: kind, Required: derefOr(chk.Required, true)}
-	if kind != "artifact_check" {
-		res.Detail = fmt.Sprintf("unsupported check kind %q (instantia-refutation-witness allows artifact_check only)", chk.Kind)
+	kindB, _, kindValid, kindTooLong, _ := w5TextBounds(kind, 64)
+	chkRes, chkErr := witnessw5.TryCheckArtifactCheckSpec(kindB, kindValid, kindTooLong, strings.TrimSpace(chk.Path) != "")
+	if chkErr != nil {
+		res.Detail = chkErr.Error()
 		return
 	}
-	if strings.TrimSpace(chk.Path) != "" {
-		res.Detail = "filesystem path reads are not permitted by instantia-refutation-witness"
+	if !chkRes.Ok {
+		if chkRes.ReasonCode == 5 {
+			res.Detail = fmt.Sprintf("unsupported check kind %q (instantia-refutation-witness allows artifact_check only)", chk.Kind)
+		} else {
+			res.Detail = "filesystem path reads are not permitted by instantia-refutation-witness"
+		}
 		return
 	}
 	var content string

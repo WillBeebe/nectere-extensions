@@ -1,0 +1,34 @@
+generator gen_token_lens
+  kind int_range
+  output Int64
+  min_int -2
+  max_int 262
+end
+
+generator gen_hex_lens
+  kind int_range
+  output Int64
+  min_int -1
+  max_int 130
+end
+
+property prop_token_len_bounds
+  forall n: Int64 from gen_token_lens
+  invariant prop_token_len_boundary(n)
+  max_cases 64
+  shrink_max_steps 8
+end
+
+property prop_hex64_bounds
+  forall n: Int64 from gen_hex_lens
+  invariant prop_hex64_len_check(n)
+  max_cases 64
+  shrink_max_steps 8
+end
+
+scenario grantw5_boundary_lifecycle
+  entry sample_grantw5_lifecycle
+  seed 42
+  event at 0ms call 0
+  assert lifecycle_ok sample_grantw5_lifecycle(0) "grantw5_lifecycle_ok"
+end

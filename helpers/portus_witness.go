@@ -20,6 +20,7 @@ import (
 	"unicode/utf8"
 
 	grant "github.com/WillBeebe/nectere-extensions/internal/portusgrant"
+	"github.com/WillBeebe/nectere-extensions/helpers/internal/witnessw5"
 	"github.com/WillBeebe/nectere/v2/exthelper"
 	"github.com/WillBeebe/nexum/v3/nex"
 	"github.com/WillBeebe/nexum/v3/portus"
@@ -275,6 +276,10 @@ func (e *PortusWitnessEngine) HandleTurn(ctx context.Context, client exthelper.S
 		}
 	}
 	if len(rawPayload) == 0 {
+		_, rerr := witnessw5.TryRouteTurnEnvelope(1, false, "", true, true, false, 0)
+		if rerr != nil {
+			return exthelper.TurnResponse{Action: "fail_closed", Summary: "portus-witness payload is required"}, rerr
+		}
 		return exthelper.TurnResponse{Action: "fail_closed", Summary: "portus-witness payload is required"}, errors.New("portus-witness: payload is required (fail closed)")
 	}
 	var payload PortusWitnessPayload
@@ -288,35 +293,76 @@ func (e *PortusWitnessEngine) HandleTurn(ctx context.Context, client exthelper.S
 	action := strings.ToLower(strings.TrimSpace(payload.Action))
 	destRoot := firstNonEmpty(payload.DestinationRoot, req.WorkspaceRoot, auth.WorkspaceRoot)
 
-	if action != "" && len(payload.Checks) > 0 {
-		return exthelper.TurnResponse{Action: "fail_closed", Summary: "cannot combine action and checks"}, errors.New("portus-witness: cannot combine action and checks in one turn")
+	actB, actEmpty, actValid, actTooLong, _ := w5TextBounds(action, 64)
+	routeRes, err := witnessw5.TryRouteTurnEnvelope(1, true, actB, actEmpty, actValid, actTooLong, int64(len(payload.Checks)))
+	if err != nil {
+		return exthelper.TurnResponse{Action: "error", Summary: "witnessw5 router error"}, err
 	}
-	if action == "" && len(payload.Checks) == 0 {
-		return exthelper.TurnResponse{Action: "fail_closed", Summary: "action or checks is required"}, errors.New("portus-witness: action or checks is required (fail closed)")
+	if !routeRes.Ok {
+		switch routeRes.ReasonCode {
+		case 2:
+			return exthelper.TurnResponse{Action: "fail_closed", Summary: "cannot combine action and checks"}, errors.New("portus-witness: cannot combine action and checks in one turn")
+		case 3:
+			return exthelper.TurnResponse{Action: "fail_closed", Summary: "action or checks is required"}, errors.New("portus-witness: action or checks is required (fail closed)")
+		default:
+			return exthelper.TurnResponse{Action: "error", Summary: "unsupported portus-witness action"}, fmt.Errorf("portus-witness: unsupported action %q", payload.Action)
+		}
 	}
-	if action == "" {
+	switch routeRes.ActionCode {
+	case 1:
 		return e.handleArtifactChecks(ctx, client, swarmID, taskName, reportHash, payload, req.Park)
-	}
-
-	switch action {
-	case "verify_transfer":
+	case 20:
 		return e.handleVerifyTransfer(ctx, client, swarmID, taskName, reportHash, destRoot, payload, req.Park)
-	case "verify_grant":
+	case 21:
 		return e.handleVerifyGrant(ctx, client, swarmID, taskName, reportHash, payload, req.Park)
-	case "verify_destination":
+	case 22:
 		return e.handleVerifyDestination(ctx, client, swarmID, taskName, reportHash, destRoot, payload, req.Park)
 	default:
 		return exthelper.TurnResponse{Action: "error", Summary: "unsupported portus-witness action"}, fmt.Errorf("portus-witness: unsupported action %q", payload.Action)
 	}
 }
 
-func (e *PortusWitnessEngine) handleVerifyTransfer(ctx context.Context, client exthelper.SidecarClient, swarmID, taskName, reportHash, destRoot string, payload PortusWitnessPayload, reqPark bool) (exthelper.TurnResponse, error) {
-	submitReview := derefOr(payload.SubmitReview, client != nil && taskName != "")
-	if submitReview && (client == nil || taskName == "" || reportHash == "") {
-		return exthelper.TurnResponse{Action: "error", Summary: "sidecar client, task_name, and expected_report_hash required for nex_witness_review"}, errors.New("portus-witness: sidecar client, task_name, and expected_report_hash are required to submit nex_witness_review")
+func checkW5PortusPreconditions(mode int64, client exthelper.SidecarClient, taskName, reportHash string, payload PortusWitnessPayload) (bool, *exthelper.TurnResponse, error) {
+	rcptB, rcptEmpty, rcptValid, rcptTooLong, rcptLen := w5TextBounds(payload.ExpectedReceiptSHA256, 128)
+	res, err := witnessw5.TryCheckPortusPreconditions(witnessw5.PortusPrecondReq{
+		Mode:            mode,
+		HasClient:       client != nil,
+		TaskEmpty:       taskName == "",
+		ReportHashEmpty: reportHash == "",
+		SubmitReviewSet: payload.SubmitReview != nil,
+		SubmitReviewVal: derefOr(payload.SubmitReview, false),
+		ExpRcptSha:      rcptB,
+		ExpRcptEmpty:    rcptEmpty,
+		ExpRcptValid:    rcptValid,
+		ExpRcptTooLong:  rcptTooLong,
+		ExpRcptLen:      rcptLen,
+		DestPathEmpty:   strings.TrimSpace(payload.DestinationPath) == "",
+	})
+	if err != nil {
+		r := exthelper.TurnResponse{Action: "fail_closed", Summary: err.Error()}
+		return false, &r, err
 	}
-	if payload.ExpectedReceiptSHA256 != "" && !grant.IsStrictLowerHex64(payload.ExpectedReceiptSHA256) {
-		return exthelper.TurnResponse{Action: "fail_closed", Summary: "invalid expected_receipt_sha256 format"}, errors.New("portus-witness: expected_receipt_sha256 must be lowercase 64-hex SHA-256")
+	if !res.Ok {
+		switch res.ReasonCode {
+		case 85:
+			r := exthelper.TurnResponse{Action: "error", Summary: "sidecar client, task_name, and expected_report_hash required for nex_witness_review"}
+			return false, &r, errors.New("portus-witness: sidecar client, task_name, and expected_report_hash are required to submit nex_witness_review")
+		case 86:
+			r := exthelper.TurnResponse{Action: "fail_closed", Summary: "invalid expected_receipt_sha256 format"}
+			return false, &r, errors.New("portus-witness: expected_receipt_sha256 must be lowercase 64-hex SHA-256")
+		case 87:
+			e := fmt.Errorf("%w: destination_path is required", ErrPortusDestination)
+			r := exthelper.TurnResponse{Action: "fail_closed", Summary: e.Error()}
+			return false, &r, e
+		}
+	}
+	return res.BoolVal, nil, nil
+}
+
+func (e *PortusWitnessEngine) handleVerifyTransfer(ctx context.Context, client exthelper.SidecarClient, swarmID, taskName, reportHash, destRoot string, payload PortusWitnessPayload, reqPark bool) (exthelper.TurnResponse, error) {
+	submitReview, badResp, err := checkW5PortusPreconditions(20, client, taskName, reportHash, payload)
+	if err != nil {
+		return *badResp, err
 	}
 
 	now, err := e.resolveClock(payload.NowUTC)
@@ -365,9 +411,9 @@ func (e *PortusWitnessEngine) handleVerifyTransfer(ctx context.Context, client e
 }
 
 func (e *PortusWitnessEngine) handleVerifyGrant(ctx context.Context, client exthelper.SidecarClient, swarmID, taskName, reportHash string, payload PortusWitnessPayload, reqPark bool) (exthelper.TurnResponse, error) {
-	submitReview := derefOr(payload.SubmitReview, client != nil && taskName != "")
-	if submitReview && (client == nil || taskName == "" || reportHash == "") {
-		return exthelper.TurnResponse{Action: "error", Summary: "sidecar client, task_name, and expected_report_hash required for nex_witness_review"}, errors.New("portus-witness: sidecar client, task_name, and expected_report_hash are required to submit nex_witness_review")
+	submitReview, badResp, err := checkW5PortusPreconditions(21, client, taskName, reportHash, payload)
+	if err != nil {
+		return *badResp, err
 	}
 	now, err := e.resolveClock(payload.NowUTC)
 	if err != nil {
@@ -422,19 +468,15 @@ func (e *PortusWitnessEngine) handleVerifyGrant(ctx context.Context, client exth
 }
 
 func (e *PortusWitnessEngine) handleVerifyDestination(ctx context.Context, client exthelper.SidecarClient, swarmID, taskName, reportHash, destRoot string, payload PortusWitnessPayload, reqPark bool) (exthelper.TurnResponse, error) {
-	submitReview := derefOr(payload.SubmitReview, client != nil && taskName != "")
-	if submitReview && (client == nil || taskName == "" || reportHash == "") {
-		return exthelper.TurnResponse{Action: "error", Summary: "sidecar client, task_name, and expected_report_hash required for nex_witness_review"}, errors.New("portus-witness: sidecar client, task_name, and expected_report_hash are required to submit nex_witness_review")
+	submitReview, badResp, err := checkW5PortusPreconditions(22, client, taskName, reportHash, payload)
+	if err != nil {
+		return *badResp, err
 	}
 	approved, err := portusValidateApproval(payload.Approval)
 	if err != nil {
 		return exthelper.TurnResponse{Action: "fail_closed", Summary: err.Error()}, err
 	}
 	destPath := strings.TrimSpace(payload.DestinationPath)
-	if destPath == "" {
-		err := fmt.Errorf("%w: destination_path is required", ErrPortusDestination)
-		return exthelper.TurnResponse{Action: "fail_closed", Summary: err.Error()}, err
-	}
 
 	out := PortusVerifyResult{
 		Action:         "verify_destination",
@@ -455,9 +497,9 @@ func (e *PortusWitnessEngine) handleVerifyDestination(ctx context.Context, clien
 // concordia-aggregation-verifier, it permits artifact_check only and rejects
 // command execution and ambient filesystem reads fail-closed.
 func (e *PortusWitnessEngine) handleArtifactChecks(ctx context.Context, client exthelper.SidecarClient, swarmID, taskName, reportHash string, payload PortusWitnessPayload, reqPark bool) (exthelper.TurnResponse, error) {
-	submitReview := derefOr(payload.SubmitReview, client != nil && taskName != "")
-	if submitReview && (client == nil || taskName == "" || reportHash == "") {
-		return exthelper.TurnResponse{Action: "error", Summary: "sidecar client, task_name, and expected_report_hash required for nex_witness_review"}, errors.New("portus-witness: sidecar client, task_name, and expected_report_hash are required to submit nex_witness_review")
+	submitReview, badResp, err := checkW5PortusPreconditions(1, client, taskName, reportHash, payload)
+	if err != nil {
+		return *badResp, err
 	}
 	results := make([]GateCheckResult, 0, len(payload.Checks))
 	passedAllRequired, passedCount, failedCount, mcpCalls := true, 0, 0, 0
@@ -504,12 +546,18 @@ func runPortusArtifactCheck(ctx context.Context, client exthelper.SidecarClient,
 	defer func() { res.DurationMs = time.Since(start).Milliseconds() }()
 	kind := strings.ToLower(strings.TrimSpace(chk.Kind))
 	res = GateCheckResult{Name: name, Kind: kind, Required: derefOr(chk.Required, true)}
-	if kind != "artifact_check" {
-		res.Detail = fmt.Sprintf("unsupported check kind %q (portus-transfer-witness allows artifact_check only)", chk.Kind)
+	kindB, _, kindValid, kindTooLong, _ := w5TextBounds(kind, 64)
+	chkRes, chkErr := witnessw5.TryCheckArtifactCheckSpec(kindB, kindValid, kindTooLong, strings.TrimSpace(chk.Path) != "")
+	if chkErr != nil {
+		res.Detail = chkErr.Error()
 		return
 	}
-	if strings.TrimSpace(chk.Path) != "" {
-		res.Detail = "filesystem path reads are not permitted inside artifact_check"
+	if !chkRes.Ok {
+		if chkRes.ReasonCode == 5 {
+			res.Detail = fmt.Sprintf("unsupported check kind %q (portus-transfer-witness allows artifact_check only)", chk.Kind)
+		} else {
+			res.Detail = "filesystem path reads are not permitted inside artifact_check"
+		}
 		return
 	}
 	var content string
@@ -606,37 +654,70 @@ func portusAuditTransfer(ctx context.Context, receipt PortusTransferReceipt, ove
 }
 
 func portusValidateApproval(a *portus.Approval) (portus.Approval, error) {
-	if a == nil {
-		return portus.Approval{}, ErrPortusMissingApproval
+	var sha string
+	var sz int64
+	if a != nil {
+		sha = a.SHA256
+		sz = a.Size
 	}
-	if !grant.IsStrictLowerHex64(a.SHA256) {
-		return portus.Approval{}, fmt.Errorf("%w: invalid sha256 %q (want 64 lowercase hex)", ErrPortusMissingApproval, a.SHA256)
+	shaB, shaEmpty, shaValid, shaTooLong, shaLen := w5TextBounds(sha, 128)
+	res, err := witnessw5.TryValidatePortusApproval(witnessw5.PortusApprovalReq{
+		HasApproval:     a != nil,
+		Sha256:          shaB,
+		Sha256Empty:     shaEmpty,
+		Sha256ValidUtf8: shaValid,
+		Sha256TooLong:   shaTooLong,
+		Sha256Len:       shaLen,
+		Size:            sz,
+	})
+	if err != nil {
+		return portus.Approval{}, fmt.Errorf("%w: %v", ErrPortusMissingApproval, err)
 	}
-	if a.Size < 0 {
-		return portus.Approval{}, fmt.Errorf("%w: negative size %d", ErrPortusMissingApproval, a.Size)
-	}
-	if a.Size == 0 && !grant.DigestEqual(a.SHA256, portusEmptySHA256) {
-		return portus.Approval{}, fmt.Errorf("%w: size is 0 but sha256 %q does not match empty-file digest", ErrPortusMissingApproval, a.SHA256)
+	if !res.Ok {
+		switch res.ReasonCode {
+		case 50:
+			return portus.Approval{}, ErrPortusMissingApproval
+		case 51:
+			return portus.Approval{}, fmt.Errorf("%w: invalid sha256 %q (want 64 lowercase hex)", ErrPortusMissingApproval, a.SHA256)
+		case 52:
+			return portus.Approval{}, fmt.Errorf("%w: negative size %d", ErrPortusMissingApproval, a.Size)
+		default:
+			return portus.Approval{}, fmt.Errorf("%w: size is 0 but sha256 %q does not match empty-file digest", ErrPortusMissingApproval, a.SHA256)
+		}
 	}
 	return *a, nil
 }
 
 func portusBuildPinnedIssuers(single *nex.Public, list []nex.Public, expectedIssuerID string) (map[string]nex.Public, error) {
-	if single != nil && len(list) > 0 {
-		return nil, fmt.Errorf("%w: specify only one of issuer_public or trusted_issuers", ErrPortusMissingIssuer)
+	wantID := strings.TrimSpace(expectedIssuerID)
+	wantB, wantEmpty, wantValid, wantTooLong, wantLen := w5TextBounds(wantID, 128)
+	preRes, preErr := witnessw5.TryValidatePortusIssuersPre(witnessw5.PortusIssuersReq{
+		HasSingle:         single != nil,
+		ListLen:           int64(len(list)),
+		ExpectedId:        wantB,
+		ExpectedIdEmpty:   wantEmpty,
+		ExpectedIdValid:   wantValid,
+		ExpectedIdTooLong: wantTooLong,
+		ExpectedIdLen:     wantLen,
+	})
+	if preErr != nil {
+		return nil, fmt.Errorf("%w: %v", ErrPortusMissingIssuer, preErr)
+	}
+	if !preRes.Ok {
+		switch preRes.ReasonCode {
+		case 54:
+			return nil, fmt.Errorf("%w: specify only one of issuer_public or trusted_issuers", ErrPortusMissingIssuer)
+		case 55:
+			return nil, ErrPortusMissingIssuer
+		default:
+			return nil, fmt.Errorf("%w: expected_issuer_id must be lowercase 64-hex", ErrPortusMissingIssuer)
+		}
 	}
 	var all []nex.Public
 	if single != nil {
 		all = []nex.Public{*single}
 	} else {
 		all = list
-	}
-	if len(all) == 0 {
-		return nil, ErrPortusMissingIssuer
-	}
-	wantID := strings.TrimSpace(expectedIssuerID)
-	if wantID != "" && !grant.IsStrictLowerHex64(wantID) {
-		return nil, fmt.Errorf("%w: expected_issuer_id must be lowercase 64-hex", ErrPortusMissingIssuer)
 	}
 	pinned := make(map[string]nex.Public, len(all))
 	for i, pub := range all {
@@ -658,50 +739,52 @@ func portusBuildPinnedIssuers(single *nex.Public, list []nex.Public, expectedIss
 func portusNormalizeExpectedScope(in PortusExpectedScope, fallbackSwarm, fallbackTask string) (PortusExpectedScope, error) {
 	peer := strings.TrimSpace(in.AudiencePeer)
 	peerAlias := strings.TrimSpace(in.Peer)
-	if peer != "" && peerAlias != "" && peer != peerAlias {
-		return PortusExpectedScope{}, fmt.Errorf("%w: conflicting audience_peer %q and peer %q", ErrPortusScopeMismatch, peer, peerAlias)
+	swarmID := firstNonEmpty(strings.TrimSpace(in.SwarmID), strings.TrimSpace(fallbackSwarm))
+	taskName := firstNonEmpty(strings.TrimSpace(in.TaskName), strings.TrimSpace(fallbackTask))
+
+	res, err := witnessw5.TryValidatePortusScopeNorm(witnessw5.PortusScopeNormReq{
+		PeerEmpty:          peer == "",
+		PeerAliasEmpty:     peerAlias == "",
+		PeerConflict:       peer != "" && peerAlias != "" && peer != peerAlias,
+		SwarmEmpty:         swarmID == "",
+		TaskEmpty:          taskName == "",
+		SlotEmpty:          in.Slot == "",
+		SlotTrimmedEq:      strings.TrimSpace(in.Slot) == in.Slot,
+		LeaseGeneration:    in.LeaseGeneration,
+		MinLeaseGeneration: in.MinLeaseGeneration,
+		FenceEmpty:         in.FenceToken == "",
+		FenceTrimmedEq:     strings.TrimSpace(in.FenceToken) == in.FenceToken,
+	})
+	if err != nil {
+		return PortusExpectedScope{}, fmt.Errorf("%w: %v", ErrPortusScopeMismatch, err)
+	}
+	if !res.Ok {
+		switch res.ReasonCode {
+		case 60:
+			return PortusExpectedScope{}, fmt.Errorf("%w: conflicting audience_peer %q and peer %q", ErrPortusScopeMismatch, peer, peerAlias)
+		case 61:
+			return PortusExpectedScope{}, fmt.Errorf("%w: expected audience_peer is required", ErrPortusScopeMismatch)
+		case 62:
+			return PortusExpectedScope{}, fmt.Errorf("%w: expected swarm_id is required", ErrPortusScopeMismatch)
+		case 63:
+			return PortusExpectedScope{}, fmt.Errorf("%w: expected task_name is required", ErrPortusScopeMismatch)
+		case 64:
+			return PortusExpectedScope{}, fmt.Errorf("%w: expected slot has leading/trailing whitespace", ErrPortusScopeMismatch)
+		case 65:
+			return PortusExpectedScope{}, fmt.Errorf("%w: expected lease_generation or min_lease_generation (>= 1) is required", ErrPortusScopeMismatch)
+		case 66:
+			return PortusExpectedScope{}, fmt.Errorf("%w: expected lease_generation %d < min_lease_generation %d", grant.ErrLeaseEvicted, in.LeaseGeneration, in.MinLeaseGeneration)
+		default:
+			return PortusExpectedScope{}, fmt.Errorf("%w: expected fence_token is required", ErrPortusScopeMismatch)
+		}
 	}
 	if peer == "" {
 		peer = peerAlias
 	}
-	if peer == "" {
-		return PortusExpectedScope{}, fmt.Errorf("%w: expected audience_peer is required", ErrPortusScopeMismatch)
-	}
-
-	swarmID := strings.TrimSpace(in.SwarmID)
-	if swarmID == "" {
-		swarmID = strings.TrimSpace(fallbackSwarm)
-	}
-	if swarmID == "" {
-		return PortusExpectedScope{}, fmt.Errorf("%w: expected swarm_id is required", ErrPortusScopeMismatch)
-	}
-
-	taskName := strings.TrimSpace(in.TaskName)
-	if taskName == "" {
-		taskName = strings.TrimSpace(fallbackTask)
-	}
-	if taskName == "" {
-		return PortusExpectedScope{}, fmt.Errorf("%w: expected task_name is required", ErrPortusScopeMismatch)
-	}
-
 	slot := in.Slot
 	if slot == "" {
 		slot = grant.DefaultSlot
-	} else if strings.TrimSpace(slot) != slot {
-		return PortusExpectedScope{}, fmt.Errorf("%w: expected slot has leading/trailing whitespace", ErrPortusScopeMismatch)
 	}
-
-	if in.LeaseGeneration == 0 && in.MinLeaseGeneration == 0 {
-		return PortusExpectedScope{}, fmt.Errorf("%w: expected lease_generation or min_lease_generation (>= 1) is required", ErrPortusScopeMismatch)
-	}
-	if in.LeaseGeneration > 0 && in.MinLeaseGeneration > 0 && in.LeaseGeneration < in.MinLeaseGeneration {
-		return PortusExpectedScope{}, fmt.Errorf("%w: expected lease_generation %d < min_lease_generation %d", grant.ErrLeaseEvicted, in.LeaseGeneration, in.MinLeaseGeneration)
-	}
-
-	if in.FenceToken == "" || strings.TrimSpace(in.FenceToken) != in.FenceToken {
-		return PortusExpectedScope{}, fmt.Errorf("%w: expected fence_token is required", ErrPortusScopeMismatch)
-	}
-
 	return PortusExpectedScope{
 		AudiencePeer:       peer,
 		SwarmID:            swarmID,
@@ -754,53 +837,76 @@ func portusVerifyGrantWithPins(sg grant.SignedGrant, pinnedIssuers map[string]ne
 }
 
 func portusValidateReceipt(r PortusTransferReceipt, approved portus.Approval) error {
-	if r.Schema != "" && r.Schema != PortusTransferReceiptSchema {
-		return fmt.Errorf("%w: unsupported schema %q (want %q)", ErrPortusInvalidReceipt, r.Schema, PortusTransferReceiptSchema)
+	schB, schEmpty, schValid, schTooLong, _ := w5TextBounds(r.Schema, 128)
+	prB, prEmpty, prValid, prTooLong, _ := w5TextBounds(r.ProtocolUsed, 64)
+	var resVal portus.Result
+	if r.Result != nil {
+		resVal = *r.Result
 	}
-	if r.ProtocolUsed != "" {
-		switch r.ProtocolUsed {
-		case "portus/v2-binary", "portus/v1-range", "portus/local":
-		default:
+	rshaB, rshaEmpty, rshaValid, rshaTooLong, rshaLen := w5TextBounds(resVal.SHA256, 128)
+	senderSizeVal := int64(0)
+	if r.SenderSize != nil {
+		senderSizeVal = *r.SenderSize
+	}
+	res, err := witnessw5.TryValidatePortusReceipt(witnessw5.PortusReceiptReq{
+		Schema:              schB,
+		SchemaEmpty:         schEmpty,
+		SchemaValid:         schValid,
+		SchemaTooLong:       schTooLong,
+		ProtocolUsed:        prB,
+		ProtocolEmpty:       prEmpty,
+		ProtocolValid:       prValid,
+		ProtocolTooLong:     prTooLong,
+		FallbackFromV2:      r.FallbackFromV2,
+		HasResult:           r.Result != nil,
+		ResumedBytes:        resVal.ResumedBytes,
+		WrittenBytes:        resVal.WrittenBytes,
+		AlreadyPublished:    resVal.AlreadyPublished,
+		ResultSha256:        rshaB,
+		ResultShaEmpty:      rshaEmpty,
+		ResultShaValid:      rshaValid,
+		ResultShaTooLong:    rshaTooLong,
+		ResultShaLen:        rshaLen,
+		ResultShaEqApproved: grant.DigestEqual(resVal.SHA256, approved.SHA256),
+		ApprovedSize:        approved.Size,
+		HasSenderSha:        r.SenderSHA256 != "",
+		SenderShaHexOk:      grant.IsStrictLowerHex64(r.SenderSHA256),
+		SenderShaEqApproved: grant.DigestEqual(r.SenderSHA256, approved.SHA256),
+		HasSenderSize:       r.SenderSize != nil,
+		SenderSize:          senderSizeVal,
+	})
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrPortusInvalidReceipt, err)
+	}
+	if !res.Ok {
+		switch res.ReasonCode {
+		case 70:
+			return fmt.Errorf("%w: unsupported schema %q (want %q)", ErrPortusInvalidReceipt, r.Schema, PortusTransferReceiptSchema)
+		case 71:
 			return fmt.Errorf("%w: unsupported protocol_used %q", ErrPortusInvalidReceipt, r.ProtocolUsed)
-		}
-	}
-	if r.FallbackFromV2 && r.ProtocolUsed != "portus/v1-range" {
-		return fmt.Errorf("%w: fallback_from_v2 requires protocol_used %q", ErrPortusInvalidReceipt, "portus/v1-range")
-	}
-	if r.Result == nil {
-		return fmt.Errorf("%w: missing transfer result", ErrPortusInvalidReceipt)
-	}
-	res := *r.Result
-	if res.ResumedBytes < 0 || res.WrittenBytes < 0 {
-		return fmt.Errorf("%w: negative byte counts (resumed=%d written=%d)", ErrPortusInvalidReceipt, res.ResumedBytes, res.WrittenBytes)
-	}
-	if res.SHA256 == "" {
-		return fmt.Errorf("%w: unpublished transfer result (empty sha256)", ErrPortusInvalidReceipt)
-	}
-	if !grant.IsStrictLowerHex64(res.SHA256) {
-		return fmt.Errorf("%w: invalid result sha256 %q", ErrPortusInvalidReceipt, res.SHA256)
-	}
-	if !grant.DigestEqual(res.SHA256, approved.SHA256) {
-		return fmt.Errorf("%w: result sha256 %s != approved %s", portus.ErrIntegrity, res.SHA256, approved.SHA256)
-	}
-	if res.ResumedBytes > approved.Size || res.WrittenBytes > approved.Size-res.ResumedBytes {
-		return fmt.Errorf("%w: transferred bytes (%d+%d) exceed approved size %d", portus.ErrIntegrity, res.ResumedBytes, res.WrittenBytes, approved.Size)
-	}
-	total := res.ResumedBytes + res.WrittenBytes
-	if res.AlreadyPublished {
-		if total != 0 && total != approved.Size {
-			return fmt.Errorf("%w: already_published byte counts (%d+%d) inconsistent with approved size %d", ErrPortusInvalidReceipt, res.ResumedBytes, res.WrittenBytes, approved.Size)
-		}
-	} else if total != approved.Size {
-		return fmt.Errorf("%w: incomplete transfer byte counts (%d+%d != %d)", ErrPortusInvalidReceipt, res.ResumedBytes, res.WrittenBytes, approved.Size)
-	}
-	if r.SenderSHA256 != "" {
-		if !grant.IsStrictLowerHex64(r.SenderSHA256) || !grant.DigestEqual(r.SenderSHA256, approved.SHA256) {
+		case 72:
+			return fmt.Errorf("%w: fallback_from_v2 requires protocol_used %q", ErrPortusInvalidReceipt, "portus/v1-range")
+		case 73:
+			return fmt.Errorf("%w: missing transfer result", ErrPortusInvalidReceipt)
+		case 74:
+			return fmt.Errorf("%w: negative byte counts (resumed=%d written=%d)", ErrPortusInvalidReceipt, resVal.ResumedBytes, resVal.WrittenBytes)
+		case 75:
+			return fmt.Errorf("%w: unpublished transfer result (empty sha256)", ErrPortusInvalidReceipt)
+		case 76:
+			return fmt.Errorf("%w: invalid result sha256 %q", ErrPortusInvalidReceipt, resVal.SHA256)
+		case 77:
+			return fmt.Errorf("%w: result sha256 %s != approved %s", portus.ErrIntegrity, resVal.SHA256, approved.SHA256)
+		case 78:
+			return fmt.Errorf("%w: transferred bytes (%d+%d) exceed approved size %d", portus.ErrIntegrity, resVal.ResumedBytes, resVal.WrittenBytes, approved.Size)
+		case 79:
+			return fmt.Errorf("%w: already_published byte counts (%d+%d) inconsistent with approved size %d", ErrPortusInvalidReceipt, resVal.ResumedBytes, resVal.WrittenBytes, approved.Size)
+		case 80:
+			return fmt.Errorf("%w: incomplete transfer byte counts (%d+%d != %d)", ErrPortusInvalidReceipt, resVal.ResumedBytes, resVal.WrittenBytes, approved.Size)
+		case 81:
 			return fmt.Errorf("%w: sender_sha256 does not match independent approval", portus.ErrIntegrity)
+		default:
+			return fmt.Errorf("%w: sender_size %d != approved size %d", portus.ErrIntegrity, senderSizeVal, approved.Size)
 		}
-	}
-	if r.SenderSize != nil && *r.SenderSize != approved.Size {
-		return fmt.Errorf("%w: sender_size %d != approved size %d", portus.ErrIntegrity, *r.SenderSize, approved.Size)
 	}
 	return nil
 }
@@ -916,7 +1022,11 @@ func portusVerifyDestinationReadOnly(ctx context.Context, destPath, destRoot str
 	if errors.Is(err, os.ErrNotExist) {
 		orphans := portusCountOrphanedPartials(root, part)
 		rep.OrphanedPartials = orphans
-		if orphans > 0 {
+		dRes, dErr := witnessw5.TryEvaluatePortusDestPolicy(witnessw5.PortusDestAuditReq{HasTarget: false, OrphanedPartials: int64(orphans)})
+		if dErr != nil {
+			return fail(dErr)
+		}
+		if dRes.ReasonCode == 90 {
 			return fail(fmt.Errorf("%w: found %d orphaned .portus-*.part file(s) for absent target %q", ErrPortusOrphanedPartial, orphans, name))
 		}
 		return fail(fmt.Errorf("%w: destination %q does not exist", ErrPortusDestination, name))
@@ -924,10 +1034,17 @@ func portusVerifyDestinationReadOnly(ctx context.Context, destPath, destRoot str
 	if err != nil {
 		return fail(fmt.Errorf("%w: lstat destination %q: %v", ErrPortusDestination, name, err))
 	}
-	if entry.Mode()&os.ModeSymlink != 0 {
-		return fail(fmt.Errorf("%w: destination %q is a symlink", ErrPortusDestination, name))
-	}
-	if !entry.Mode().IsRegular() {
+	isSymlink := entry.Mode()&os.ModeSymlink != 0
+	isReg := entry.Mode().IsRegular()
+	if preRes, preErr := witnessw5.TryEvaluatePortusDestPolicy(witnessw5.PortusDestAuditReq{
+		HasTarget: true, IsSymlink: isSymlink, IsRegular: isReg, SameFile: true,
+		UidKnown: true, UidMatch: true, Nlink: 1, FileSize: approved.Size, ApprovedSize: approved.Size, DigestMatch: true,
+	}); preErr != nil {
+		return fail(preErr)
+	} else if !preRes.Ok {
+		if preRes.ReasonCode == 92 {
+			return fail(fmt.Errorf("%w: destination %q is a symlink", ErrPortusDestination, name))
+		}
 		return fail(fmt.Errorf("%w: destination %q is not a regular file (mode=%s)", ErrPortusDestination, name, entry.Mode().Type()))
 	}
 
@@ -942,31 +1059,46 @@ func portusVerifyDestinationReadOnly(ctx context.Context, destPath, destRoot str
 		return fail(fmt.Errorf("%w: stat open destination %q: %v", ErrPortusDestination, name, err))
 	}
 	lInfo, err := root.Lstat(name)
-	if err != nil || !os.SameFile(entry, fInfo) || !os.SameFile(fInfo, lInfo) || !fInfo.Mode().IsRegular() || !lInfo.Mode().IsRegular() {
-		return fail(fmt.Errorf("%w: destination %q failed regular/SameFile identity check", ErrPortusDestination, name))
-	}
-
+	sameFile := err == nil && os.SameFile(entry, fInfo) && os.SameFile(fInfo, lInfo) && fInfo.Mode().IsRegular() && lInfo.Mode().IsRegular()
 	uid, nlink, ok := portusStatMeta(fInfo)
-	if !ok {
-		return fail(fmt.Errorf("%w: unable to read POSIX ownership/link metadata for %q", ErrPortusDestination, name))
+	if ok {
+		rep.UID = uid
+		rep.Nlink = nlink
+		rep.Size = fInfo.Size()
 	}
-	rep.UID = uid
-	rep.Nlink = nlink
-	rep.Size = fInfo.Size()
-
-	if uid != expectedUID {
-		return fail(fmt.Errorf("%w: destination %q owner uid %d != expected %d", ErrPortusDestination, name, uid, expectedUID))
-	}
-	if nlink != 1 {
-		if nlink == 2 {
-			if pEntry, pErr := root.Lstat(part); pErr == nil && pEntry.Mode().IsRegular() && os.SameFile(fInfo, pEntry) {
-				return fail(fmt.Errorf("%w: %q is still hard-linked to %q (run Portus recovery before verification)", ErrPortusUnfinalizedLink, name, part))
-			}
+	partLinked := false
+	if ok && nlink == 2 {
+		if pEntry, pErr := root.Lstat(part); pErr == nil && pEntry.Mode().IsRegular() && os.SameFile(fInfo, pEntry) {
+			partLinked = true
 		}
-		return fail(fmt.Errorf("%w: destination %q unexpected hard link count nlink=%d (want 1)", ErrPortusDestination, name, nlink))
 	}
-	if fInfo.Size() != approved.Size {
-		return fail(fmt.Errorf("%w: destination %q size %d != approved %d", portus.ErrIntegrity, name, fInfo.Size(), approved.Size))
+	orphanFlag := int64(0)
+	if partLinked {
+		orphanFlag = 1
+	}
+	metaRes, metaErr := witnessw5.TryEvaluatePortusDestPolicy(witnessw5.PortusDestAuditReq{
+		HasTarget: true, IsSymlink: false, IsRegular: true, SameFile: sameFile,
+		UidKnown: ok, UidMatch: ok && uid == expectedUID, Nlink: nlink, OrphanedPartials: orphanFlag,
+		FileSize: fInfo.Size(), ApprovedSize: approved.Size, DigestMatch: true,
+	})
+	if metaErr != nil {
+		return fail(metaErr)
+	}
+	if !metaRes.Ok {
+		switch metaRes.ReasonCode {
+		case 94:
+			return fail(fmt.Errorf("%w: destination %q failed regular/SameFile identity check", ErrPortusDestination, name))
+		case 95:
+			return fail(fmt.Errorf("%w: unable to read POSIX ownership/link metadata for %q", ErrPortusDestination, name))
+		case 96:
+			return fail(fmt.Errorf("%w: destination %q owner uid %d != expected %d", ErrPortusDestination, name, uid, expectedUID))
+		case 97:
+			return fail(fmt.Errorf("%w: %q is still hard-linked to %q (run Portus recovery before verification)", ErrPortusUnfinalizedLink, name, part))
+		case 98:
+			return fail(fmt.Errorf("%w: destination %q unexpected hard link count nlink=%d (want 1)", ErrPortusDestination, name, nlink))
+		default:
+			return fail(fmt.Errorf("%w: destination %q size %d != approved %d", portus.ErrIntegrity, name, fInfo.Size(), approved.Size))
+		}
 	}
 
 	hasher := sha256.New()
@@ -1007,13 +1139,24 @@ func portusVerifyDestinationReadOnly(ctx context.Context, destPath, destRoot str
 
 	gotSHA := hex.EncodeToString(hasher.Sum(nil))
 	rep.SHA256 = gotSHA
-	if !grant.DigestEqual(gotSHA, approved.SHA256) {
+	_, pErr := root.Lstat(part)
+	stalePart := int64(0)
+	if pErr == nil {
+		stalePart = 1
+	}
+	finRes, finErr := witnessw5.TryEvaluatePortusDestPolicy(witnessw5.PortusDestAuditReq{
+		HasTarget: true, IsSymlink: false, IsRegular: true, SameFile: true,
+		UidKnown: true, UidMatch: true, Nlink: postNlink, OrphanedPartials: stalePart,
+		FileSize: postInfo.Size(), ApprovedSize: approved.Size,
+		DigestMatch: grant.DigestEqual(gotSHA, approved.SHA256),
+	})
+	if finErr != nil {
+		return fail(finErr)
+	}
+	if !finRes.Ok {
 		return fail(fmt.Errorf("%w: destination %q sha256 mismatch: got %s want %s", portus.ErrIntegrity, name, gotSHA, approved.SHA256))
 	}
-
-	if _, pErr := root.Lstat(part); pErr == nil {
-		rep.StalePartialPresent = true
-	}
+	rep.StalePartialPresent = finRes.BoolVal
 	rep.Verified = true
 	return rep, nil
 }

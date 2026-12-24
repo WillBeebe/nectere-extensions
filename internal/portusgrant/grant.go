@@ -1,7 +1,8 @@
 // Package portusgrant implements wire-compatible Ed25519-signed Portus v2
 // transfer grants ("portus/grant/v2") and path/digest validation helpers on top
 // of github.com/WillBeebe/nexum/v3/portus and github.com/WillBeebe/nexum/v3/nex
-// without depending on retired github.com/WillBeebe/catena-kit/portus.
+// backed by the Fari 5 grantw5 policy core without depending on retired
+// github.com/WillBeebe/catena-kit/portus.
 package portusgrant
 
 import (
@@ -18,6 +19,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/WillBeebe/nectere-extensions/internal/portusgrant/internal/grantw5"
 	"github.com/WillBeebe/nexum/v3/nex"
 	"github.com/WillBeebe/nexum/v3/portus"
 )
@@ -146,7 +148,8 @@ func (sg SignedGrant) Clone() SignedGrant {
 // NormalizeSlot returns DefaultSlot when slot is empty/whitespace.
 func NormalizeSlot(slot string) string {
 	s := strings.TrimSpace(slot)
-	if s == "" {
+	useDefault, err := grantw5.TryNormalizeSlotUseDefault(s == "")
+	if err == nil && useDefault {
 		return DefaultSlot
 	}
 	return s
@@ -154,16 +157,17 @@ func NormalizeSlot(slot string) string {
 
 // IsStrictLowerHex64 reports whether s is exactly 64 lowercase hexadecimal ASCII characters.
 func IsStrictLowerHex64(s string) bool {
-	if len(s) != 64 {
+	valid := utf8.ValidString(s)
+	tooLong := len(s) > 128
+	val := ""
+	if valid && !tooLong {
+		val = s
+	}
+	ok, err := grantw5.TryCheckStrictLowerHex64(val, int64(len(s)), valid, tooLong)
+	if err != nil {
 		return false
 	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
-			return false
-		}
-	}
-	return true
+	return ok
 }
 
 // DigestEqual performs a constant-time equality check on two digest strings.
@@ -178,41 +182,93 @@ func PartialFilename(destBase string, approved portus.Approval) string {
 	return fmt.Sprintf(".portus-%x.part", key)
 }
 
+func hasControlRune(s string) bool {
+	for _, r := range s {
+		if r == 0 || unicode.IsControl(r) {
+			return true
+		}
+	}
+	return false
+}
+
 // ValidateDestFilePath checks that destPath is a clean, UTF-8, forward-slash
 // file path with no control characters, NUL bytes, '..' segments, or reserved
 // '.portus-' filename prefix.
 func ValidateDestFilePath(destPath string) error {
-	if strings.TrimSpace(destPath) == "" {
-		return errors.New("portus: destination path is required")
+	validUTF8 := utf8.ValidString(destPath)
+	tooLong := len(destPath) > 4096
+	pathVal := ""
+	if validUTF8 && !tooLong {
+		pathVal = destPath
 	}
-	if !utf8.ValidString(destPath) {
-		return errors.New("portus: destination path contains invalid UTF-8")
-	}
-	for _, r := range destPath {
-		if r == 0 || unicode.IsControl(r) {
-			return errors.New("portus: destination path contains control characters")
-		}
-	}
-	if strings.ContainsRune(destPath, '\\') {
-		return fmt.Errorf("portus: destination path %q must use forward slashes", destPath)
-	}
-	if strings.HasSuffix(destPath, "/") {
-		return fmt.Errorf("portus: destination path %q must name a file", destPath)
-	}
-	for _, seg := range strings.Split(destPath, "/") {
-		if seg == ".." {
-			return fmt.Errorf("portus: destination path %q must not contain '..' segments", destPath)
+	hasCtrl := hasControlRune(destPath)
+	var hasBackslashExt, endsSlashExt, hasDotDotExt bool
+	if tooLong && validUTF8 {
+		hasBackslashExt = strings.ContainsRune(destPath, '\\')
+		endsSlashExt = strings.HasSuffix(destPath, "/")
+		for _, seg := range strings.Split(destPath, "/") {
+			if seg == ".." {
+				hasDotDotExt = true
+				break
+			}
 		}
 	}
 	clean := filepath.Clean(destPath)
-	if clean != destPath || clean == "/" || clean == "." {
-		return fmt.Errorf("portus: destination path %q must be clean", destPath)
-	}
 	base := filepath.Base(clean)
-	if base == "" || base == "." || base == ".." || strings.HasPrefix(strings.ToLower(base), ".portus-") {
-		return fmt.Errorf("portus: destination filename %q is invalid", base)
+	baseTooLong := len(base) > 512
+	baseVal := ""
+	if validUTF8 && !baseTooLong {
+		baseVal = base
+	}
+	basePortusExt := false
+	if baseTooLong {
+		basePortusExt = base == "" || base == "." || base == ".." || strings.HasPrefix(strings.ToLower(base), ".portus-")
+	}
+	res, err := grantw5.TryValidateDestFilePath(grantw5.DestPathReq{
+		Path:                pathVal,
+		PathEmpty:           destPath == "",
+		TrimEmpty:           strings.TrimSpace(destPath) == "",
+		ValidUtf8:           validUTF8,
+		TooLong:             tooLong,
+		HasUnicodeCtrl:      hasCtrl,
+		HasBackslashExt:     hasBackslashExt,
+		EndsSlashExt:        endsSlashExt,
+		HasDotdotSegExt:     hasDotDotExt,
+		CleanMismatch:       clean != destPath,
+		CleanRootOrDot:      clean == "/" || clean == ".",
+		Base:                baseVal,
+		BaseEmpty:           base == "",
+		BaseTooLong:         baseTooLong,
+		BasePortusPrefixExt: basePortusExt,
+	})
+	if err != nil {
+		return fmt.Errorf("portus: destination validation failed: %w", err)
+	}
+	if !res.Ok {
+		return mapDestPathErr(res.ReasonCode, destPath, base)
 	}
 	return nil
+}
+
+func mapDestPathErr(reason int64, destPath, base string) error {
+	switch reason {
+	case 21:
+		return errors.New("portus: destination path is required")
+	case 22:
+		return errors.New("portus: destination path contains invalid UTF-8")
+	case 23:
+		return errors.New("portus: destination path contains control characters")
+	case 24:
+		return fmt.Errorf("portus: destination path %q must use forward slashes", destPath)
+	case 25:
+		return fmt.Errorf("portus: destination path %q must name a file", destPath)
+	case 26:
+		return fmt.Errorf("portus: destination path %q must not contain '..' segments", destPath)
+	case 27:
+		return fmt.Errorf("portus: destination path %q must be clean", destPath)
+	default:
+		return fmt.Errorf("portus: destination filename %q is invalid", base)
+	}
 }
 
 // CanonicalizeDarwinAlias translates only the two SIP-sealed macOS root aliases
@@ -223,63 +279,149 @@ func CanonicalizeDarwinAlias(p string) string {
 
 // CanonicalizeDarwinAliasForOS applies CanonicalizeDarwinAlias for the specified GOOS.
 func CanonicalizeDarwinAliasForOS(goos, p string) string {
-	if goos == "darwin" {
-		if p == "/var" || strings.HasPrefix(p, "/var/") ||
-			p == "/tmp" || strings.HasPrefix(p, "/tmp/") {
-			return "/private" + p
-		}
+	validGOOS := utf8.ValidString(goos)
+	tooLongGOOS := len(goos) > 64
+	goosVal := ""
+	if validGOOS && !tooLongGOOS {
+		goosVal = goos
+	}
+	head := p
+	if len(head) > 6 {
+		head = head[:6]
+	}
+	match, err := grantw5.TryIsDarwinAlias(goosVal, validGOOS, tooLongGOOS, []byte(head), int64(len(p)))
+	if err == nil && match {
+		return "/private" + p
 	}
 	return p
 }
 
-func validateToken(label, s string, maxLen int, allowSlash bool) error {
-	if s == "" || len(s) > maxLen || strings.TrimSpace(s) != s {
-		return fmt.Errorf("%w: invalid %s", ErrInvalidGrant, label)
+func toTokenIn(s string, maxLen int) grantw5.GrantTokenIn {
+	validUTF8 := utf8.ValidString(s)
+	tooLong := len(s) > maxLen
+	val := ""
+	if validUTF8 && !tooLong {
+		val = s
 	}
-	if !utf8.ValidString(s) {
-		return fmt.Errorf("%w: invalid UTF-8 in %s", ErrInvalidGrant, label)
+	return grantw5.GrantTokenIn{
+		Val:            val,
+		IsEmpty:        s == "",
+		TooLong:        tooLong,
+		ValidUtf8:      validUTF8,
+		TrimmedEq:      strings.TrimSpace(s) == s,
+		HasUnicodeCtrl: hasControlRune(s),
+		ByteLen:        int64(len(s)),
 	}
-	if !allowSlash {
-		if s == "." || s == ".." || strings.ContainsAny(s, `/\`+"\x00") || strings.Contains(s, "..") {
-			return fmt.Errorf("%w: unsafe characters in %s", ErrInvalidGrant, label)
+}
+
+func toGrantValidateReq(g Grant) grantw5.GrantValidateReq {
+	validSHA := utf8.ValidString(g.SHA256)
+	tooLongSHA := len(g.SHA256) > 128
+	shaVal := ""
+	if validSHA && !tooLongSHA {
+		shaVal = g.SHA256
+	}
+	return grantw5.GrantValidateReq{
+		Peer:            toTokenIn(g.Peer, maxPeerLen),
+		SwarmId:         toTokenIn(g.SwarmID, maxScopeTokenLen),
+		TaskName:        toTokenIn(g.TaskName, maxScopeTokenLen),
+		Slot:            toTokenIn(g.Slot, maxScopeTokenLen),
+		LeaseGeneration: g.LeaseGeneration,
+		FenceToken:      toTokenIn(g.FenceToken, maxFenceTokenLen),
+		Sha256:          shaVal,
+		Sha256Empty:     g.SHA256 == "",
+		Sha256TooLong:   tooLongSHA,
+		Sha256ValidUtf8: validSHA,
+		Sha256Len:       int64(len(g.SHA256)),
+		Size:            g.Size,
+		ExpiresAtZero:   g.ExpiresAt.IsZero(),
+	}
+}
+
+func mapGrantErr(res grantw5.GrantResult, g Grant, scope Scope) error {
+	fieldLabel := func(code int64) string {
+		switch code {
+		case 1:
+			return "peer"
+		case 2:
+			return "swarm_id"
+		case 3:
+			return "task_name"
+		case 4:
+			return "slot"
+		case 6:
+			return "fence_token"
+		default:
+			return "token"
 		}
 	}
-	for _, r := range s {
-		if r == 0 || unicode.IsControl(r) {
-			return fmt.Errorf("%w: control character in %s", ErrInvalidGrant, label)
+	switch res.ReasonCode {
+	case 1:
+		return fmt.Errorf("%w: invalid %s", ErrInvalidGrant, fieldLabel(res.FieldCode))
+	case 2:
+		return fmt.Errorf("%w: invalid UTF-8 in %s", ErrInvalidGrant, fieldLabel(res.FieldCode))
+	case 3:
+		return fmt.Errorf("%w: unsafe characters in %s", ErrInvalidGrant, fieldLabel(res.FieldCode))
+	case 4:
+		return fmt.Errorf("%w: control character in %s", ErrInvalidGrant, fieldLabel(res.FieldCode))
+	case 5:
+		return fmt.Errorf("%w: lease_generation must be >= 1", ErrInvalidGrant)
+	case 6:
+		return fmt.Errorf("%w: invalid sha256 %q", ErrInvalidGrant, g.SHA256)
+	case 7:
+		return fmt.Errorf("%w: negative size %d", ErrInvalidGrant, g.Size)
+	case 8:
+		return fmt.Errorf("%w: expires_at is required", ErrInvalidGrant)
+	case 9:
+		return fmt.Errorf("%w: invalid issuer public key", ErrInvalidSignature)
+	case 10:
+		return fmt.Errorf("%w: issuer mismatch", ErrInvalidSignature)
+	case 11:
+		return fmt.Errorf("%w: malformed signature length", ErrInvalidSignature)
+	case 12:
+		return fmt.Errorf("%w: expired at %s", ErrExpired, g.ExpiresAt.UTC().Format(time.RFC3339Nano))
+	case 13:
+		return fmt.Errorf("%w: peer mismatch", ErrUnauthorized)
+	case 14:
+		return fmt.Errorf("%w: swarm_id mismatch", ErrUnauthorized)
+	case 15:
+		return fmt.Errorf("%w: task_name mismatch", ErrUnauthorized)
+	case 16:
+		return fmt.Errorf("%w: slot mismatch", ErrUnauthorized)
+	case 17:
+		return fmt.Errorf("%w: lease generation %d < minimum %d", ErrLeaseEvicted, g.LeaseGeneration, scope.MinLeaseGeneration)
+	case 18:
+		return fmt.Errorf("%w: fence_token mismatch", ErrUnauthorized)
+	case 19:
+		return fmt.Errorf("%w: sha256 mismatch", ErrUnauthorized)
+	case 20:
+		return fmt.Errorf("%w: size %d exceeds max %d", ErrUnauthorized, g.Size, scope.MaxSize)
+	default:
+		switch res.Sentinel {
+		case 1:
+			return ErrInvalidGrant
+		case 2:
+			return ErrInvalidSignature
+		case 3:
+			return ErrExpired
+		case 4:
+			return ErrLeaseEvicted
+		case 5:
+			return ErrUnauthorized
+		default:
+			return ErrInvalidGrant
 		}
 	}
-	return nil
 }
 
 // Validate checks all structural invariants on g.
 func (g Grant) Validate() error {
-	if err := validateToken("peer", g.Peer, maxPeerLen, false); err != nil {
-		return err
+	res, err := grantw5.TryValidateGrant(toGrantValidateReq(g))
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidGrant, err)
 	}
-	if err := validateToken("swarm_id", g.SwarmID, maxScopeTokenLen, false); err != nil {
-		return err
-	}
-	if err := validateToken("task_name", g.TaskName, maxScopeTokenLen, false); err != nil {
-		return err
-	}
-	if err := validateToken("slot", g.Slot, maxScopeTokenLen, false); err != nil {
-		return err
-	}
-	if g.LeaseGeneration == 0 {
-		return fmt.Errorf("%w: lease_generation must be >= 1", ErrInvalidGrant)
-	}
-	if err := validateToken("fence_token", g.FenceToken, maxFenceTokenLen, false); err != nil {
-		return err
-	}
-	if !IsStrictLowerHex64(g.SHA256) {
-		return fmt.Errorf("%w: invalid sha256 %q", ErrInvalidGrant, g.SHA256)
-	}
-	if g.Size < 0 {
-		return fmt.Errorf("%w: negative size %d", ErrInvalidGrant, g.Size)
-	}
-	if g.ExpiresAt.IsZero() {
-		return fmt.Errorf("%w: expires_at is required", ErrInvalidGrant)
+	if !res.Ok {
+		return mapGrantErr(res, g, Scope{})
 	}
 	return nil
 }
@@ -310,23 +452,24 @@ func Sign(issuer nex.Identity, g Grant) (SignedGrant, error) {
 // Verify checks sg's structure, issuer public key binding, expiration against
 // now (defaulting to time.Now().UTC() when zero), and Ed25519 signature.
 func Verify(sg SignedGrant, issuerPub nex.Public, now time.Time) error {
-	if err := issuerPub.Validate(); err != nil || len(issuerPub.Signing) != ed25519.PublicKeySize {
-		return fmt.Errorf("%w: invalid issuer public key", ErrInvalidSignature)
-	}
-	if sg.IssuerID == "" || sg.IssuerID != issuerPub.ID() {
-		return fmt.Errorf("%w: issuer mismatch", ErrInvalidSignature)
-	}
-	if len(sg.Signature) != ed25519.SignatureSize {
-		return fmt.Errorf("%w: malformed signature length", ErrInvalidSignature)
-	}
-	if err := sg.Grant.Validate(); err != nil {
-		return err
-	}
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	if !now.UTC().Before(sg.ExpiresAt.UTC()) {
-		return fmt.Errorf("%w: expired at %s", ErrExpired, sg.ExpiresAt.UTC().Format(time.RFC3339Nano))
+	pubErr := issuerPub.Validate()
+	res, err := grantw5.TryVerifyGrantPreSig(grantw5.VerifyGrantReq{
+		IssuerPubValid:   pubErr == nil,
+		IssuerPubLen:     int64(len(issuerPub.Signing)),
+		IssuerIdEmpty:    sg.IssuerID == "",
+		IssuerIdMatch:    sg.IssuerID != "" && sg.IssuerID == issuerPub.ID(),
+		SigLen:           int64(len(sg.Signature)),
+		Grant:            toGrantValidateReq(sg.Grant),
+		NowBeforeExpires: now.UTC().Before(sg.ExpiresAt.UTC()),
+	})
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidGrant, err)
+	}
+	if !res.Ok {
+		return mapGrantErr(res, sg.Grant, Scope{})
 	}
 	if err := nex.Verify(issuerPub, SignDomain, sg.Grant.canonical(), sg.Signature); err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidSignature, err)
@@ -340,29 +483,29 @@ func VerifyForScope(sg SignedGrant, issuerPub nex.Public, scope Scope, now time.
 	if err := Verify(sg, issuerPub, now); err != nil {
 		return err
 	}
-	if scope.Peer != "" && sg.Peer != scope.Peer {
-		return fmt.Errorf("%w: peer mismatch", ErrUnauthorized)
+	res, err := grantw5.TryVerifyScope(grantw5.VerifyScopeReq{
+		ScopePeerSet:       scope.Peer != "",
+		PeerMatch:          sg.Peer == scope.Peer,
+		ScopeSwarmSet:      scope.SwarmID != "",
+		SwarmMatch:         sg.SwarmID == scope.SwarmID,
+		ScopeTaskSet:       scope.TaskName != "",
+		TaskMatch:          sg.TaskName == scope.TaskName,
+		ScopeSlotSet:       scope.Slot != "",
+		SlotMatch:          sg.Slot == NormalizeSlot(scope.Slot),
+		MinLeaseGeneration: scope.MinLeaseGeneration,
+		LeaseGeneration:    sg.LeaseGeneration,
+		ScopeFenceSet:      scope.FenceToken != "",
+		FenceMatch:         subtle.ConstantTimeCompare([]byte(sg.FenceToken), []byte(scope.FenceToken)) == 1,
+		ScopeSha256Set:     scope.SHA256 != "",
+		Sha256Match:        DigestEqual(sg.SHA256, scope.SHA256),
+		MaxSize:            scope.MaxSize,
+		Size:               sg.Size,
+	})
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrUnauthorized, err)
 	}
-	if scope.SwarmID != "" && sg.SwarmID != scope.SwarmID {
-		return fmt.Errorf("%w: swarm_id mismatch", ErrUnauthorized)
-	}
-	if scope.TaskName != "" && sg.TaskName != scope.TaskName {
-		return fmt.Errorf("%w: task_name mismatch", ErrUnauthorized)
-	}
-	if scope.Slot != "" && sg.Slot != NormalizeSlot(scope.Slot) {
-		return fmt.Errorf("%w: slot mismatch", ErrUnauthorized)
-	}
-	if scope.MinLeaseGeneration > 0 && sg.LeaseGeneration < scope.MinLeaseGeneration {
-		return fmt.Errorf("%w: lease generation %d < minimum %d", ErrLeaseEvicted, sg.LeaseGeneration, scope.MinLeaseGeneration)
-	}
-	if scope.FenceToken != "" && subtle.ConstantTimeCompare([]byte(sg.FenceToken), []byte(scope.FenceToken)) != 1 {
-		return fmt.Errorf("%w: fence_token mismatch", ErrUnauthorized)
-	}
-	if scope.SHA256 != "" && !DigestEqual(sg.SHA256, scope.SHA256) {
-		return fmt.Errorf("%w: sha256 mismatch", ErrUnauthorized)
-	}
-	if scope.MaxSize > 0 && sg.Size > scope.MaxSize {
-		return fmt.Errorf("%w: size %d exceeds max %d", ErrUnauthorized, sg.Size, scope.MaxSize)
+	if !res.Ok {
+		return mapGrantErr(res, sg.Grant, scope)
 	}
 	return nil
 }

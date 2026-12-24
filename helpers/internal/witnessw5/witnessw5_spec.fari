@@ -1,0 +1,34 @@
+generator gen_case_counts
+  kind int_range
+  output Int64
+  min_int -2
+  max_int 68
+end
+
+generator gen_written_sizes
+  kind int_range
+  output Int64
+  min_int -2
+  max_int 20
+end
+
+property prop_instantia_case_count_bounds
+  forall n: Int64 from gen_case_counts
+  invariant prop_instantia_case_bound_valid(n)
+  max_cases 64
+  shrink_max_steps 8
+end
+
+property prop_portus_receipt_size_bounds
+  forall w: Int64 from gen_written_sizes
+  invariant prop_portus_receipt_size_valid(w)
+  max_cases 24
+  shrink_max_steps 8
+end
+
+scenario witnessw5_boundary_lifecycle
+  entry sample_witnessw5_lifecycle
+  seed 42
+  event at 0ms call 0
+  assert lifecycle_ok sample_witnessw5_lifecycle(0) "witnessw5_lifecycle_ok"
+end

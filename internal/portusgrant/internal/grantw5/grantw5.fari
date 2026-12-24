@@ -1,0 +1,516 @@
+fari 5
+export application grantw5
+
+profile
+  name "portusgrant_grantw5"
+  max_loop_steps 4194304
+  max_alloc_bytes 536870912
+  max_call_depth 32
+end
+
+# Sentinels:
+#   0 = ok
+#   1 = ErrInvalidGrant
+#   2 = ErrInvalidSignature
+#   3 = ErrExpired
+#   4 = ErrLeaseEvicted
+#   5 = ErrUnauthorized
+#   6 = ErrDestPath (generic portus dest path error)
+#
+# Error reason codes:
+#   0 = ok
+#   1 = token_invalid (empty / >max_len / untrimmed)
+#   2 = token_invalid_utf8
+#   3 = token_unsafe_chars
+#   4 = token_control_char
+#   5 = lease_gen_zero
+#   6 = sha256_invalid
+#   7 = negative_size
+#   8 = expires_at_zero
+#   9 = invalid_issuer_pub
+#  10 = issuer_mismatch
+#  11 = malformed_sig_len
+#  12 = expired
+#  13 = scope_peer_mismatch
+#  14 = scope_swarm_mismatch
+#  15 = scope_task_mismatch
+#  16 = scope_slot_mismatch
+#  17 = scope_lease_evicted
+#  18 = scope_fence_mismatch
+#  19 = scope_sha256_mismatch
+#  20 = scope_size_exceeded
+#  21 = dest_required
+#  22 = dest_invalid_utf8
+#  23 = dest_control_chars
+#  24 = dest_forward_slashes
+#  25 = dest_must_name_file
+#  26 = dest_dotdot_segment
+#  27 = dest_must_be_clean
+#  28 = dest_filename_invalid
+
+export record GrantResult
+  ok: Bool
+  sentinel: Int64
+  field_code: Int64
+  reason_code: Int64
+end
+
+export record GrantTokenIn
+  val: Utf8<0, 256>
+  is_empty: Bool
+  too_long: Bool
+  valid_utf8: Bool
+  trimmed_eq: Bool
+  has_unicode_ctrl: Bool
+  byte_len: Int64
+end
+
+export record GrantValidateReq
+  peer: GrantTokenIn
+  swarm_id: GrantTokenIn
+  task_name: GrantTokenIn
+  slot: GrantTokenIn
+  lease_generation: UInt64
+  fence_token: GrantTokenIn
+  sha256: Utf8<0, 128>
+  sha256_empty: Bool
+  sha256_too_long: Bool
+  sha256_valid_utf8: Bool
+  sha256_len: Int64
+  size: Int64
+  expires_at_zero: Bool
+end
+
+export record VerifyGrantReq
+  issuer_pub_valid: Bool
+  issuer_pub_len: Int64
+  issuer_id_empty: Bool
+  issuer_id_match: Bool
+  sig_len: Int64
+  grant: GrantValidateReq
+  now_before_expires: Bool
+end
+
+export record VerifyScopeReq
+  scope_peer_set: Bool
+  peer_match: Bool
+  scope_swarm_set: Bool
+  swarm_match: Bool
+  scope_task_set: Bool
+  task_match: Bool
+  scope_slot_set: Bool
+  slot_match: Bool
+  min_lease_generation: UInt64
+  lease_generation: UInt64
+  scope_fence_set: Bool
+  fence_match: Bool
+  scope_sha256_set: Bool
+  sha256_match: Bool
+  max_size: Int64
+  size: Int64
+end
+
+export record DestPathReq
+  path: Utf8<0, 4096>
+  path_empty: Bool
+  trim_empty: Bool
+  valid_utf8: Bool
+  too_long: Bool
+  has_unicode_ctrl: Bool
+  has_backslash_ext: Bool
+  ends_slash_ext: Bool
+  has_dotdot_seg_ext: Bool
+  clean_mismatch: Bool
+  clean_root_or_dot: Bool
+  base: Utf8<0, 512>
+  base_empty: Bool
+  base_too_long: Bool
+  base_portus_prefix_ext: Bool
+end
+
+pure fn ok_grant() -> GrantResult
+  GrantResult { ok: true, sentinel: 0i64, field_code: 0i64, reason_code: 0i64 }
+end
+
+pure fn err_grant(sentinel: Int64, field_code: Int64, reason_code: Int64) -> GrantResult
+  GrantResult { ok: false, sentinel: sentinel, field_code: field_code, reason_code: reason_code }
+end
+
+pure fn is_lower_hex_byte(b: UInt8) -> Bool
+  (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+end
+
+pure fn is_ascii_ctrl(b: UInt8) -> Bool
+  b == 0u8 || b < 32u8 || b == 127u8
+end
+
+pure fn ascii_lower_byte(b: UInt8) -> UInt8
+  if b >= 65u8 && b <= 90u8 then b + 32u8 else b end
+end
+
+export pure fn normalize_slot(slot: Utf8<0, 256>) -> Utf8<0, 256>
+  let t: Utf8<0, 256> = slot.trim()
+  if t.eq("") then
+    "output"
+  else
+    t
+  end
+end
+
+export pure fn normalize_slot_use_default(trimmed_empty: Bool) -> Bool
+  trimmed_empty
+end
+
+export pure fn is_strict_lower_hex64(s: Utf8<0, 128>) -> Bool
+  let n: UInt64 = s.byte_len()
+  if n != 64u64 then
+    return false
+  end
+  repeat max_iters 66 with i: UInt64 = 0u64
+    if i >= 64u64 then
+      break true
+    end
+    let b: UInt8 = s.byte_at(i).unwrap_or(0u8)
+    if !is_lower_hex_byte(b) then
+      break false
+    end
+    continue(i + 1u64)
+  end
+end
+
+export pure fn check_strict_lower_hex64(s: Utf8<0, 128>, byte_len: Int64, valid_utf8: Bool, too_long: Bool) -> Bool
+  if !valid_utf8 || too_long || byte_len != 64i64 then
+    return false
+  end
+  is_strict_lower_hex64(s)
+end
+
+export pure fn digest_hex64_equal(a: Utf8<0, 128>, b: Utf8<0, 128>) -> Bool
+  if !is_strict_lower_hex64(a) || !is_strict_lower_hex64(b) then
+    return false
+  end
+  repeat max_iters 66 with i: UInt64 = 0u64, diff: Bool = false
+    if i >= 64u64 then
+      break !diff
+    end
+    let ba: UInt8 = a.byte_at(i).unwrap_or(0u8)
+    let bb: UInt8 = b.byte_at(i).unwrap_or(0u8)
+    let next_diff: Bool = diff || (ba != bb)
+    continue(i + 1u64, next_diff)
+  end
+end
+
+pure fn bytes_eq4(head: Bytes<0, 6>, b0: UInt8, b1: UInt8, b2: UInt8, b3: UInt8) -> Bool
+  let h0: UInt8 = head.at(0u64).unwrap_or(0u8)
+  let h1: UInt8 = head.at(1u64).unwrap_or(0u8)
+  let h2: UInt8 = head.at(2u64).unwrap_or(0u8)
+  let h3: UInt8 = head.at(3u64).unwrap_or(0u8)
+  h0 == b0 && h1 == b1 && h2 == b2 && h3 == b3
+end
+
+export pure fn is_darwin_alias(goos: Utf8<0, 64>, goos_valid_utf8: Bool, goos_too_long: Bool, head_bytes: Bytes<0, 6>, total_len: Int64) -> Bool
+  if !goos_valid_utf8 || goos_too_long then
+    return false
+  end
+  if !goos.eq("darwin") then
+    return false
+  end
+  let hlen: UInt64 = head_bytes.len()
+  if hlen < 4u64 || total_len < 4i64 then
+    return false
+  end
+  let is_var: Bool = bytes_eq4(head_bytes, 47u8, 118u8, 97u8, 114u8)
+  let is_tmp: Bool = bytes_eq4(head_bytes, 47u8, 116u8, 109u8, 112u8)
+  if !is_var && !is_tmp then
+    return false
+  end
+  if total_len == 4i64 then
+    return true
+  end
+  hlen >= 5u64 && head_bytes.at(4u64).unwrap_or(0u8) == 47u8
+end
+
+export pure fn canonicalize_darwin_alias_bounded(goos: Utf8<0, 64>, p: Utf8<0, 4096>) -> Utf8<0, 4104>
+  if !goos.eq("darwin") then
+    return p
+  end
+  let is_match: Bool = p.eq("/var") || p.starts_with("/var/") || p.eq("/tmp") || p.starts_with("/tmp/")
+  if !is_match then
+    return p
+  end
+  str_concat("/private", p)
+end
+
+pure fn has_ascii_ctrl_256(s: Utf8<0, 256>) -> Bool
+  let n: UInt64 = s.byte_len()
+  repeat max_iters 258 with i: UInt64 = 0u64
+    if i >= n then
+      break false
+    end
+    let b: UInt8 = s.byte_at(i).unwrap_or(0u8)
+    if is_ascii_ctrl(b) then
+      break true
+    end
+    continue(i + 1u64)
+  end
+end
+
+pure fn has_unsafe_token_chars(s: Utf8<0, 256>) -> Bool
+  if s.eq(".") || s.eq("..") || s.contains("/") || s.contains("\\") || s.contains("..") then
+    return true
+  end
+  let n: UInt64 = s.byte_len()
+  repeat max_iters 258 with i: UInt64 = 0u64
+    if i >= n then
+      break false
+    end
+    if s.byte_at(i).unwrap_or(0u8) == 0u8 then
+      break true
+    end
+    continue(i + 1u64)
+  end
+end
+
+# field_code: 1=peer, 2=swarm_id, 3=task_name, 4=slot, 6=fence_token
+export pure fn validate_token(t: GrantTokenIn, field_code: Int64, max_len: Int64) -> GrantResult
+  if t.is_empty || t.too_long || t.byte_len <= 0i64 || t.byte_len > max_len || !t.trimmed_eq then
+    return err_grant(1i64, field_code, 1i64)
+  end
+  if !t.valid_utf8 then
+    return err_grant(1i64, field_code, 2i64)
+  end
+  if has_unsafe_token_chars(t.val) then
+    return err_grant(1i64, field_code, 3i64)
+  end
+  if t.has_unicode_ctrl || has_ascii_ctrl_256(t.val) then
+    return err_grant(1i64, field_code, 4i64)
+  end
+  ok_grant()
+end
+
+export pure fn validate_grant(req: GrantValidateReq) -> GrantResult
+  let r1: GrantResult = validate_token(req.peer, 1i64, 256i64)
+  if !r1.ok then
+    return r1
+  end
+  let r2: GrantResult = validate_token(req.swarm_id, 2i64, 256i64)
+  if !r2.ok then
+    return r2
+  end
+  let r3: GrantResult = validate_token(req.task_name, 3i64, 256i64)
+  if !r3.ok then
+    return r3
+  end
+  let r4: GrantResult = validate_token(req.slot, 4i64, 256i64)
+  if !r4.ok then
+    return r4
+  end
+  if req.lease_generation == 0u64 then
+    return err_grant(1i64, 5i64, 5i64)
+  end
+  let r6: GrantResult = validate_token(req.fence_token, 6i64, 256i64)
+  if !r6.ok then
+    return r6
+  end
+  if req.sha256_empty || !check_strict_lower_hex64(req.sha256, req.sha256_len, req.sha256_valid_utf8, req.sha256_too_long) then
+    return err_grant(1i64, 7i64, 6i64)
+  end
+  if req.size < 0i64 then
+    return err_grant(1i64, 8i64, 7i64)
+  end
+  if req.expires_at_zero then
+    return err_grant(1i64, 9i64, 8i64)
+  end
+  ok_grant()
+end
+
+export pure fn verify_grant_pre_sig(req: VerifyGrantReq) -> GrantResult
+  if !req.issuer_pub_valid || req.issuer_pub_len != 32i64 then
+    return err_grant(2i64, 10i64, 9i64)
+  end
+  if req.issuer_id_empty || !req.issuer_id_match then
+    return err_grant(2i64, 10i64, 10i64)
+  end
+  if req.sig_len != 64i64 then
+    return err_grant(2i64, 11i64, 11i64)
+  end
+  let vr: GrantResult = validate_grant(req.grant)
+  if !vr.ok then
+    return vr
+  end
+  if !req.now_before_expires then
+    return err_grant(3i64, 9i64, 12i64)
+  end
+  ok_grant()
+end
+
+export pure fn verify_scope(req: VerifyScopeReq) -> GrantResult
+  if req.scope_peer_set && !req.peer_match then
+    return err_grant(5i64, 1i64, 13i64)
+  end
+  if req.scope_swarm_set && !req.swarm_match then
+    return err_grant(5i64, 2i64, 14i64)
+  end
+  if req.scope_task_set && !req.task_match then
+    return err_grant(5i64, 3i64, 15i64)
+  end
+  if req.scope_slot_set && !req.slot_match then
+    return err_grant(5i64, 4i64, 16i64)
+  end
+  if req.min_lease_generation > 0u64 && req.lease_generation < req.min_lease_generation then
+    return err_grant(4i64, 5i64, 17i64)
+  end
+  if req.scope_fence_set && !req.fence_match then
+    return err_grant(5i64, 6i64, 18i64)
+  end
+  if req.scope_sha256_set && !req.sha256_match then
+    return err_grant(5i64, 7i64, 19i64)
+  end
+  if req.max_size > 0i64 && req.size > req.max_size then
+    return err_grant(5i64, 8i64, 20i64)
+  end
+  ok_grant()
+end
+
+pure fn has_ascii_ctrl_4096(s: Utf8<0, 4096>) -> Bool
+  let n: UInt64 = s.byte_len()
+  repeat max_iters 4098 with i: UInt64 = 0u64
+    if i >= n then
+      break false
+    end
+    let b: UInt8 = s.byte_at(i).unwrap_or(0u8)
+    if is_ascii_ctrl(b) then
+      break true
+    end
+    continue(i + 1u64)
+  end
+end
+
+pure fn has_portus_prefix_ci(base: Utf8<0, 512>) -> Bool
+  if base.byte_len() < 8u64 then
+    return false
+  end
+  let b0: UInt8 = ascii_lower_byte(base.byte_at(0u64).unwrap_or(0u8))
+  let b1: UInt8 = ascii_lower_byte(base.byte_at(1u64).unwrap_or(0u8))
+  let b2: UInt8 = ascii_lower_byte(base.byte_at(2u64).unwrap_or(0u8))
+  let b3: UInt8 = ascii_lower_byte(base.byte_at(3u64).unwrap_or(0u8))
+  let b4: UInt8 = ascii_lower_byte(base.byte_at(4u64).unwrap_or(0u8))
+  let b5: UInt8 = ascii_lower_byte(base.byte_at(5u64).unwrap_or(0u8))
+  let b6: UInt8 = ascii_lower_byte(base.byte_at(6u64).unwrap_or(0u8))
+  let b7: UInt8 = ascii_lower_byte(base.byte_at(7u64).unwrap_or(0u8))
+  b0 == 46u8 && b1 == 112u8 && b2 == 111u8 && b3 == 114u8 && b4 == 116u8 && b5 == 117u8 && b6 == 115u8 && b7 == 45u8
+end
+
+export pure fn validate_dest_file_path(req: DestPathReq) -> GrantResult
+  if req.path_empty || req.trim_empty then
+    return err_grant(6i64, 12i64, 21i64)
+  end
+  if !req.valid_utf8 then
+    return err_grant(6i64, 12i64, 22i64)
+  end
+  if req.has_unicode_ctrl || (!req.too_long && has_ascii_ctrl_4096(req.path)) then
+    return err_grant(6i64, 12i64, 23i64)
+  end
+  let has_backslash: Bool = if req.too_long then req.has_backslash_ext else req.path.contains("\\") end
+  if has_backslash then
+    return err_grant(6i64, 12i64, 24i64)
+  end
+  let ends_slash: Bool = if req.too_long then req.ends_slash_ext else req.path.ends_with("/") end
+  if ends_slash then
+    return err_grant(6i64, 12i64, 25i64)
+  end
+  let has_dotdot: Bool = if req.too_long then req.has_dotdot_seg_ext else req.path.eq("..") || req.path.starts_with("../") || req.path.ends_with("/..") || req.path.contains("/../") end
+  if has_dotdot then
+    return err_grant(6i64, 12i64, 26i64)
+  end
+  if req.clean_mismatch || req.clean_root_or_dot then
+    return err_grant(6i64, 12i64, 27i64)
+  end
+  if req.base_empty then
+    return err_grant(6i64, 12i64, 28i64)
+  end
+  if req.base_too_long then
+    if req.base_portus_prefix_ext then
+      return err_grant(6i64, 12i64, 28i64)
+    end
+  else
+    if req.base.eq("") || req.base.eq(".") || req.base.eq("..") || has_portus_prefix_ci(req.base) then
+      return err_grant(6i64, 12i64, 28i64)
+    end
+  end
+  ok_grant()
+end
+
+# Properties & scenario helpers
+export pure fn prop_hex64_len_check(n: Int64) -> Bool
+  let ok_64: Bool = is_strict_lower_hex64("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+  let bad_63: Bool = is_strict_lower_hex64("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde")
+  let bad_up: Bool = is_strict_lower_hex64("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdeF")
+  let bad_len_ok: Bool = !check_strict_lower_hex64("", n, true, n > 128i64)
+  let checked: Bool = if n == 64i64 then true else bad_len_ok end
+  ok_64 && !bad_63 && !bad_up && checked
+end
+
+export pure fn prop_token_len_boundary(n: Int64) -> Bool
+  let r: GrantResult = validate_token(GrantTokenIn {
+    val: "peer-1",
+    is_empty: n <= 0i64,
+    too_long: n > 256i64,
+    valid_utf8: true,
+    trimmed_eq: true,
+    has_unicode_ctrl: false,
+    byte_len: n
+  }, 1i64, 256i64)
+  if n >= 1i64 && n <= 256i64 then
+    r.ok
+  else
+    !r.ok && r.sentinel == 1i64 && r.reason_code == 1i64
+  end
+end
+
+export pure fn sample_grantw5_lifecycle(seed: Int64) -> Bool
+  let h: Utf8<0, 128> = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  let tok: GrantTokenIn = GrantTokenIn {
+    val: "peer-alpha", is_empty: false, too_long: false, valid_utf8: true,
+    trimmed_eq: true, has_unicode_ctrl: false, byte_len: 10i64
+  }
+  let g: GrantValidateReq = GrantValidateReq {
+    peer: tok, swarm_id: tok, task_name: tok, slot: tok,
+    lease_generation: 2u64, fence_token: tok,
+    sha256: h, sha256_empty: false, sha256_too_long: false, sha256_valid_utf8: true, sha256_len: 64i64,
+    size: 0i64, expires_at_zero: false
+  }
+  let pre_ok: Bool = verify_grant_pre_sig(VerifyGrantReq {
+    issuer_pub_valid: true, issuer_pub_len: 32i64,
+    issuer_id_empty: false, issuer_id_match: true,
+    sig_len: 64i64, grant: g, now_before_expires: true
+  }).ok
+  let exp_fail: GrantResult = verify_grant_pre_sig(VerifyGrantReq {
+    issuer_pub_valid: true, issuer_pub_len: 32i64,
+    issuer_id_empty: false, issuer_id_match: true,
+    sig_len: 64i64, grant: g, now_before_expires: false
+  })
+  let sc_evict: GrantResult = verify_scope(VerifyScopeReq {
+    scope_peer_set: true, peer_match: true,
+    scope_swarm_set: true, swarm_match: true,
+    scope_task_set: true, task_match: true,
+    scope_slot_set: true, slot_match: true,
+    min_lease_generation: 3u64, lease_generation: 2u64,
+    scope_fence_set: true, fence_match: true,
+    scope_sha256_set: true, sha256_match: true,
+    max_size: 1024i64, size: 0i64
+  })
+  let dest_ok: Bool = validate_dest_file_path(DestPathReq {
+    path: "sub/out.bin", path_empty: false, trim_empty: false, valid_utf8: true, too_long: false,
+    has_unicode_ctrl: false, has_backslash_ext: false, ends_slash_ext: false, has_dotdot_seg_ext: false,
+    clean_mismatch: false, clean_root_or_dot: false,
+    base: "out.bin", base_empty: false, base_too_long: false, base_portus_prefix_ext: false
+  }).ok
+  let dest_bad_portus: GrantResult = validate_dest_file_path(DestPathReq {
+    path: "sub/.PORTUS-tmp", path_empty: false, trim_empty: false, valid_utf8: true, too_long: false,
+    has_unicode_ctrl: false, has_backslash_ext: false, ends_slash_ext: false, has_dotdot_seg_ext: false,
+    clean_mismatch: false, clean_root_or_dot: false,
+    base: ".PORTUS-tmp", base_empty: false, base_too_long: false, base_portus_prefix_ext: false
+  })
+  seed >= 0i64 && pre_ok && !exp_fail.ok && exp_fail.sentinel == 3i64 && !sc_evict.ok && sc_evict.sentinel == 4i64 && dest_ok && !dest_bad_portus.ok && dest_bad_portus.reason_code == 28i64 && digest_hex64_equal(h, h) && normalize_slot("  ").eq("output")
+end
