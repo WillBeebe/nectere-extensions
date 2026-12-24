@@ -14,9 +14,38 @@ import (
 	"slices"
 	"strings"
 	"syscall"
+	"unicode/utf8"
 
+	"github.com/WillBeebe/nectere-extensions/cmd/nectere-memoria-replay/engine/internal/memreplayw5/policy"
+	"github.com/WillBeebe/nectere-extensions/cmd/nectere-memoria-replay/engine/internal/memreplayw5/precision"
 	"github.com/WillBeebe/nectere/v2/exthelper"
 )
+
+func boundedPolicyArg(s string, maxBytes int) (string, bool, bool) {
+	empty := s == ""
+	tooLong := !utf8.ValidString(s) || len(s) > maxBytes
+	if tooLong {
+		return "", empty, true
+	}
+	return s, empty, false
+}
+
+func unwrapPolicy[T any](res policy.F5Result[T, string], err error) (T, error) {
+	if err != nil {
+		var zero T
+		return zero, err
+	}
+	if !res.Ok {
+		var zero T
+		return zero, errors.New(res.Err)
+	}
+	return res.Val, nil
+}
+
+func unwrapPolicyBool(res policy.F5Result[bool, string], err error) error {
+	_, uerr := unwrapPolicy(res, err)
+	return uerr
+}
 
 type memoriaVerifiedSnapshot struct {
 	version        string
@@ -41,20 +70,12 @@ type memoriaVerifiedSnapshot struct {
 func executeVerifyPool(ctx context.Context, client exthelper.SidecarClient, swarmID, taskName, wsRoot string, payload MemoriaReplayPayload) (*MemoriaPoolResult, int, error) {
 	// Fixed once from the trusted payload; never reassigned from artifact bytes.
 	expectedSchema := firstNonEmpty(payload.ExpectedSchema, MemoriaCollectiveSchema)
-	if payload.ExpectedVersion != "" && !isLowerHex64(payload.ExpectedVersion) {
-		return nil, 0, errors.New("memoria: expected_version must be lowercase 64-hex SHA-256")
-	}
-	if payload.ExpectedRegistrySHA != "" && !isLowerHex64(payload.ExpectedRegistrySHA) {
-		return nil, 0, errors.New("memoria: expected_registry_sha256 must be lowercase 64-hex SHA-256")
-	}
-
 	hasFS := strings.TrimSpace(payload.PoolRoot) != ""
 	hasInlineSnap := len(bytes.TrimSpace(payload.Snapshot)) > 0 || strings.TrimSpace(payload.SnapshotBase64) != ""
-	if hasFS && hasInlineSnap {
-		return nil, 0, errors.New("memoria: specify either pool_root or inline snapshot, not both")
-	}
-	if payload.VerifyChain && !hasFS {
-		return nil, 0, errors.New("memoria: verify_chain requires pool_root (ancestor snapshots are not available from inline or artifact sources)")
+	verArg, verEmpty, verTooLong := boundedPolicyArg(payload.ExpectedVersion, 64)
+	regArg, regEmpty, regTooLong := boundedPolicyArg(payload.ExpectedRegistrySHA, 64)
+	if err := unwrapPolicyBool(policy.TryValidatePoolInputs(verEmpty, verTooLong, verArg, regEmpty, regTooLong, regArg, hasFS, hasInlineSnap, payload.VerifyChain)); err != nil {
+		return nil, 0, err
 	}
 
 	var mcpCalls int
@@ -181,18 +202,15 @@ func executeVerifyPool(ctx context.Context, client exthelper.SidecarClient, swar
 	}
 
 	if len(payload.Packets) > 0 {
+		expSchemaArg, _, expSchemaTooLong := boundedPolicyArg(expectedSchema, 128)
+		expGroupArg, _, expGroupTooLong := boundedPolicyArg(group, 64)
 		for idx, pkt := range payload.Packets {
-			if pkt.Schema != expectedSchema {
-				return nil, mcpCalls, fmt.Errorf("memoria: packet %d schema mismatch: got %q want %q", idx, pkt.Schema, expectedSchema)
-			}
-			if pkt.Group != group {
-				return nil, mcpCalls, fmt.Errorf("memoria: packet %d group mismatch: got %q want %q", idx, pkt.Group, group)
-			}
-			if !isValidMemoriaToken(pkt.ID) {
-				return nil, mcpCalls, fmt.Errorf("memoria: packet %d invalid writer id %q", idx, pkt.ID)
-			}
-			if _, dup := seenIDs[pkt.ID]; dup {
-				return nil, mcpCalls, fmt.Errorf("memoria: duplicate writer %q", pkt.ID)
+			_, dup := seenIDs[pkt.ID]
+			pSchema, _, pSchemaTooLong := boundedPolicyArg(pkt.Schema, 128)
+			pGroup, _, pGroupTooLong := boundedPolicyArg(pkt.Group, 64)
+			pID, pIDEmpty, pIDTooLong := boundedPolicyArg(pkt.ID, 64)
+			if err := unwrapPolicyBool(policy.TryValidateWriterPacket(pSchema, pSchemaTooLong, expSchemaArg, expSchemaTooLong, pGroup, pGroupTooLong, expGroupArg, expGroupTooLong, pID, pIDEmpty, pIDTooLong, dup)); err != nil {
+				return nil, mcpCalls, fmt.Errorf("packet %d (%s): %w", idx, pkt.ID, err)
 			}
 			if err := bank.Apply(pkt.Counts, 1); err != nil {
 				return nil, mcpCalls, fmt.Errorf("memoria: packet %d (%s): %w", idx, pkt.ID, err)
@@ -252,22 +270,9 @@ func executeVerifyPool(ctx context.Context, client exthelper.SidecarClient, swar
 }
 
 func checkMemoriaCAS(label, actual string, expected MemoriaNullableString) error {
-	if expected.IsNull || expected.Value == "initial" {
-		if actual != "" {
-			return fmt.Errorf("memoria: stale %s: expected initial (null), got %s", label, actual)
-		}
-		return nil
-	}
-	if !isLowerHex64(expected.Value) {
-		return fmt.Errorf("memoria: invalid %s expectation %q (want null, \"initial\", or 64-hex SHA-256)", label, expected.Value)
-	}
-	if actual != expected.Value {
-		if actual == "" {
-			return fmt.Errorf("memoria: stale %s: got initial (null) want %s", label, expected.Value)
-		}
-		return fmt.Errorf("memoria: stale %s: got %s want %s", label, actual, expected.Value)
-	}
-	return nil
+	actualArg, actualEmpty, actualTooLong := boundedPolicyArg(actual, 64)
+	expArg, _, expTooLong := boundedPolicyArg(expected.Value, 64)
+	return unwrapPolicyBool(policy.TryCheckCas(label == "CAS previous", !actualEmpty, actualArg, actualTooLong, expected.Present, expected.IsNull, expArg, expTooLong))
 }
 
 func verifyPoolFromFS(wsRoot, poolRootPath, group, expectedSchema string, payload MemoriaReplayPayload) (*memoriaVerifiedSnapshot, int, error) {
@@ -357,25 +362,15 @@ func loadAndVerifyFSVersion(groupRoot *os.Root, group, version, expectedSchema s
 }
 
 func verifyMemoriaPoolTransition(parent, child *memoriaVerifiedSnapshot) error {
-	if child.writers <= parent.writers {
-		return fmt.Errorf("memoria: non-monotonic writers from %s (%d) to %s (%d)", parent.version, parent.writers, child.version, child.writers)
-	}
+	missingWriter := false
 	for id := range parent.idSet {
 		if _, ok := child.idSet[id]; !ok {
-			return fmt.Errorf("memoria: writer %q disappeared between %s and %s", id, parent.version, child.version)
+			missingWriter = true
+			break
 		}
 	}
-	var deltaSum int64
-	for i := 0; i < MemoriaCells; i++ {
-		if child.counts[i] < parent.counts[i] {
-			return fmt.Errorf("memoria: cell %d count decreased between %s and %s", i, parent.version, child.version)
-		}
-		deltaSum += child.counts[i] - parent.counts[i]
-	}
-	if deltaSum != (child.writers-parent.writers)*MemoriaObsPerWriter {
-		return fmt.Errorf("memoria: count delta %d != writer delta %d * %d", deltaSum, child.writers-parent.writers, MemoriaObsPerWriter)
-	}
-	return nil
+	_, err := unwrapPolicy(policy.TryVerifyPoolTransition(parent.writers, child.writers, parent.counts[:], child.counts[:], missingWriter))
+	return err
 }
 
 func verifyPoolInline(group, expectedSchema string, payload MemoriaReplayPayload) (*memoriaVerifiedSnapshot, error) {
@@ -407,27 +402,29 @@ func verifyPoolSnapshotBytes(version, expectedGroup, expectedSchema string, snap
 	if err := memoriaStrictDecode(snapRaw, &wire, false, map[string]bool{"previous": true}); err != nil {
 		return nil, fmt.Errorf("memoria: invalid snapshot JSON: %w", err)
 	}
-	if wire.Schema == nil || *wire.Schema != expectedSchema {
-		gotSchema := ""
-		if wire.Schema != nil {
-			gotSchema = *wire.Schema
-		}
-		return nil, fmt.Errorf("memoria: schema mismatch: got %q want %q", gotSchema, expectedSchema)
+	var schemaVal, groupVal, prevVal, regVal string
+	var schemaTooLong, groupTooLong, prevTooLong, regTooLong bool
+	if wire.Schema != nil {
+		schemaVal, _, schemaTooLong = boundedPolicyArg(*wire.Schema, 128)
 	}
-	if wire.Group == nil || !isValidMemoriaToken(*wire.Group) {
-		return nil, errors.New("memoria: invalid or missing snapshot group")
+	if wire.Group != nil {
+		groupVal, _, groupTooLong = boundedPolicyArg(*wire.Group, 64)
 	}
-	if expectedGroup != "" && *wire.Group != expectedGroup {
-		return nil, fmt.Errorf("memoria: group mismatch: got %q want %q", *wire.Group, expectedGroup)
+	if wire.Previous != nil {
+		prevVal, _, prevTooLong = boundedPolicyArg(*wire.Previous, 64)
 	}
-	if wire.Previous != nil && !isLowerHex64(*wire.Previous) {
-		return nil, fmt.Errorf("memoria: invalid previous version digest %q", *wire.Previous)
+	if wire.Registry != nil {
+		regVal, _, regTooLong = boundedPolicyArg(*wire.Registry, 64)
 	}
-	if wire.Writers == nil {
-		return nil, errors.New("memoria: missing writers count")
-	}
-	if wire.Registry == nil || !isLowerHex64(*wire.Registry) {
-		return nil, errors.New("memoria: invalid or missing registry sha256 digest")
+	expSchemaArg, _, expSchemaTooLong := boundedPolicyArg(expectedSchema, 128)
+	expGroupArg, _, expGroupTooLong := boundedPolicyArg(expectedGroup, 64)
+	if err := unwrapPolicyBool(policy.TryValidatePoolSnapshotMeta(
+		wire.Schema != nil, schemaVal, schemaTooLong, expSchemaArg, expSchemaTooLong,
+		wire.Group != nil, groupVal, groupTooLong, expectedGroup != "", expGroupArg, expGroupTooLong,
+		wire.Previous != nil, prevVal, prevTooLong, wire.Writers != nil,
+		wire.Registry != nil, regVal, regTooLong,
+	)); err != nil {
+		return nil, err
 	}
 	bank := NewMemoriaCollectiveBank()
 	if err := bank.Apply(wire.Counts, *wire.Writers); err != nil {
@@ -507,66 +504,40 @@ func executeScorePrecision(ctx context.Context, client exthelper.SidecarClient, 
 		return nil, mcpCalls, fmt.Errorf("memoria: score_precision requires 3 counts [a,b,c], got %d", len(countsSlice))
 	}
 	counts := [3]int64{countsSlice[0], countsSlice[1], countsSlice[2]}
-	for i, c := range counts {
-		if c < 0 || c > MemoriaMaxCellCount {
-			return nil, mcpCalls, fmt.Errorf("memoria: count[%d]=%d out of range 0..%d", i, c, MemoriaMaxCellCount)
-		}
-	}
-	total := counts[0] + counts[1] + counts[2]
-	if total > MemoriaMaxCellCount {
-		return nil, mcpCalls, fmt.Errorf("memoria: total counts %d exceeds max %d", total, MemoriaMaxCellCount)
-	}
-	if requestedDigits != nil && (*requestedDigits < 0 || *requestedDigits > 5) {
-		return nil, mcpCalls, fmt.Errorf("memoria: requested_digits %d must be in 0..5", *requestedDigits)
-	}
-	if history != "" {
-		if _, _, err := MemoriaParseHistoryContext(history); err != nil {
-			return nil, mcpCalls, err
-		}
-	}
-
-	autoPlaces := MemoriaPrecisionPlaces(counts[0], counts[1], counts[2])
-	places := autoPlaces
+	var reqDigits int64
 	if requestedDigits != nil {
-		places = *requestedDigits
+		reqDigits = int64(*requestedDigits)
 	}
-	if claimedDigits != nil && *claimedDigits != places {
-		return nil, mcpCalls, fmt.Errorf("memoria: artifact requested_digits claim %d mismatches verified places %d", *claimedDigits, places)
+	var claimDigits int64
+	if claimedDigits != nil {
+		claimDigits = int64(*claimedDigits)
 	}
-
-	res := &MemoriaPrecisionResult{Counts: counts, Total: total, AutoPlaces: autoPlaces, Places: places}
-	if total <= 0 || places < 0 {
-		res.Places, res.Abstain = -1, true
-		return res, mcpCalls, nil
+	histArg, histTooLong := safeHistoryArg(history)
+	evalRes, eerr := precision.TryScorePrecisionEval(
+		counts[0], counts[1], counts[2],
+		requestedDigits != nil, reqDigits,
+		claimedDigits != nil, claimDigits,
+		history != "", histArg, histTooLong,
+	)
+	if eerr != nil {
+		return nil, mcpCalls, eerr
 	}
-	var rates [3]int64
-	var pcts [3]string
-	for i, c := range counts {
-		q, err := MemoriaPrecisionRate(c, total, places)
-		if err != nil {
-			return nil, mcpCalls, err
-		}
-		rates[i], pcts[i] = q, memoriaFormatScaledRate(q, places)
+	if !evalRes.Ok {
+		return nil, mcpCalls, errors.New(evalRes.Err)
 	}
-	res.Rates, res.Percentages = rates, pcts
-	switch {
-	case rates[0] > rates[1] && rates[0] > rates[2]:
-		res.Unique, res.Leader = true, "A"
-	case rates[1] > rates[0] && rates[1] > rates[2]:
-		res.Unique, res.Leader = true, "B"
-	case rates[2] > rates[0] && rates[2] > rates[1]:
-		res.Unique, res.Leader = true, "C"
-	default:
-		res.Abstain = true
-		return res, mcpCalls, nil
+	ev := evalRes.Val
+	res := &MemoriaPrecisionResult{
+		Counts:     counts,
+		Total:      ev.Total,
+		AutoPlaces: int(ev.AutoPlaces),
+		Places:     int(ev.Places),
+		Abstain:    ev.Abstain,
+		Unique:     ev.Unique,
+		Leader:     ev.Leader,
+		Prompt:     ev.Prompt,
 	}
-	if history != "" {
-		prompt, err := MemoriaFormatPrompt(history, counts, places)
-		if err != nil {
-			return nil, mcpCalls, err
-		}
-		res.Prompt = prompt
-	}
+	copy(res.Rates[:], ev.Rates)
+	copy(res.Percentages[:], ev.Percentages)
 	return res, mcpCalls, nil
 }
 
@@ -580,37 +551,30 @@ func executeEvaluateHandoff(ctx context.Context, client exthelper.SidecarClient,
 		return nil, mcpCalls, err
 	}
 
-	defaultTemp := MemoriaFrozenStudentTemp
+	var rawTemp float64
+	tempFinite := true
 	if payload.Temperature != nil {
-		defaultTemp = *payload.Temperature
+		rawTemp = *payload.Temperature
+		tempFinite = !math.IsNaN(rawTemp) && !math.IsInf(rawTemp, 0)
+		if !tempFinite {
+			rawTemp = 0
+		}
 	}
-	if math.IsNaN(defaultTemp) || math.IsInf(defaultTemp, 0) || defaultTemp <= 0 {
-		return nil, mcpCalls, fmt.Errorf("memoria: expected positive finite temperature, got %v", defaultTemp)
-	}
-
 	hasSingle := payload.Room != nil || strings.TrimSpace(payload.History) != "" || len(payload.Logits) > 0
 	hasBatch := len(payload.Queries) > 0
-	if hasSingle && hasBatch {
-		return nil, mcpCalls, errors.New("memoria: specify either single handoff query or queries batch, not both")
-	}
-	if !hasSingle && !hasBatch {
-		return nil, mcpCalls, errors.New("memoria: evaluate_handoff requires room/history/logits or queries")
+	defaultTemp, berr := unwrapPolicy(policy.TryValidateHandoffBatch(payload.Temperature != nil, rawTemp, tempFinite, hasSingle, payload.Room != nil, hasBatch, int64(len(payload.Queries))))
+	if berr != nil {
+		return nil, mcpCalls, berr
 	}
 
 	var queries []MemoriaHandoffQuery
 	if hasSingle {
-		if payload.Room == nil {
-			return nil, mcpCalls, errors.New("memoria: room is required for single handoff query")
-		}
 		queries = []MemoriaHandoffQuery{{
 			Room: *payload.Room, ExpectedRoom: payload.ExpectedRoom, Cell: payload.Cell,
 			History: payload.History, Logits: payload.Logits, Temperature: payload.Temperature,
 			ClaimedPrediction: payload.ClaimedPrediction, ClaimedProbabilities: payload.ClaimedProbabilities, Answer: payload.Answer,
 		}}
 	} else {
-		if len(payload.Queries) > memoriaMaxBatchQueries {
-			return nil, mcpCalls, fmt.Errorf("memoria: queries batch size %d exceeds max %d", len(payload.Queries), memoriaMaxBatchQueries)
-		}
 		queries = payload.Queries
 	}
 
@@ -662,38 +626,23 @@ func executeEvaluateHandoff(ctx context.Context, client exthelper.SidecarClient,
 }
 
 func evaluateOneHandoffQuery(bank *MemoriaVoteBank, q MemoriaHandoffQuery, defaultTemp float64) (MemoriaHandoffQueryResult, error) {
-	if q.Room < 0 || q.Room >= MemoriaVoteRooms {
-		return MemoriaHandoffQueryResult{}, fmt.Errorf("invalid room %d (want 0..%d)", q.Room, MemoriaVoteRooms-1)
-	}
+	var expRoom int64
 	if q.ExpectedRoom != nil {
-		if *q.ExpectedRoom < 0 || *q.ExpectedRoom >= MemoriaVoteRooms {
-			return MemoriaHandoffQueryResult{}, fmt.Errorf("invalid expected_room %d", *q.ExpectedRoom)
-		}
-		if q.Room != *q.ExpectedRoom {
-			if q.Room == (*q.ExpectedRoom ^ 1) {
-				return MemoriaHandoffQueryResult{}, fmt.Errorf("swapped room detected: got paired room %d want %d", q.Room, *q.ExpectedRoom)
-			}
-			return MemoriaHandoffQueryResult{}, fmt.Errorf("room mismatch: got %d want %d", q.Room, *q.ExpectedRoom)
-		}
+		expRoom = int64(*q.ExpectedRoom)
+	}
+	if err := unwrapPolicyBool(policy.TryValidateHandoffPre(int64(q.Room), q.ExpectedRoom != nil, expRoom, 0, false, 0, 3)); err != nil {
+		return MemoriaHandoffQueryResult{}, err
 	}
 	cell, err := MemoriaVoteAddress(q.Room, q.History)
 	if err != nil {
 		return MemoriaHandoffQueryResult{}, err
 	}
+	var expCell int64
 	if q.Cell != nil {
-		if *q.Cell < 0 || *q.Cell >= MemoriaVoteCells {
-			return MemoriaHandoffQueryResult{}, fmt.Errorf("invalid cell %d (want 0..%d)", *q.Cell, MemoriaVoteCells-1)
-		}
-		if cell != *q.Cell {
-			wantRoom := *q.Cell / 9
-			if q.Room == (wantRoom^1) && cell%9 == *q.Cell%9 {
-				return MemoriaHandoffQueryResult{}, fmt.Errorf("swapped room detected: room %d (cell %d) mismatches paired room %d (cell %d)", q.Room, cell, wantRoom, *q.Cell)
-			}
-			return MemoriaHandoffQueryResult{}, fmt.Errorf("room/cell mismatch: address(room=%d, history=%q)=%d != cell=%d", q.Room, q.History, cell, *q.Cell)
-		}
+		expCell = int64(*q.Cell)
 	}
-	if len(q.Logits) != 3 {
-		return MemoriaHandoffQueryResult{}, fmt.Errorf("expected 3 logits [A,B,C], got %d", len(q.Logits))
+	if err := unwrapPolicyBool(policy.TryValidateHandoffPre(int64(q.Room), false, 0, int64(cell), q.Cell != nil, expCell, int64(len(q.Logits)))); err != nil {
+		return MemoriaHandoffQueryResult{}, err
 	}
 	logits := [3]float64{q.Logits[0], q.Logits[1], q.Logits[2]}
 	temp := defaultTemp
@@ -721,44 +670,48 @@ func evaluateOneHandoffQuery(bank *MemoriaVoteBank, q MemoriaHandoffQuery, defau
 		return MemoriaHandoffQueryResult{}, err
 	}
 
-	if cp := strings.TrimSpace(q.ClaimedPrediction); cp != "" {
-		if cp != "A" && cp != "B" && cp != "C" {
-			return MemoriaHandoffQueryResult{}, fmt.Errorf("invalid claimed_prediction %q (want A, B, or C)", cp)
-		}
-		if cp != read.Prediction {
-			if cp == swappedRead.Prediction {
-				return MemoriaHandoffQueryResult{}, fmt.Errorf("swapped room detected: claimed_prediction %q mismatches room %d prediction %q (matches paired room %d)", cp, q.Room, read.Prediction, swappedRoom)
-			}
-			return MemoriaHandoffQueryResult{}, fmt.Errorf("claimed_prediction %q mismatches replayed prediction %q", cp, read.Prediction)
-		}
-	}
-	if len(q.ClaimedProbabilities) > 0 {
-		if len(q.ClaimedProbabilities) != 3 {
-			return MemoriaHandoffQueryResult{}, fmt.Errorf("claimed_probabilities must have 3 elements, got %d", len(q.ClaimedProbabilities))
-		}
-		for i, p := range q.ClaimedProbabilities {
+	cp := strings.TrimSpace(q.ClaimedPrediction)
+	cpArg, cpEmpty, cpTooLong := boundedPolicyArg(cp, 32)
+	hasClaimedProbs := len(q.ClaimedProbabilities) > 0
+	claimedFinite := true
+	var safeClaimedProbs []float64
+	if hasClaimedProbs && len(q.ClaimedProbabilities) == 3 {
+		for _, p := range q.ClaimedProbabilities {
 			if math.IsNaN(p) || math.IsInf(p, 0) {
-				return MemoriaHandoffQueryResult{}, fmt.Errorf("non-finite claimed_probabilities[%d]", i)
+				claimedFinite = false
+				break
 			}
 		}
-		if !memoriaProbsNear(q.ClaimedProbabilities, read.Probabilities, memoriaProbTolerance) {
-			if memoriaProbsNear(q.ClaimedProbabilities, swappedRead.Probabilities, memoriaProbTolerance) {
-				return MemoriaHandoffQueryResult{}, fmt.Errorf("swapped room detected: claimed_probabilities match paired room %d instead of room %d", swappedRoom, q.Room)
-			}
-			return MemoriaHandoffQueryResult{}, fmt.Errorf("claimed_probabilities %v mismatch replayed posterior %v", q.ClaimedProbabilities, read.Probabilities)
+		if claimedFinite {
+			safeClaimedProbs = q.ClaimedProbabilities
 		}
 	}
-
+	var ansVal int64
+	if q.Answer != nil {
+		ansVal = int64(*q.Answer)
+	}
+	postRes, poErr := policy.TryValidateHandoffPost(
+		read.Prediction, swappedRead.Prediction, teacherRead.Prediction,
+		int64(read.Pick), int64(swappedRead.Pick),
+		read.Probabilities[:], swappedRead.Probabilities[:],
+		!cpEmpty, cpArg, cpTooLong,
+		hasClaimedProbs, int64(len(q.ClaimedProbabilities)), safeClaimedProbs, claimedFinite, memoriaProbTolerance,
+		q.Answer != nil, ansVal,
+	)
+	if poErr != nil {
+		return MemoriaHandoffQueryResult{}, poErr
+	}
+	if !postRes.Ok {
+		return MemoriaHandoffQueryResult{}, errors.New(postRes.Err)
+	}
+	po := postRes.Val
 	res := MemoriaHandoffQueryResult{
 		Read: read, SwappedRoom: swappedRoom, SwappedPrediction: swappedRead.Prediction, SwappedProbs: swappedRead.Probabilities,
-		DiffersFromSwapped: read.Prediction != swappedRead.Prediction, TeacherPrediction: teacherRead.Prediction,
-		DiffersFromTeacher: read.Prediction != teacherRead.Prediction, BarePrediction: bareRead.Prediction,
+		DiffersFromSwapped: po.DiffersFromSwapped, TeacherPrediction: teacherRead.Prediction,
+		DiffersFromTeacher: po.DiffersFromTeacher, BarePrediction: bareRead.Prediction,
 	}
-	if q.Answer != nil {
-		if !MemoriaSymbolValid(*q.Answer) {
-			return MemoriaHandoffQueryResult{}, fmt.Errorf("invalid answer symbol %d (want 0..2)", *q.Answer)
-		}
-		ok, swOK := read.Pick == *q.Answer, swappedRead.Pick == *q.Answer
+	if po.HasAnswer {
+		ok, swOK := po.Correct, po.SwappedCorrect
 		res.Correct, res.SwappedCorrect = &ok, &swOK
 		if pAns := read.Probabilities[*q.Answer]; pAns > 0 {
 			loss := -math.Log(pAns)
@@ -769,38 +722,31 @@ func evaluateOneHandoffQuery(bank *MemoriaVoteBank, q MemoriaHandoffQuery, defau
 }
 
 func memoriaProbsNear(got []float64, want [3]float64, tol float64) bool {
-	if len(got) != 3 {
+	if len(got) != 3 || math.IsNaN(tol) || math.IsInf(tol, 0) {
 		return false
 	}
 	for i := 0; i < 3; i++ {
-		if math.Abs(got[i]-want[i]) > tol {
+		if math.IsNaN(got[i]) || math.IsInf(got[i], 0) || math.IsNaN(want[i]) || math.IsInf(want[i], 0) {
 			return false
 		}
 	}
-	return true
+	ok, err := policy.TryProbsNear(got, want[:], tol)
+	return err == nil && ok
 }
 
 func loadVoteSnapshotBytes(ctx context.Context, client exthelper.SidecarClient, swarmID, taskName, wsRoot string, payload MemoriaReplayPayload) ([]byte, int, error) {
 	hasRaw := len(bytes.TrimSpace(payload.VoteSnapshot)) > 0
 	hasB64 := strings.TrimSpace(payload.VoteSnapshotBase64) != ""
 	hasPath := strings.TrimSpace(payload.VoteSnapshotPath) != ""
-	sources := 0
-	if hasRaw {
-		sources++
+	baseDir := firstNonEmpty(payload.PoolRoot, wsRoot)
+	src, err := unwrapPolicy(policy.TrySelectVoteSource(hasRaw, hasB64, hasPath, baseDir != "", client != nil && taskName != ""))
+	if err != nil {
+		return nil, 0, err
 	}
-	if hasB64 {
-		sources++
-	}
-	if hasPath {
-		sources++
-	}
-	if sources > 1 {
-		return nil, 0, errors.New("memoria: specify only one of vote_snapshot, vote_snapshot_base64, or vote_snapshot_path")
-	}
-	if hasRaw {
+	switch src {
+	case "raw":
 		return bytes.Clone(payload.VoteSnapshot), 0, nil
-	}
-	if hasB64 {
+	case "base64":
 		dec, err := base64.StdEncoding.DecodeString(strings.TrimSpace(payload.VoteSnapshotBase64))
 		if err != nil {
 			return nil, 0, fmt.Errorf("memoria: invalid vote_snapshot_base64: %w", err)
@@ -809,12 +755,7 @@ func loadVoteSnapshotBytes(ctx context.Context, client exthelper.SidecarClient, 
 			return nil, 0, errors.New("memoria: empty vote_snapshot_base64")
 		}
 		return dec, 0, nil
-	}
-	if hasPath {
-		baseDir := firstNonEmpty(payload.PoolRoot, wsRoot)
-		if baseDir == "" {
-			return nil, 0, errors.New("memoria: vote_snapshot_path requires pool_root or workspace_root containment")
-		}
+	case "path":
 		root, err := openSafePoolRoot(wsRoot, baseDir)
 		if err != nil {
 			return nil, 0, err
@@ -822,11 +763,9 @@ func loadVoteSnapshotBytes(ctx context.Context, client exthelper.SidecarClient, 
 		defer root.Close()
 		raw, err := readBoundedRegularFile(root, strings.TrimSpace(payload.VoteSnapshotPath), memoriaMaxPoolFileBytes)
 		return raw, 0, err
-	}
-	if client != nil && taskName != "" {
+	default:
 		return readVerifiedMCPArtifact(ctx, client, swarmID, taskName, firstNonEmpty(payload.Slot, MemoriaOutputSlot))
 	}
-	return nil, 0, errors.New("memoria: missing vote snapshot")
 }
 
 func openSafePoolRoot(wsRoot, poolRoot string) (*os.Root, error) {

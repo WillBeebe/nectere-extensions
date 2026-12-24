@@ -11,9 +11,34 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
+	"github.com/WillBeebe/nectere-extensions/cmd/nectere-memoria-replay/engine/internal/memreplayw5/policy"
 	"github.com/WillBeebe/nectere/v2/exthelper"
 )
+
+func reviewPrereqsMet(submitReview bool, client exthelper.SidecarClient, taskName, reportHash string) (bool, error) {
+	if submitReview && (client == nil || taskName == "" || reportHash == "") {
+		return submitReview, errors.New("memoria-vote-replay: sidecar client, task_name, and expected_report_hash are required to submit nex_witness_review")
+	}
+	return submitReview, nil
+}
+
+func safePolicyText(s string, maxBytes int) (string, bool) {
+	if !utf8.ValidString(s) {
+		s = strings.ToValidUTF8(s, "\uFFFD")
+	}
+	empty := strings.TrimSpace(s) == ""
+	if len(s) <= maxBytes {
+		return s, empty
+	}
+	// Trim cleanly on UTF-8 rune boundaries so F5 Utf8 bounds never trap.
+	b := []byte(s)[:maxBytes]
+	for len(b) > 0 && !utf8.Valid(b) {
+		b = b[:len(b)-1]
+	}
+	return string(b), empty
+}
 
 // MemoriaCheckSpec mirrors Nectere's managed executable witness check wire schema.
 type MemoriaCheckSpec struct {
@@ -235,7 +260,11 @@ func (e *MemoriaReplayEngine) HandleTurn(ctx context.Context, client exthelper.S
 		}
 	}
 	if len(rawPayload) == 0 {
-		return exthelper.TurnResponse{Action: "fail_closed", Summary: "memoria-vote-replay payload is required"}, errors.New("memoria-vote-replay: payload is required (fail closed)")
+		dec, derr := policy.TryRouteTurnAction(true, "", true, false, false)
+		if derr != nil {
+			return exthelper.TurnResponse{Action: "fail_closed", Summary: "memoria-vote-replay payload is required"}, derr
+		}
+		return exthelper.TurnResponse{Action: dec.ResponseAction, Summary: dec.Summary}, errors.New(dec.ErrMsg)
 	}
 	var payload MemoriaReplayPayload
 	if err := memoriaDecodeEnvelope(rawPayload, &payload); err != nil {
@@ -247,18 +276,14 @@ func (e *MemoriaReplayEngine) HandleTurn(ctx context.Context, client exthelper.S
 	wsRoot := firstNonEmpty(req.WorkspaceRoot, auth.WorkspaceRoot)
 	reportHash := strings.TrimSpace(payload.ExpectedReportHash)
 	action := strings.ToLower(strings.TrimSpace(payload.Action))
-
-	if action != "" && len(payload.Checks) > 0 {
-		return exthelper.TurnResponse{Action: "fail_closed", Summary: "cannot combine action and checks"}, errors.New("memoria-vote-replay: cannot combine action and checks in one turn")
+	actionArg, actionEmpty, actionTooLong := boundedPolicyArg(action, 32)
+	routeDec, rerr := policy.TryRouteTurnAction(false, actionArg, actionEmpty, actionTooLong, len(payload.Checks) > 0)
+	if rerr != nil {
+		return exthelper.TurnResponse{Action: "error", Summary: "turn routing error"}, rerr
 	}
-	if action == "" && len(payload.Checks) == 0 {
-		return exthelper.TurnResponse{Action: "fail_closed", Summary: "action or checks is required"}, errors.New("memoria-vote-replay: action or checks is required (fail closed)")
-	}
-	if action == "" {
+	switch routeDec.Route {
+	case "artifact_checks":
 		return e.handleArtifactChecks(ctx, client, swarmID, taskName, reportHash, payload, req.Park)
-	}
-
-	switch action {
 	case "verify_pool":
 		return e.handleVerifyPool(ctx, client, swarmID, taskName, wsRoot, reportHash, payload, req.Park)
 	case "score_precision":
@@ -266,88 +291,100 @@ func (e *MemoriaReplayEngine) HandleTurn(ctx context.Context, client exthelper.S
 	case "evaluate_handoff":
 		return e.handleEvaluateHandoff(ctx, client, swarmID, taskName, wsRoot, reportHash, payload, req.Park)
 	default:
-		return exthelper.TurnResponse{Action: "error", Summary: "unsupported memoria-vote-replay action"}, fmt.Errorf("memoria-vote-replay: unsupported action %q", payload.Action)
+		return exthelper.TurnResponse{Action: routeDec.ResponseAction, Summary: routeDec.Summary}, errors.New(routeDec.ErrMsg)
 	}
+}
+
+func (e *MemoriaReplayEngine) runActionTurn(ctx context.Context, client exthelper.SidecarClient, swarmID, taskName, reportHash, action string, payload MemoriaReplayPayload, reqPark bool, exec func(*MemoriaReplayResult) (int, error)) (exthelper.TurnResponse, error) {
+	submitReview, reqErr := reviewPrereqsMet(derefOr(payload.SubmitReview, client != nil && taskName != ""), client, taskName, reportHash)
+	if reqErr != nil {
+		return exthelper.TurnResponse{Action: "error", Summary: "sidecar client, task_name, and expected_report_hash required for nex_witness_review"}, reqErr
+	}
+	out := MemoriaReplayResult{Action: action, MethodDomain: MemoriaMethodDomain, SwarmID: swarmID, TaskName: taskName}
+	mcpCalls, verifyErr := exec(&out)
+	return finishMemoriaTurn(ctx, client, swarmID, taskName, reportHash, action, out, verifyErr, mcpCalls, submitReview, derefOr(payload.Park, reqPark), payload.ChallengeNote)
 }
 
 func (e *MemoriaReplayEngine) handleVerifyPool(ctx context.Context, client exthelper.SidecarClient, swarmID, taskName, wsRoot, reportHash string, payload MemoriaReplayPayload, reqPark bool) (exthelper.TurnResponse, error) {
-	submitReview := derefOr(payload.SubmitReview, client != nil && taskName != "")
-	if submitReview && (client == nil || taskName == "" || reportHash == "") {
-		return exthelper.TurnResponse{Action: "error", Summary: "sidecar client, task_name, and expected_report_hash required for nex_witness_review"}, errors.New("memoria-vote-replay: sidecar client, task_name, and expected_report_hash are required to submit nex_witness_review")
-	}
-	out := MemoriaReplayResult{Action: "verify_pool", MethodDomain: MemoriaMethodDomain, SwarmID: swarmID, TaskName: taskName}
-	poolRes, mcpCalls, verifyErr := executeVerifyPool(ctx, client, swarmID, taskName, wsRoot, payload)
-	out.Pool = poolRes
-	return finishMemoriaTurn(ctx, client, swarmID, taskName, reportHash, "verify_pool", out, verifyErr, mcpCalls, submitReview, derefOr(payload.Park, reqPark), payload.ChallengeNote)
+	return e.runActionTurn(ctx, client, swarmID, taskName, reportHash, "verify_pool", payload, reqPark, func(out *MemoriaReplayResult) (int, error) {
+		poolRes, calls, err := executeVerifyPool(ctx, client, swarmID, taskName, wsRoot, payload)
+		out.Pool = poolRes
+		return calls, err
+	})
 }
 
 func (e *MemoriaReplayEngine) handleScorePrecision(ctx context.Context, client exthelper.SidecarClient, swarmID, taskName, reportHash string, payload MemoriaReplayPayload, reqPark bool) (exthelper.TurnResponse, error) {
-	submitReview := derefOr(payload.SubmitReview, client != nil && taskName != "")
-	if submitReview && (client == nil || taskName == "" || reportHash == "") {
-		return exthelper.TurnResponse{Action: "error", Summary: "sidecar client, task_name, and expected_report_hash required for nex_witness_review"}, errors.New("memoria-vote-replay: sidecar client, task_name, and expected_report_hash are required to submit nex_witness_review")
-	}
-	out := MemoriaReplayResult{Action: "score_precision", MethodDomain: MemoriaMethodDomain, SwarmID: swarmID, TaskName: taskName}
-	precRes, mcpCalls, verifyErr := executeScorePrecision(ctx, client, swarmID, taskName, payload)
-	out.Precision = precRes
-	if precRes != nil && precRes.Abstain {
-		out.Abstain = true
-		if verifyErr == nil && !payload.AllowAbstain {
-			verifyErr = errors.New("memoria: precision tie — abstain (no unique leader within 0..5 decimal places)")
+	return e.runActionTurn(ctx, client, swarmID, taskName, reportHash, "score_precision", payload, reqPark, func(out *MemoriaReplayResult) (int, error) {
+		precRes, calls, err := executeScorePrecision(ctx, client, swarmID, taskName, payload)
+		out.Precision = precRes
+		if precRes != nil && precRes.Abstain {
+			out.Abstain = true
+			if err == nil && !payload.AllowAbstain {
+				err = errors.New("memoria: precision tie — abstain (no unique leader within 0..5 decimal places)")
+			}
 		}
-	}
-	return finishMemoriaTurn(ctx, client, swarmID, taskName, reportHash, "score_precision", out, verifyErr, mcpCalls, submitReview, derefOr(payload.Park, reqPark), payload.ChallengeNote)
+		return calls, err
+	})
 }
 
 func (e *MemoriaReplayEngine) handleEvaluateHandoff(ctx context.Context, client exthelper.SidecarClient, swarmID, taskName, wsRoot, reportHash string, payload MemoriaReplayPayload, reqPark bool) (exthelper.TurnResponse, error) {
-	submitReview := derefOr(payload.SubmitReview, client != nil && taskName != "")
-	if submitReview && (client == nil || taskName == "" || reportHash == "") {
-		return exthelper.TurnResponse{Action: "error", Summary: "sidecar client, task_name, and expected_report_hash required for nex_witness_review"}, errors.New("memoria-vote-replay: sidecar client, task_name, and expected_report_hash are required to submit nex_witness_review")
-	}
-	out := MemoriaReplayResult{Action: "evaluate_handoff", MethodDomain: MemoriaMethodDomain, SwarmID: swarmID, TaskName: taskName}
-	handoffRes, mcpCalls, verifyErr := executeEvaluateHandoff(ctx, client, swarmID, taskName, wsRoot, payload)
-	out.Handoff = handoffRes
-	return finishMemoriaTurn(ctx, client, swarmID, taskName, reportHash, "evaluate_handoff", out, verifyErr, mcpCalls, submitReview, derefOr(payload.Park, reqPark), payload.ChallengeNote)
+	return e.runActionTurn(ctx, client, swarmID, taskName, reportHash, "evaluate_handoff", payload, reqPark, func(out *MemoriaReplayResult) (int, error) {
+		handoffRes, calls, err := executeEvaluateHandoff(ctx, client, swarmID, taskName, wsRoot, payload)
+		out.Handoff = handoffRes
+		return calls, err
+	})
 }
 
 func finishMemoriaTurn(ctx context.Context, client exthelper.SidecarClient, swarmID, taskName, reportHash, action string, out MemoriaReplayResult, verifyErr error, mcpCalls int, submitReview, park bool, note string) (exthelper.TurnResponse, error) {
+	actionArg, _ := safePolicyText(action, 32)
+	taskArg, taskEmpty := safePolicyText(taskName, 64)
+	var rawErr string
 	if verifyErr != nil {
-		out.Passed, out.Dissent, out.Error = false, true, verifyErr.Error()
-	} else {
-		out.Passed, out.Dissent = true, false
+		rawErr = verifyErr.Error()
+		out.Error = rawErr
 	}
-	out.Assessment = formatMemoriaAssessment(action, taskName, out, note)
+	errArg, _ := safePolicyText(rawErr, 4000)
+	detailArg, _ := safePolicyText(memoriaOKSummaryDetail(out), 4000)
+	noteArg, noteEmpty := safePolicyText(strings.TrimSpace(note), 4000)
+	prep, perr := policy.TryBuildTurnVerdictPrep(actionArg, taskArg, taskEmpty, verifyErr != nil, errArg, detailArg, noteArg, noteEmpty, submitReview, client != nil, reportHash != "")
+	if perr != nil {
+		return exthelper.TurnResponse{Action: "error", Summary: "verdict prep error", Data: out, MCPCalls: mcpCalls}, perr
+	}
+	out.Passed, out.Dissent, out.Assessment = prep.Passed, prep.Dissent, prep.Assessment
 
+	if submitReview && ctx.Err() != nil {
+		meta, _ := policy.TryClassifyTurnResponse(true, true, false, verifyErr != nil, out.Abstain, actionArg)
+		return exthelper.TurnResponse{Action: meta.ResponseAction, Summary: "context cancelled before nex_witness_review", Data: out, MCPCalls: mcpCalls}, ctx.Err()
+	}
+	var rpcErr error
 	if submitReview {
-		if err := ctx.Err(); err != nil {
-			return exthelper.TurnResponse{Action: "review_failed", Summary: "context cancelled before nex_witness_review", Data: out, MCPCalls: mcpCalls}, err
-		}
-		if err := postWitnessReview(ctx, client, swarmID, taskName, out.Dissent, out.Assessment, park, reportHash); err != nil {
-			return exthelper.TurnResponse{Action: "review_failed", Summary: "memoria verification ran but nex_witness_review failed", Data: out, MCPCalls: mcpCalls + 1}, err
-		}
+		rpcErr = postWitnessReview(ctx, client, swarmID, taskName, out.Dissent, out.Assessment, park, reportHash)
 		mcpCalls++
-		out.ReviewSubmitted = true
-		verdict := "approve"
-		if out.Dissent {
-			verdict = "dissent"
+		if rpcErr == nil {
+			out.ReviewSubmitted = true
 		}
+	}
+	meta, cerr := policy.TryClassifyTurnResponse(submitReview, false, rpcErr != nil, verifyErr != nil, out.Abstain, actionArg)
+	if cerr != nil {
+		return exthelper.TurnResponse{Action: "error", Summary: "turn response classify error", Data: out, MCPCalls: mcpCalls}, cerr
+	}
+	if rpcErr != nil {
+		return exthelper.TurnResponse{Action: meta.ResponseAction, Summary: "memoria verification ran but nex_witness_review failed", Data: out, MCPCalls: mcpCalls}, rpcErr
+	}
+	if submitReview {
 		return exthelper.TurnResponse{
-			Action: verdict, Data: out, MCPCalls: mcpCalls,
-			Summary: fmt.Sprintf("memoria-vote-replay %s on %s (action=%s, review_submitted=true)", verdict, firstNonEmpty(taskName, "<local>"), action),
+			Action: meta.ResponseAction, Data: out, MCPCalls: mcpCalls,
+			Summary: fmt.Sprintf("memoria-vote-replay %s on %s (action=%s, review_submitted=true)", meta.ResponseAction, firstNonEmpty(taskName, "<local>"), action),
 		}, nil
 	}
-
 	if verifyErr != nil {
-		rejectAction := "reject"
-		if out.Abstain {
-			rejectAction = "abstain"
-		}
 		return exthelper.TurnResponse{
-			Action: rejectAction, Data: out, MCPCalls: mcpCalls,
-			Summary: fmt.Sprintf("memoria %s %s: %s", action, rejectAction, verifyErr.Error()),
+			Action: meta.ResponseAction, Data: out, MCPCalls: mcpCalls,
+			Summary: fmt.Sprintf("memoria %s %s: %s", action, meta.ResponseAction, verifyErr.Error()),
 		}, verifyErr
 	}
 	return exthelper.TurnResponse{
-		Action: action, Data: out, MCPCalls: mcpCalls,
+		Action: meta.ResponseAction, Data: out, MCPCalls: mcpCalls,
 		Summary: fmt.Sprintf("memoria %s verified (%s)", action, memoriaOKSummaryDetail(out)),
 	}, nil
 }
@@ -357,9 +394,9 @@ func finishMemoriaTurn(ctx context.Context, client exthelper.SidecarClient, swar
 // (inline or authenticated digest-verified MCP reads) and rejects command,
 // file_exists, json_valid, and ambient filesystem reads fail-closed.
 func (e *MemoriaReplayEngine) handleArtifactChecks(ctx context.Context, client exthelper.SidecarClient, swarmID, taskName, reportHash string, payload MemoriaReplayPayload, reqPark bool) (exthelper.TurnResponse, error) {
-	submitReview := derefOr(payload.SubmitReview, client != nil && taskName != "")
-	if submitReview && (client == nil || taskName == "" || reportHash == "") {
-		return exthelper.TurnResponse{Action: "error", Summary: "sidecar client, task_name, and expected_report_hash required for nex_witness_review"}, errors.New("memoria-vote-replay: sidecar client, task_name, and expected_report_hash are required to submit nex_witness_review")
+	submitReview, reqErr := reviewPrereqsMet(derefOr(payload.SubmitReview, client != nil && taskName != ""), client, taskName, reportHash)
+	if reqErr != nil {
+		return exthelper.TurnResponse{Action: "error", Summary: "sidecar client, task_name, and expected_report_hash required for nex_witness_review"}, reqErr
 	}
 	results := make([]MemoriaCheckResult, 0, len(payload.Checks))
 	passedAllRequired, passedCount, failedCount, mcpCalls := true, 0, 0, 0
@@ -406,27 +443,23 @@ func runMemoriaArtifactCheck(ctx context.Context, client exthelper.SidecarClient
 	defer func() { res.DurationMs = time.Since(start).Milliseconds() }()
 	kind := strings.ToLower(strings.TrimSpace(chk.Kind))
 	res = MemoriaCheckResult{Name: name, Kind: kind, Required: derefOr(chk.Required, true)}
-	if kind != "artifact_check" {
-		res.Detail = fmt.Sprintf("unsupported check kind %q (memoria-vote-replay allows artifact_check only)", chk.Kind)
-		return
-	}
-	if strings.TrimSpace(chk.Path) != "" {
-		res.Detail = "filesystem path reads are not permitted in memoria-vote-replay artifact_check"
-		return
-	}
+	kindArg, _, kindTooLong := boundedPolicyArg(kind, 32)
+	hasPath := strings.TrimSpace(chk.Path) != ""
 	var content string
 	var err error
-	if chk.InlineContent != "" {
-		content = chk.InlineContent
-	} else {
-		var raw []byte
-		raw, mcpCalls, err = readVerifiedMCPArtifact(ctx, client, swarmID, taskName, strings.TrimSpace(chk.Slot))
-		if err == nil {
-			content = string(raw)
+	if !kindTooLong && kindArg == "artifact_check" && !hasPath {
+		if chk.InlineContent != "" {
+			content = chk.InlineContent
+		} else {
+			var raw []byte
+			raw, mcpCalls, err = readVerifiedMCPArtifact(ctx, client, swarmID, taskName, strings.TrimSpace(chk.Slot))
+			if err == nil {
+				content = string(raw)
+			}
 		}
 	}
 	if err == nil {
-		err = evaluateContentAssertions(content, chk)
+		err = evaluateContentAssertions(kindArg, kindTooLong, hasPath, content, chk)
 	}
 	if err != nil {
 		res.Detail = err.Error()
@@ -461,33 +494,40 @@ func readVerifiedMCPArtifact(ctx context.Context, client exthelper.SidecarClient
 	return []byte(content), 1, nil
 }
 
-func evaluateContentAssertions(content string, chk MemoriaCheckSpec) error {
-	if chk.MinBytes > 0 && len(content) < chk.MinBytes {
-		return fmt.Errorf("size %d < min_bytes %d", len(content), chk.MinBytes)
-	}
-	if chk.MaxBytes > 0 && len(content) > chk.MaxBytes {
-		return fmt.Errorf("size %d > max_bytes %d", len(content), chk.MaxBytes)
-	}
-	if chk.MaxLines > 0 {
-		if lines := countLines(content); lines > chk.MaxLines {
-			return fmt.Errorf("lines %d > max_lines %d", lines, chk.MaxLines)
-		}
-	}
-	if wantHash := strings.ToLower(strings.TrimSpace(chk.ExpectedSHA256)); wantHash != "" {
+func evaluateContentAssertions(kindArg string, kindTooLong, hasPath bool, content string, chk MemoriaCheckSpec) error {
+	wantHash := strings.ToLower(strings.TrimSpace(chk.ExpectedSHA256))
+	wantArg, wantEmpty, wantTooLong := boundedPolicyArg(wantHash, 64)
+	var gotSHA string
+	if !wantEmpty {
 		sum := sha256.Sum256([]byte(content))
-		if got := hex.EncodeToString(sum[:]); got != wantHash {
-			return fmt.Errorf("sha256 mismatch: got %s want %s", got, wantHash)
-		}
+		gotSHA = hex.EncodeToString(sum[:])
 	}
+	missingNeedle := false
 	for _, needle := range chk.MustContain {
 		if needle != "" && !strings.Contains(content, needle) {
-			return fmt.Errorf("output missing required substring %q", needle)
+			missingNeedle = true
+			break
 		}
 	}
+	foundBanned := false
 	for _, banned := range chk.MustNotContain {
 		if banned != "" && strings.Contains(content, banned) {
-			return fmt.Errorf("output contains forbidden substring %q", banned)
+			foundBanned = true
+			break
 		}
+	}
+	res, err := policy.TryValidateArtifactCheck(
+		kindArg, kindTooLong, hasPath,
+		int64(len(content)), int64(countLines(content)),
+		int64(chk.MinBytes), int64(chk.MaxBytes), int64(chk.MaxLines),
+		!wantEmpty, wantArg, wantTooLong, gotSHA,
+		missingNeedle, foundBanned,
+	)
+	if err != nil {
+		return err
+	}
+	if !res.Ok {
+		return errors.New(res.Err)
 	}
 	return nil
 }
@@ -514,24 +554,6 @@ func memoriaOKSummaryDetail(out MemoriaReplayResult) string {
 	default:
 		return "ok"
 	}
-}
-
-func formatMemoriaAssessment(action, taskName string, out MemoriaReplayResult, note string) string {
-	var b strings.Builder
-	verdict := "APPROVE"
-	if out.Dissent {
-		verdict = "DISSENT"
-	}
-	fmt.Fprintf(&b, "%s (%s/%s) for %s:", verdict, memoriaAgentName, action, firstNonEmpty(taskName, "target"))
-	if out.Dissent {
-		fmt.Fprintf(&b, " verification failed: %s", out.Error)
-	} else {
-		fmt.Fprintf(&b, " verified (%s).", memoriaOKSummaryDetail(out))
-	}
-	if n := strings.TrimSpace(note); n != "" {
-		b.WriteString(" " + n)
-	}
-	return truncateString(b.String(), 4000)
 }
 
 func formatMemoriaGateAssessment(taskName string, passed, total int, results []MemoriaCheckResult, note string) string {

@@ -1,0 +1,721 @@
+fari 5
+export application policy
+
+profile
+  allow_float64 true
+  float_nan reject
+  float_inf reject
+  float_rounding half_even
+end
+
+export record HandoffPostOut
+  differs_from_swapped: Bool
+  differs_from_teacher: Bool
+  has_answer: Bool
+  correct: Bool
+  swapped_correct: Bool
+end
+
+export record TurnRouteOut
+  route: Utf8<32>
+  response_action: Utf8<32>
+  summary: Utf8<128>
+  err_msg: Utf8<160>
+end
+
+export record TurnVerdictPrepOut
+  passed: Bool
+  dissent: Bool
+  assessment: Utf8<4000>
+  review_prereq_ok: Bool
+end
+
+export record TurnResponseMeta
+  response_action: Utf8<32>
+  is_error: Bool
+end
+
+fn hex_u8(c: UInt8) -> Bool
+  (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8)
+end
+
+fn alnum_lower_u8(c: UInt8) -> Bool
+  (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8)
+end
+
+fn is_hex64(s: Utf8<64>, too_long: Bool) -> Bool
+  if too_long || s.byte_len() != 64u64 then
+    false
+  else
+    let mut i: UInt64 = 0
+    let mut ok = true
+    repeat max_iters 65
+      if i >= 64u64 then
+        break
+      end
+      let c = match s.byte_at(i)
+        Some(v) -> v
+        None -> 0u8
+      end
+      if !hex_u8(c) then
+        ok = false
+        break
+      end
+      i = i + 1
+    end
+    ok
+  end
+end
+
+fn is_token(s: Utf8<64>, empty: Bool, too_long: Bool) -> Bool
+  let n = s.byte_len()
+  if empty || too_long || n == 0u64 || n > 63u64 then
+    false
+  else
+    let mut i: UInt64 = 0
+    let mut ok = true
+    repeat max_iters 64
+      if i >= n then
+        break
+      end
+      let c = match s.byte_at(i)
+        Some(v) -> v
+        None -> 0u8
+      end
+      let alnum = alnum_lower_u8(c)
+      if i == 0u64 && !alnum then
+        ok = false
+        break
+      end
+      if !alnum && c != 95u8 && c != 45u8 then
+        ok = false
+        break
+      end
+      i = i + 1
+    end
+    ok
+  end
+end
+
+fn xor1_room(r: Int64) -> Int64
+  if r % 2 == 0 then
+    r + 1
+  else
+    r - 1
+  end
+end
+
+fn cas_stale_msg(prefix: Utf8<128>, expected: Utf8<64>) -> Utf8<256>
+  let seed: Utf8<256> = prefix
+  let r: Result<Utf8<256>, Utf8<64>> = seed.concat(expected)
+  match r
+    Ok(s) -> s
+    Err(_) -> "memoria: stale CAS version mismatch (overflow)"
+  end
+end
+
+export fn check_cas(is_previous: Bool, actual_present: Bool, actual: Utf8<64>, actual_too_long: Bool, expected_present: Bool, expected_is_null: Bool, expected: Utf8<64>, expected_too_long: Bool) -> Result<Bool, Utf8<256>>
+  if !expected_present then
+    Ok(true)
+  else
+    let tag: Utf8<32> = if is_previous then
+      "CAS previous"
+    else
+      "CAS base"
+    end
+    if expected_is_null || expected == "initial" then
+      if actual_present then
+        if is_previous then
+          Err("memoria: stale CAS previous: expected initial (null), got non-empty version")
+        else
+          Err("memoria: stale CAS base: expected initial (null), got non-empty version")
+        end
+      else
+        Ok(true)
+      end
+    else
+      if expected_too_long || !is_hex64(expected, expected_too_long) then
+        if is_previous then
+          Err("memoria: invalid CAS previous expectation (want null, \"initial\", or 64-hex SHA-256)")
+        else
+          Err("memoria: invalid CAS base expectation (want null, \"initial\", or 64-hex SHA-256)")
+        end
+      else
+        if actual_too_long || !actual_present || actual != expected then
+          if !actual_present then
+            Err(cas_stale_msg(if is_previous then "memoria: stale CAS previous: got initial (null) want " else "memoria: stale CAS base: got initial (null) want " end, expected))
+          else
+            Err(cas_stale_msg(if is_previous then "memoria: stale CAS previous: got mismatch want " else "memoria: stale CAS base: got mismatch want " end, expected))
+          end
+        else
+          let _ = tag
+          Ok(true)
+        end
+      end
+    end
+  end
+end
+
+export fn validate_pool_inputs(exp_ver_empty: Bool, exp_ver_too_long: Bool, exp_ver: Utf8<64>, exp_reg_empty: Bool, exp_reg_too_long: Bool, exp_reg: Utf8<64>, has_fs: Bool, has_inline: Bool, verify_chain: Bool) -> Result<Bool, Utf8<192>>
+  if !exp_ver_empty && (exp_ver_too_long || !is_hex64(exp_ver, exp_ver_too_long)) then
+    Err("memoria: expected_version must be lowercase 64-hex SHA-256")
+  else
+    if !exp_reg_empty && (exp_reg_too_long || !is_hex64(exp_reg, exp_reg_too_long)) then
+      Err("memoria: expected_registry_sha256 must be lowercase 64-hex SHA-256")
+    else
+      if has_fs && has_inline then
+        Err("memoria: specify either pool_root or inline snapshot, not both")
+      else
+        if verify_chain && !has_fs then
+          Err("memoria: verify_chain requires pool_root (ancestor snapshots are not available from inline or artifact sources)")
+        else
+          Ok(true)
+        end
+      end
+    end
+  end
+end
+
+export fn verify_pool_transition(parent_writers: Int64, child_writers: Int64, parent_counts: Seq<Int64, 27>, child_counts: Seq<Int64, 27>, missing_writer: Bool) -> Result<Int64, Utf8<192>>
+  if child_writers <= parent_writers then
+    Err("memoria: non-monotonic writers across pool versions")
+  else
+    if missing_writer then
+      Err("memoria: writer disappeared between parent and child pool versions")
+    else
+      if parent_counts.len() != 27u64 || child_counts.len() != 27u64 then
+        Err("memoria: expected 27 counts on parent and child snapshots")
+      else
+        let mut i: Int64 = 0
+        let mut delta_sum: Int64 = 0
+        let mut decreased = false
+        repeat max_iters 28
+          if i >= 27 then
+            break
+          end
+          let pc = match parent_counts.get(i as UInt64)
+            Some(v) -> v
+            None -> 0
+          end
+          let cc = match child_counts.get(i as UInt64)
+            Some(v) -> v
+            None -> 0
+          end
+          if cc < pc then
+            decreased = true
+            break
+          end
+          delta_sum = delta_sum + (cc - pc)
+          i = i + 1
+        end
+        if decreased then
+          Err("memoria: cell count decreased between pool versions")
+        else
+          let want_delta = (child_writers - parent_writers) * 12
+          if delta_sum != want_delta then
+            Err("memoria: count delta mismatch against writer delta * 12")
+          else
+            Ok(delta_sum)
+          end
+        end
+      end
+    end
+  end
+end
+
+export fn validate_pool_snapshot_meta(schema_present: Bool, schema: Utf8<128>, schema_too_long: Bool, expected_schema: Utf8<128>, exp_schema_too_long: Bool, group_present: Bool, group: Utf8<64>, group_too_long: Bool, has_expected_group: Bool, expected_group: Utf8<64>, exp_group_too_long: Bool, prev_present: Bool, prev: Utf8<64>, prev_too_long: Bool, writers_present: Bool, reg_present: Bool, reg: Utf8<64>, reg_too_long: Bool) -> Result<Bool, Utf8<256>>
+  if !schema_present || schema_too_long || exp_schema_too_long || schema != expected_schema then
+    Err("memoria: schema mismatch")
+  else
+    if !group_present || group_too_long || !is_token(group, false, group_too_long) then
+      Err("memoria: invalid or missing snapshot group")
+    else
+      if has_expected_group && (exp_group_too_long || group != expected_group) then
+        Err("memoria: group mismatch")
+      else
+        if prev_present && (prev_too_long || !is_hex64(prev, prev_too_long)) then
+          Err("memoria: invalid previous version digest")
+        else
+          if !writers_present then
+            Err("memoria: missing writers count")
+          else
+            if !reg_present || reg_too_long || !is_hex64(reg, reg_too_long) then
+              Err("memoria: invalid or missing registry sha256 digest")
+            else
+              Ok(true)
+            end
+          end
+        end
+      end
+    end
+  end
+end
+
+export fn validate_handoff_pre(room: Int64, has_expected_room: Bool, expected_room: Int64, computed_cell: Int64, has_cell: Bool, expected_cell: Int64, logits_len: Int64) -> Result<Bool, Utf8<256>>
+  if room < 0 || room >= 32 then
+    Err("invalid room (want 0..31)")
+  else
+    if has_expected_room && (expected_room < 0 || expected_room >= 32) then
+      Err("invalid expected_room")
+    else
+      if has_expected_room && room != expected_room then
+        if room == xor1_room(expected_room) then
+          Err("swapped room detected: got paired room")
+        else
+          Err("room mismatch")
+        end
+      else
+        if has_cell && (expected_cell < 0 || expected_cell >= 288) then
+          Err("invalid cell (want 0..287)")
+        else
+          if has_cell && computed_cell != expected_cell then
+            let want_room = expected_cell / 9
+            if room == xor1_room(want_room) && (computed_cell % 9) == (expected_cell % 9) then
+              Err("swapped room detected: room and cell belong to paired room")
+            else
+              Err("room/cell mismatch")
+            end
+          else
+            if logits_len != 3 then
+              Err("expected 3 logits [A,B,C]")
+            else
+              Ok(true)
+            end
+          end
+        end
+      end
+    end
+  end
+end
+
+fn f64_abs_diff(a: Float64<reject, reject, half_even>, b: Float64<reject, reject, half_even>) -> Float64<reject, reject, half_even>
+  let d = a - b
+  if d < 0.0 then
+    0.0 - d
+  else
+    d
+  end
+end
+
+fn seq3_f64_get(xs: Seq<Float64<reject, reject, half_even>, 3>, idx: UInt64) -> Float64<reject, reject, half_even>
+  match xs.get(idx)
+    Some(v) -> v
+    None -> 0.0
+  end
+end
+
+export fn probs_near(got: Seq<Float64<reject, reject, half_even>, 3>, want: Seq<Float64<reject, reject, half_even>, 3>, tol: Float64<reject, reject, half_even>) -> Bool
+  if got.len() != 3u64 || want.len() != 3u64 then
+    false
+  else
+    let d0 = f64_abs_diff(seq3_f64_get(got, 0u64), seq3_f64_get(want, 0u64)) <= tol
+    let d1 = f64_abs_diff(seq3_f64_get(got, 1u64), seq3_f64_get(want, 1u64)) <= tol
+    let d2 = f64_abs_diff(seq3_f64_get(got, 2u64), seq3_f64_get(want, 2u64)) <= tol
+    d0 && d1 && d2
+  end
+end
+
+export fn validate_handoff_post(pred: Utf8<32>, swapped_pred: Utf8<32>, teacher_pred: Utf8<32>, pick: Int64, swapped_pick: Int64, read_probs: Seq<Float64<reject, reject, half_even>, 3>, swapped_probs: Seq<Float64<reject, reject, half_even>, 3>, has_claimed_pred: Bool, claimed_pred: Utf8<32>, claimed_pred_too_long: Bool, has_claimed_probs: Bool, claimed_probs_len: Int64, claimed_probs: Seq<Float64<reject, reject, half_even>, 3>, claimed_probs_finite: Bool, tol: Float64<reject, reject, half_even>, has_answer: Bool, answer: Int64) -> Result<HandoffPostOut, Utf8<256>>
+  if has_claimed_pred && (claimed_pred_too_long || (claimed_pred != "A" && claimed_pred != "B" && claimed_pred != "C")) then
+    Err("invalid claimed_prediction (want A, B, or C)")
+  else
+    if has_claimed_pred && claimed_pred != pred then
+      if claimed_pred == swapped_pred then
+        Err("swapped room detected: claimed_prediction matches paired room")
+      else
+        Err("claimed_prediction mismatches replayed prediction")
+      end
+    else
+      if has_claimed_probs && claimed_probs_len != 3 then
+        Err("claimed_probabilities must have 3 elements")
+      else
+        if has_claimed_probs && !claimed_probs_finite then
+          Err("non-finite claimed_probabilities")
+        else
+          if has_claimed_probs && !probs_near(claimed_probs, read_probs, tol) then
+            if probs_near(claimed_probs, swapped_probs, tol) then
+              Err("swapped room detected: claimed_probabilities match paired room")
+            else
+              Err("claimed_probabilities mismatch replayed posterior")
+            end
+          else
+            if has_answer && (answer < 0 || answer >= 3) then
+              Err("invalid answer symbol (want 0..2)")
+            else
+              Ok(HandoffPostOut {
+                differs_from_swapped: pred != swapped_pred,
+                differs_from_teacher: pred != teacher_pred,
+                has_answer: has_answer,
+                correct: has_answer && pick == answer,
+                swapped_correct: has_answer && swapped_pick == answer
+              })
+            end
+          end
+        end
+      end
+    end
+  end
+end
+
+export fn route_turn_action(payload_empty: Bool, action_lower: Utf8<32>, action_empty: Bool, action_too_long: Bool, has_checks: Bool) -> TurnRouteOut
+  if payload_empty then
+    TurnRouteOut {
+      route: "error",
+      response_action: "fail_closed",
+      summary: "memoria-vote-replay payload is required",
+      err_msg: "memoria-vote-replay: payload is required (fail closed)"
+    }
+  else
+    if !action_empty && has_checks then
+      TurnRouteOut {
+        route: "error",
+        response_action: "fail_closed",
+        summary: "cannot combine action and checks",
+        err_msg: "memoria-vote-replay: cannot combine action and checks in one turn"
+      }
+    else
+      if action_empty && !has_checks then
+        TurnRouteOut {
+          route: "error",
+          response_action: "fail_closed",
+          summary: "action or checks is required",
+          err_msg: "memoria-vote-replay: action or checks is required (fail closed)"
+        }
+      else
+        if action_empty then
+          TurnRouteOut {
+            route: "artifact_checks",
+            response_action: "",
+            summary: "",
+            err_msg: ""
+          }
+        else
+          if !action_too_long && (action_lower == "verify_pool" || action_lower == "score_precision" || action_lower == "evaluate_handoff") then
+            TurnRouteOut {
+              route: action_lower,
+              response_action: "",
+              summary: "",
+              err_msg: ""
+            }
+          else
+            TurnRouteOut {
+              route: "error",
+              response_action: "error",
+              summary: "unsupported memoria-vote-replay action",
+              err_msg: "memoria-vote-replay: unsupported action"
+            }
+          end
+        end
+      end
+    end
+  end
+end
+
+export fn validate_artifact_check(kind_lower: Utf8<32>, kind_too_long: Bool, has_path: Bool, content_len: Int64, content_lines: Int64, min_bytes: Int64, max_bytes: Int64, max_lines: Int64, has_want_sha: Bool, want_sha: Utf8<64>, want_sha_too_long: Bool, got_sha: Utf8<64>, missing_needle: Bool, found_banned: Bool) -> Result<Bool, Utf8<192>>
+  if kind_too_long || kind_lower != "artifact_check" then
+    Err("unsupported check kind (memoria-vote-replay allows artifact_check only)")
+  else
+    if has_path then
+      Err("filesystem path reads are not permitted in memoria-vote-replay artifact_check")
+    else
+      if min_bytes > 0 && content_len < min_bytes then
+        Err("size < min_bytes")
+      else
+        if max_bytes > 0 && content_len > max_bytes then
+          Err("size > max_bytes")
+        else
+          if max_lines > 0 && content_lines > max_lines then
+            Err("lines > max_lines")
+          else
+            if has_want_sha && (want_sha_too_long || !is_hex64(want_sha, want_sha_too_long) || got_sha != want_sha) then
+              Err("sha256 mismatch")
+            else
+              if missing_needle then
+                Err("output missing required substring")
+              else
+                if found_banned then
+                  Err("output contains forbidden substring")
+                else
+                  Ok(true)
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+end
+
+fn str4k_cat(dst: Utf8<4000>, tail: Utf8<4000>) -> Result<Utf8<4000>, Utf8<64>>
+  dst.concat(tail)
+end
+
+export fn build_turn_verdict_prep(action: Utf8<32>, task_name: Utf8<64>, task_empty: Bool, verify_failed: Bool, verify_err: Utf8<4000>, ok_detail: Utf8<4000>, note: Utf8<4000>, note_empty: Bool, submit_review: Bool, client_present: Bool, report_hash_present: Bool) -> TurnVerdictPrepOut
+  let passed = !verify_failed
+  let dissent = verify_failed
+  let verdict_word: Utf8<16> = if dissent then
+    "DISSENT"
+  else
+    "APPROVE"
+  end
+  let target_name: Utf8<64> = if task_empty then
+    "target"
+  else
+    task_name
+  end
+  let mut msg: Utf8<4000> = verdict_word
+  let parts: Seq<Utf8<4000>, 8> = if dissent then
+    [" (memoria-vote-replay/", action, ") for ", target_name, ": verification failed: ", verify_err]
+  else
+    [" (memoria-vote-replay/", action, ") for ", target_name, ": verified (", ok_detail, ")."]
+  end
+  let mut i: UInt64 = 0
+  repeat max_iters 9
+    if i >= parts.len() then
+      break
+    end
+    let part = match parts.get(i)
+      Some(s) -> s
+      None -> ""
+    end
+    match str4k_cat(msg, part)
+      Ok(s) -> do
+        msg = s
+      end
+      Err(_) -> do
+        break
+      end
+    end
+    i = i + 1
+  end
+  if !note_empty then
+    match str4k_cat(msg, " ")
+      Ok(s) -> do
+        match str4k_cat(s, note)
+          Ok(s2) -> do
+            msg = s2
+          end
+          Err(_) -> do
+          end
+        end
+      end
+      Err(_) -> do
+      end
+    end
+  end
+  let prereq = !submit_review || (client_present && !task_empty && report_hash_present)
+  TurnVerdictPrepOut {
+    passed: passed,
+    dissent: dissent,
+    assessment: msg,
+    review_prereq_ok: prereq
+  }
+end
+
+export fn validate_writer_packet(schema: Utf8<128>, schema_too_long: Bool, expected_schema: Utf8<128>, exp_schema_too_long: Bool, group: Utf8<64>, group_too_long: Bool, expected_group: Utf8<64>, exp_group_too_long: Bool, writer_id: Utf8<64>, id_empty: Bool, id_too_long: Bool, dup_writer: Bool) -> Result<Bool, Utf8<192>>
+  if schema_too_long || exp_schema_too_long || schema != expected_schema then
+    Err("memoria: packet schema mismatch")
+  else
+    if group_too_long || exp_group_too_long || group != expected_group then
+      Err("memoria: packet group mismatch")
+    else
+      if !is_token(writer_id, id_empty, id_too_long) then
+        Err("memoria: packet invalid writer id")
+      else
+        if dup_writer then
+          Err("memoria: duplicate writer")
+        else
+          Ok(true)
+        end
+      end
+    end
+  end
+end
+
+export fn validate_handoff_batch(has_temp: Bool, temp: Float64<reject, reject, half_even>, temp_finite: Bool, has_single: Bool, has_room: Bool, has_batch: Bool, batch_len: Int64) -> Result<Float64<reject, reject, half_even>, Utf8<192>>
+  if has_temp && (!temp_finite || temp <= 0.0) then
+    Err("memoria: expected positive finite temperature")
+  else
+    let effective_temp = if has_temp then
+      temp
+    else
+      8.0
+    end
+    if has_single && has_batch then
+      Err("memoria: specify either single handoff query or queries batch, not both")
+    else
+      if !has_single && !has_batch then
+        Err("memoria: evaluate_handoff requires room/history/logits or queries")
+      else
+        if has_single && !has_room then
+          Err("memoria: room is required for single handoff query")
+        else
+          if has_batch && batch_len > 4096 then
+            Err("memoria: queries batch size exceeds max 4096")
+          else
+            Ok(effective_temp)
+          end
+        end
+      end
+    end
+  end
+end
+
+export fn select_vote_source(has_raw: Bool, has_b64: Bool, has_path: Bool, has_base_dir: Bool, has_mcp: Bool) -> Result<Utf8<16>, Utf8<192>>
+  let mut count: Int64 = 0
+  if has_raw then
+    count = count + 1
+  end
+  if has_b64 then
+    count = count + 1
+  end
+  if has_path then
+    count = count + 1
+  end
+  if count > 1 then
+    Err("memoria: specify only one of vote_snapshot, vote_snapshot_base64, or vote_snapshot_path")
+  else
+    if has_raw then
+      Ok("raw")
+    else
+      if has_b64 then
+        Ok("base64")
+      else
+        if has_path then
+          if !has_base_dir then
+            Err("memoria: vote_snapshot_path requires pool_root or workspace_root containment")
+          else
+            Ok("path")
+          end
+        else
+          if has_mcp then
+            Ok("mcp")
+          else
+            Err("memoria: missing vote snapshot")
+          end
+        end
+      end
+    end
+  end
+end
+
+export fn classify_turn_response(submit_review: Bool, ctx_cancelled: Bool, rpc_err: Bool, verify_failed: Bool, abstain: Bool, action: Utf8<32>) -> TurnResponseMeta
+  if submit_review then
+    if ctx_cancelled || rpc_err then
+      TurnResponseMeta { response_action: "review_failed", is_error: true }
+    else
+      if verify_failed then
+        TurnResponseMeta { response_action: "dissent", is_error: false }
+      else
+        TurnResponseMeta { response_action: "approve", is_error: false }
+      end
+    end
+  else
+    if verify_failed then
+      if abstain then
+        TurnResponseMeta { response_action: "abstain", is_error: true }
+      else
+        TurnResponseMeta { response_action: "reject", is_error: true }
+      end
+    else
+      TurnResponseMeta { response_action: action, is_error: false }
+    end
+  end
+end
+
+fn spec_cas_prev_ok() -> Bool
+  let r1 = match check_cas(true, false, "", false, true, true, "", false)
+    Ok(b) -> b
+    Err(_) -> false
+  end
+  let r2 = match check_cas(true, true, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", false, true, true, "", false)
+    Ok(_) -> false
+    Err(_) -> true
+  end
+  let r3 = match check_cas(false, true, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", false, true, false, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", false)
+    Ok(_) -> false
+    Err(_) -> true
+  end
+  r1 && r2 && r3
+end
+
+fn spec_transition_ok(w_delta: Int64) -> Bool
+  if w_delta <= 0 then
+    true
+  else
+    let p: Seq<Int64, 27> = [0, 0, 0, 0, 24, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let c: Seq<Int64, 27> = [0, 0, 0, 12 * w_delta, 24, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    match verify_pool_transition(2, 2 + w_delta, p, c, false)
+      Ok(d) -> d == 12 * w_delta
+      Err(_) -> false
+    end
+  end
+end
+
+fn spec_handoff_swap_rejected(r: Int64) -> Bool
+  if r < 0 || r >= 32 then
+    true
+  else
+    let pair = xor1_room(r)
+    match validate_handoff_pre(r, true, pair, r * 9, false, 0, 3)
+      Ok(_) -> false
+      Err(_) -> true
+    end
+  end
+end
+
+fn spec_route_matrix() -> Bool
+  let a = route_turn_action(true, "", true, false, false).response_action == "fail_closed"
+  let b = route_turn_action(false, "score_precision", false, false, true).response_action == "fail_closed"
+  let c = route_turn_action(false, "", true, false, false).response_action == "fail_closed"
+  let d = route_turn_action(false, "bogus", false, false, false).response_action == "error"
+  let e = route_turn_action(false, "evaluate_handoff", false, false, false).route == "evaluate_handoff"
+  a && b && c && d && e
+end
+
+fn spec_artifact_guards() -> Bool
+  let k1 = match validate_artifact_check("command", false, false, 2, 1, 0, 0, 0, false, "", false, "", false, false)
+    Ok(_) -> false
+    Err(_) -> true
+  end
+  let k2 = match validate_artifact_check("artifact_check", false, true, 2, 1, 0, 0, 0, false, "", false, "", false, false)
+    Ok(_) -> false
+    Err(_) -> true
+  end
+  let k3 = match validate_artifact_check("artifact_check", false, false, 2, 1, 1, 10, 2, false, "", false, "", false, false)
+    Ok(b) -> b
+    Err(_) -> false
+  end
+  k1 && k2 && k3
+end
+
+fn spec_packet_and_handoff_batch() -> Bool
+  let p1 = match validate_writer_packet("s1", false, "s1", false, "test", false, "test", false, "alice", false, false, false)
+    Ok(b) -> b
+    Err(_) -> false
+  end
+  let p2 = match validate_writer_packet("s1", false, "s1", false, "test", false, "test", false, "alice", false, false, true)
+    Ok(_) -> false
+    Err(_) -> true
+  end
+  let h1 = match validate_handoff_batch(false, 1.0, true, true, true, false, 0)
+    Ok(t) -> t == 8.0
+    Err(_) -> false
+  end
+  let h2 = match validate_handoff_batch(true, 0.0, true, true, true, false, 0)
+    Ok(_) -> false
+    Err(_) -> true
+  end
+  let s1 = match select_vote_source(false, true, false, false, false)
+    Ok(src) -> src == "base64"
+    Err(_) -> false
+  end
+  let s2 = match select_vote_source(true, true, false, false, false)
+    Ok(_) -> false
+    Err(_) -> true
+  end
+  let c1 = classify_turn_response(true, false, false, true, true, "score_precision").response_action == "dissent"
+  let c2 = classify_turn_response(false, false, false, true, true, "score_precision").response_action == "abstain"
+  p1 && p2 && h1 && h2 && s1 && s2 && c1 && c2
+end

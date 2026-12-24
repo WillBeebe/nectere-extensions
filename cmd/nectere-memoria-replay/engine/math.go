@@ -11,10 +11,11 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"strconv"
 	"strings"
 	"unicode/utf8"
 
+	"github.com/WillBeebe/nectere-extensions/cmd/nectere-memoria-replay/engine/internal/memreplayw5/bank"
+	"github.com/WillBeebe/nectere-extensions/cmd/nectere-memoria-replay/engine/internal/memreplayw5/precision"
 	"github.com/WillBeebe/nectere/v2/exthelper"
 )
 
@@ -55,8 +56,6 @@ const (
 	memoriaProbTolerance       = 1e-9
 )
 
-var memoriaSymbols = [3]string{"A", "B", "C"}
-
 // MemoriaNullableString distinguishes an omitted JSON field from an explicit
 // JSON null (e.g. initial CAS base) or a string value.
 type MemoriaNullableString struct {
@@ -94,160 +93,183 @@ func (m *MemoriaNullableString) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// MemoriaCollectiveBank is a deterministic Go port of catena/memoria/shared.fari.
+// MemoriaCollectiveBank is a thin Go adapter backed by memreplayw5/bank.
 type MemoriaCollectiveBank struct {
-	bank    [MemoriaCells]int64
-	staged  [MemoriaCells]int64
-	people  int64
-	samples int64
-	sealed  bool
+	state bank.CollectiveState
+	init  bool
 }
 
 // NewMemoriaCollectiveBank constructs an empty, unsealed 27-cell observation bank.
-func NewMemoriaCollectiveBank() *MemoriaCollectiveBank { return &MemoriaCollectiveBank{} }
+func NewMemoriaCollectiveBank() *MemoriaCollectiveBank {
+	st, err := bank.TryCollectiveNew()
+	if err != nil {
+		return &MemoriaCollectiveBank{}
+	}
+	return &MemoriaCollectiveBank{state: st, init: true}
+}
+
+func (b *MemoriaCollectiveBank) ensure() (bank.CollectiveState, error) {
+	if b.init {
+		return b.state, nil
+	}
+	st, err := bank.TryCollectiveNew()
+	if err != nil {
+		return bank.CollectiveState{}, err
+	}
+	b.state, b.init = st, true
+	return b.state, nil
+}
+
+func safeHistoryArg(history string) (string, bool) {
+	if !utf8.ValidString(history) || len(history) > 16 {
+		return "", true
+	}
+	return history, len(history) > 6
+}
+
+func unwrapBank[T any](res bank.F5Result[T, string], err error) (T, error) {
+	if err != nil {
+		var zero T
+		return zero, err
+	}
+	if !res.Ok {
+		var zero T
+		return zero, errors.New(res.Err)
+	}
+	return res.Val, nil
+}
+
+func (b *MemoriaCollectiveBank) applyBankOp(fn func(bank.CollectiveState) (bank.F5Result[bank.CollectiveState, string], error)) error {
+	st, err := b.ensure()
+	if err != nil {
+		return err
+	}
+	next, err := unwrapBank(fn(st))
+	if err != nil {
+		return err
+	}
+	b.state = next
+	return nil
+}
 
 // MemoriaSymbolValid reports whether k is a valid symbol index in 0..2.
-func MemoriaSymbolValid(k int) bool { return k >= 0 && k < 3 }
+func MemoriaSymbolValid(k int) bool {
+	ok, err := bank.TrySymbolValid(int64(k))
+	return err == nil && ok
+}
 
 // MemoriaCollectiveAddress computes (3*a + b)*3 + k from shared.fari.
 func MemoriaCollectiveAddress(a, b, k int) (int, error) {
-	if !MemoriaSymbolValid(a) || !MemoriaSymbolValid(b) || !MemoriaSymbolValid(k) {
-		return -1, fmt.Errorf("memoria: invalid symbol indices (%d,%d,%d)", a, b, k)
+	idx, err := unwrapBank(bank.TryCollectiveAddress(int64(a), int64(b), int64(k)))
+	if err != nil {
+		return -1, err
 	}
-	return (3*a+b)*3 + k, nil
+	return int(idx), nil
 }
 
 // MemoriaParseHistoryContext validates a 2..6 symbol history in [ABC] and returns
 // the last two symbol indices (matching share.cjs, format.cjs, and reader.cjs).
 func MemoriaParseHistoryContext(history string) (int, int, error) {
-	if len(history) < 2 || len(history) > 6 {
-		return 0, 0, fmt.Errorf("memoria: history %q must be 2..6 symbols from ABC", history)
+	arg, tooLong := safeHistoryArg(history)
+	cp, err := unwrapBank(bank.TryParseHistoryContext(arg, tooLong))
+	if err != nil {
+		return 0, 0, fmt.Errorf("memoria: history %q invalid (%w)", history, err)
 	}
-	for i := 0; i < len(history); i++ {
-		if memoriaSymbolIndex(history[i]) < 0 {
-			return 0, 0, fmt.Errorf("memoria: invalid symbol %q in history %q", history[i], history)
-		}
-	}
-	n := len(history)
-	return memoriaSymbolIndex(history[n-2]), memoriaSymbolIndex(history[n-1]), nil
-}
-
-func memoriaSymbolIndex(ch byte) int {
-	switch ch {
-	case 'A':
-		return 0
-	case 'B':
-		return 1
-	case 'C':
-		return 2
-	default:
-		return -1
-	}
+	return int(cp.A), int(cp.B), nil
 }
 
 // Learn records one observation into a single-writer batch (max 12 observations).
 func (b *MemoriaCollectiveBank) Learn(a, prev, outcome int) bool {
-	if b.sealed || b.people != 0 || b.samples >= MemoriaObsPerWriter ||
-		!MemoriaSymbolValid(a) || !MemoriaSymbolValid(prev) || !MemoriaSymbolValid(outcome) {
-		return false
-	}
-	b.bank[(3*a+prev)*3+outcome]++
-	b.samples++
-	return true
+	return b.applyBankOp(func(st bank.CollectiveState) (bank.F5Result[bank.CollectiveState, string], error) {
+		return bank.TryCollectiveLearn(st, int64(a), int64(prev), int64(outcome))
+	}) == nil
 }
 
 // Stage loads one non-negative integer count into the staging buffer before Merge.
 func (b *MemoriaCollectiveBank) Stage(i int, value int64) bool {
-	if b.sealed || i < 0 || i >= MemoriaCells || value < 0 || value > MemoriaMaxCellCount {
-		return false
-	}
-	b.staged[i] = value
-	return true
+	return b.applyBankOp(func(st bank.CollectiveState) (bank.F5Result[bank.CollectiveState, string], error) {
+		return bank.TryCollectiveStage(st, int64(i), value)
+	}) == nil
 }
 
 // Merge validates all 27 staged cells sum to writers*12 before mutating bank counts.
 func (b *MemoriaCollectiveBank) Merge(writers int64) bool {
-	if b.sealed || b.samples != 0 || writers < 1 || writers > MemoriaMaxWriters || b.people+writers > MemoriaMaxWriters {
-		return false
-	}
-	var sum int64
-	for i := 0; i < MemoriaCells; i++ {
-		sum += b.staged[i]
-	}
-	if sum != writers*MemoriaObsPerWriter {
-		return false
-	}
-	for i := 0; i < MemoriaCells; i++ {
-		b.bank[i] += b.staged[i]
-		b.staged[i] = 0
-	}
-	b.people += writers
-	return true
+	return b.applyBankOp(func(st bank.CollectiveState) (bank.F5Result[bank.CollectiveState, string], error) {
+		return bank.TryCollectiveMerge(st, writers)
+	}) == nil
 }
 
 // Apply stages 27 counts and merges them as writers contributors (matching memory.cjs).
 func (b *MemoriaCollectiveBank) Apply(counts []int64, writers int64) error {
-	if len(counts) != MemoriaCells {
-		return fmt.Errorf("memoria: expected %d cells, got %d", MemoriaCells, len(counts))
+	wrongLen := len(counts) != MemoriaCells
+	var safeCounts []int64
+	if !wrongLen {
+		safeCounts = counts
 	}
-	for i, v := range counts {
-		if !b.Stage(i, v) {
-			return fmt.Errorf("memoria: invalid cell count at index %d: %d", i, v)
-		}
-	}
-	if !b.Merge(writers) {
-		return fmt.Errorf("memoria: counts sum does not match %d writers * %d observations (or bank sealed/full)", writers, MemoriaObsPerWriter)
-	}
-	return nil
+	return b.applyBankOp(func(st bank.CollectiveState) (bank.F5Result[bank.CollectiveState, string], error) {
+		return bank.TryCollectiveApply(st, safeCounts, wrongLen, int64(len(counts)), writers)
+	})
 }
 
 // Freeze seals the bank against further Learn, Stage, or Merge calls.
-func (b *MemoriaCollectiveBank) Freeze() { b.sealed = true }
+func (b *MemoriaCollectiveBank) Freeze() {
+	if st, err := b.ensure(); err == nil {
+		if fz, ferr := bank.TryCollectiveFreeze(st); ferr == nil {
+			b.state = fz
+		}
+	}
+}
 
 // Cell returns the count stored at cell index i (0..26).
 func (b *MemoriaCollectiveBank) Cell(i int) int64 {
-	if i < 0 || i >= MemoriaCells {
+	st, err := b.ensure()
+	if err != nil {
 		return 0
 	}
-	return b.bank[i]
+	v, err := bank.TryCollectiveCell(st, int64(i))
+	if err != nil {
+		return 0
+	}
+	return v
 }
 
 // Cells returns a copy of all 27 cell counts.
-func (b *MemoriaCollectiveBank) Cells() [MemoriaCells]int64 { return b.bank }
+func (b *MemoriaCollectiveBank) Cells() [MemoriaCells]int64 {
+	var out [MemoriaCells]int64
+	if st, err := b.ensure(); err == nil {
+		copy(out[:], st.Bank)
+	}
+	return out
+}
 
 // Contributors returns the total number of merged contributors.
-func (b *MemoriaCollectiveBank) Contributors() int64 { return b.people }
+func (b *MemoriaCollectiveBank) Contributors() int64 {
+	if st, err := b.ensure(); err == nil {
+		return st.People
+	}
+	return 0
+}
 
 // Probability computes the Laplace-smoothed probability (count+1)/(n+3) from shared.fari.
 func (b *MemoriaCollectiveBank) Probability(a, prev, k int) (float64, error) {
-	base, err := MemoriaCollectiveAddress(a, prev, 0)
+	st, err := b.ensure()
 	if err != nil {
 		return 0, err
 	}
-	if !MemoriaSymbolValid(k) {
-		return 0, fmt.Errorf("memoria: invalid outcome symbol %d", k)
-	}
-	n := b.bank[base] + b.bank[base+1] + b.bank[base+2]
-	return float64(b.bank[base+k]+1) / float64(n+3), nil
+	return unwrapBank(bank.TryCollectiveProbability(st, int64(a), int64(prev), int64(k)))
 }
 
 // Predict returns the highest-probability symbol index with first-letter tie breaking (A>B>C).
 func (b *MemoriaCollectiveBank) Predict(a, prev int) (int, error) {
-	best := 0
-	bestProb, err := b.Probability(a, prev, 0)
+	st, err := b.ensure()
 	if err != nil {
 		return -1, err
 	}
-	for k := 1; k < 3; k++ {
-		p, err := b.Probability(a, prev, k)
-		if err != nil {
-			return -1, err
-		}
-		if p > bestProb {
-			best, bestProb = k, p
-		}
+	v, err := unwrapBank(bank.TryCollectivePredict(st, int64(a), int64(prev)))
+	if err != nil {
+		return -1, err
 	}
-	return best, nil
+	return int(v), nil
 }
 
 // MemoriaCollectiveQuery summarizes counts, smoothed probabilities, and leader for a context.
@@ -264,160 +286,110 @@ type MemoriaCollectiveQuery struct {
 
 // Query evaluates a 2-symbol context against the collective bank.
 func (b *MemoriaCollectiveBank) Query(a, prev int) (MemoriaCollectiveQuery, error) {
-	base, err := MemoriaCollectiveAddress(a, prev, 0)
+	st, err := b.ensure()
 	if err != nil {
 		return MemoriaCollectiveQuery{}, err
 	}
-	counts := [3]int64{b.bank[base], b.bank[base+1], b.bank[base+2]}
-	evidence := counts[0] + counts[1] + counts[2]
+	q, err := unwrapBank(bank.TryCollectiveQuery(st, int64(a), int64(prev)))
+	if err != nil {
+		return MemoriaCollectiveQuery{}, err
+	}
+	var counts [3]int64
 	var probs [3]float64
-	for k := 0; k < 3; k++ {
-		probs[k] = float64(counts[k]+1) / float64(evidence+3)
-	}
-	pick, err := b.Predict(a, prev)
-	if err != nil {
-		return MemoriaCollectiveQuery{}, err
-	}
-	maxCount := max(counts[0], max(counts[1], counts[2]))
-	freq := 0
-	for _, c := range counts {
-		if c == maxCount {
-			freq++
-		}
-	}
-	unique := freq == 1
-	pred := ""
-	if unique {
-		pred = memoriaSymbols[pick]
-	}
+	copy(counts[:], q.Counts)
+	copy(probs[:], q.Probabilities)
 	return MemoriaCollectiveQuery{
-		Counts:        counts,
-		Evidence:      evidence,
-		Probabilities: probs,
-		Pick:          pick,
-		Unique:        unique,
-		Prediction:    pred,
-		Places:        MemoriaPrecisionPlaces(counts[0], counts[1], counts[2]),
+		Counts: counts, Evidence: q.Evidence, Probabilities: probs,
+		Pick: int(q.Pick), Unique: q.Unique, Prediction: q.Prediction,
+		Places: MemoriaPrecisionPlaces(counts[0], counts[1], counts[2]),
 	}, nil
+}
+
+func unwrapPrecision[T any](res precision.F5Result[T, string], err error) (T, error) {
+	if err != nil {
+		var zero T
+		return zero, err
+	}
+	if !res.Ok {
+		var zero T
+		return zero, errors.New(res.Err)
+	}
+	return res.Val, nil
 }
 
 // MemoriaPrecisionRate computes exact integer half-up scaled percentage from
 // catena/memoria/precision/policy.fari: floor((200 * count * 10^digits + total) / (2 * total)).
 func MemoriaPrecisionRate(count, total int64, digits int) (int64, error) {
-	if total <= 0 || total > MemoriaMaxCellCount || count < 0 || count > total || digits < 0 || digits > 5 {
-		return 0, fmt.Errorf("memoria: invalid precision rate parameters (count=%d total=%d digits=%d)", count, total, digits)
-	}
-	scale := memoriaPow10(digits)
-	return (200*count*scale + total) / (2 * total), nil
+	return unwrapPrecision(precision.TryPrecisionRate(count, total, int64(digits)))
 }
 
 // MemoriaPrecisionPlaces is an exact port of catena/memoria/precision/policy.fari:places(a,b,c).
 // It returns the smallest decimal budget in 0..5 that preserves a unique leader, or -1 to abstain.
 func MemoriaPrecisionPlaces(a, b, c int64) int {
-	if a < 0 || b < 0 || c < 0 || a > MemoriaMaxCellCount || b > MemoriaMaxCellCount || c > MemoriaMaxCellCount {
+	p, err := precision.TryPrecisionPlaces(a, b, c)
+	if err != nil {
 		return -1
 	}
-	n := a + b + c
-	if n <= 0 || n > MemoriaMaxCellCount {
-		return -1
-	}
-	denom := 2 * n
-	for d := 0; d <= 5; d++ {
-		scale := memoriaPow10(d)
-		x := (200*a*scale + n) / denom
-		y := (200*b*scale + n) / denom
-		z := (200*c*scale + n) / denom
-		if (x > y && x > z) || (y > x && y > z) || (z > x && z > y) {
-			return d
-		}
-	}
-	return -1
+	return int(p)
 }
 
 // MemoriaFormatPercentages formats exact rounded percentages at digits (0..5)
 // matching catena/memoria/format.cjs.
 func MemoriaFormatPercentages(counts [3]int64, digits int) ([3]string, error) {
 	var out [3]string
-	if digits < 0 || digits > 5 {
-		return out, fmt.Errorf("memoria: digits %d must be in 0..5", digits)
+	vals, err := unwrapPrecision(precision.TryFormatPercentages(counts[0], counts[1], counts[2], int64(digits)))
+	if err != nil {
+		return out, err
 	}
-	for _, c := range counts {
-		if c < 0 || c > MemoriaMaxCellCount {
-			return out, fmt.Errorf("memoria: invalid count %d", c)
-		}
-	}
-	total := counts[0] + counts[1] + counts[2]
-	if total <= 0 || total > MemoriaMaxCellCount {
-		return out, fmt.Errorf("memoria: invalid total count %d", total)
-	}
-	for i, c := range counts {
-		q, err := MemoriaPrecisionRate(c, total, digits)
-		if err != nil {
-			return out, err
-		}
-		out[i] = memoriaFormatScaledRate(q, digits)
-	}
+	copy(out[:], vals)
 	return out, nil
 }
 
 // MemoriaFormatPrompt reproduces catena/memoria/format.cjs prompt rendering.
 func MemoriaFormatPrompt(history string, counts [3]int64, digits int) (string, error) {
-	if _, _, err := MemoriaParseHistoryContext(history); err != nil {
-		return "", err
-	}
-	rates, err := MemoriaFormatPercentages(counts, digits)
-	if err != nil {
-		return "", err
-	}
-	prefix := "Recent symbols: "
-	if len(history) == 6 {
-		prefix = "Last six: "
-	}
-	spaced := strings.Join(strings.Split(history, ""), " ")
-	return fmt.Sprintf("%s%s. For this context historical frequencies were A %s%%, B %s%%, C %s%%. Which symbol has the highest probability of occurring next? Answer with one letter only: A, B or C.",
-		prefix, spaced, rates[0], rates[1], rates[2]), nil
+	arg, tooLong := safeHistoryArg(history)
+	return unwrapPrecision(precision.TryFormatPrompt(arg, tooLong, counts[0], counts[1], counts[2], int64(digits)))
 }
 
-func memoriaPow10(digits int) int64 {
-	scale := int64(1)
-	for range digits {
-		scale *= 10
-	}
-	return scale
-}
-
-func memoriaFormatScaledRate(q int64, digits int) string {
-	s := strconv.FormatInt(q, 10)
-	if digits == 0 {
-		return s
-	}
-	if len(s) <= digits {
-		s = strings.Repeat("0", digits+1-len(s)) + s
-	}
-	cut := len(s) - digits
-	return s[:cut] + "." + s[cut:]
-}
-
-// MemoriaVoteBank is a deterministic Go port of catena/memoria/handoff/votes.fari.
+// MemoriaVoteBank is a thin Go adapter backed by memreplayw5/bank.
 type MemoriaVoteBank struct {
-	cells  [MemoriaVoteCells * 3]int64
-	sealed bool
+	state bank.VoteState
+	init  bool
 }
 
 // NewMemoriaVoteBank constructs an empty, unsealed 288-cell teacher vote bank.
-func NewMemoriaVoteBank() *MemoriaVoteBank { return &MemoriaVoteBank{} }
+func NewMemoriaVoteBank() *MemoriaVoteBank {
+	st, err := bank.TryVoteNew()
+	if err != nil {
+		return &MemoriaVoteBank{}
+	}
+	return &MemoriaVoteBank{state: st, init: true}
+}
+
+func (v *MemoriaVoteBank) ensure() (bank.VoteState, error) {
+	if v.init {
+		return v.state, nil
+	}
+	st, err := bank.TryVoteNew()
+	if err != nil {
+		return bank.VoteState{}, err
+	}
+	v.state, v.init = st, true
+	return v.state, nil
+}
 
 // MemoriaVoteAddress maps (room in 0..31, history in [ABC]{2,6}) to cell 0..287
 // matching catena/memoria/handoff/reader.cjs.
 func MemoriaVoteAddress(room int, history string) (int, error) {
-	if room < 0 || room >= MemoriaVoteRooms {
-		return -1, fmt.Errorf("memoria: invalid room %d (want 0..%d)", room, MemoriaVoteRooms-1)
-	}
-	a, b, err := MemoriaParseHistoryContext(history)
+	arg, tooLong := safeHistoryArg(history)
+	res, err := bank.TryVoteAddress(int64(room), arg, tooLong)
 	if err != nil {
 		return -1, err
 	}
-	return 9*room + 3*a + b, nil
+	if !res.Ok {
+		return -1, errors.New(res.Err)
+	}
+	return int(res.Val), nil
 }
 
 // MemoriaProposal computes shifted Boltzmann likelihoods exp((z_k - max(z))/T)
@@ -441,60 +413,70 @@ func MemoriaProposal(logits [3]float64, temperature float64) ([3]float64, error)
 
 // Count returns the hard teacher vote count for (cell, symbol k).
 func (v *MemoriaVoteBank) Count(cell, k int) int64 {
-	if cell < 0 || cell >= MemoriaVoteCells || !MemoriaSymbolValid(k) {
+	st, err := v.ensure()
+	if err != nil {
 		return 0
 	}
-	return v.cells[cell*3+k]
+	c, err := bank.TryVoteCount(st, int64(cell), int64(k))
+	if err != nil {
+		return 0
+	}
+	return c
 }
 
 // Support returns the total teacher votes in cell.
 func (v *MemoriaVoteBank) Support(cell int) int64 {
-	if cell < 0 || cell >= MemoriaVoteCells {
+	st, err := v.ensure()
+	if err != nil {
 		return 0
 	}
-	base := cell * 3
-	return v.cells[base] + v.cells[base+1] + v.cells[base+2]
+	s, err := bank.TryVoteSupport(st, int64(cell))
+	if err != nil {
+		return 0
+	}
+	return s
 }
 
 // Add records n hard votes for (cell, k), enforcing votes.fari bounds.
 func (v *MemoriaVoteBank) Add(cell, k int, n int64) bool {
-	if v.sealed || cell < 0 || cell >= MemoriaVoteCells || !MemoriaSymbolValid(k) ||
-		n < 0 || n > MemoriaVoteMaxSupport || v.Support(cell)+n > MemoriaVoteMaxSupport {
+	st, err := v.ensure()
+	if err != nil {
 		return false
 	}
-	v.cells[cell*3+k] += n
+	res, err := bank.TryVoteAdd(st, int64(cell), int64(k), n)
+	if err != nil || !res.Ok {
+		return false
+	}
+	v.state = res.Val
 	return true
 }
 
 // Freeze seals the vote bank against further mutations.
-func (v *MemoriaVoteBank) Freeze() { v.sealed = true }
+func (v *MemoriaVoteBank) Freeze() {
+	st, err := v.ensure()
+	if err != nil {
+		return
+	}
+	if fz, ferr := bank.TryVoteFreeze(st); ferr == nil {
+		v.state = fz
+	}
+}
 
 // Posterior computes the smoothed teacher-student posterior from votes.fari:
 // posterior(cell, k, p0, p1, p2) = (p_k * (count(cell, k) + 1)) / sum_j(p_j * (count(cell, j) + 1)).
 func (v *MemoriaVoteBank) Posterior(cell, k int, p0, p1, p2 float64) float64 {
-	if cell < 0 || cell >= MemoriaVoteCells || !MemoriaSymbolValid(k) {
+	if math.IsNaN(p0) || math.IsInf(p0, 0) || math.IsNaN(p1) || math.IsInf(p1, 0) || math.IsNaN(p2) || math.IsInf(p2, 0) {
 		return 0
 	}
-	if math.IsNaN(p0) || math.IsInf(p0, 0) || p0 < 0 ||
-		math.IsNaN(p1) || math.IsInf(p1, 0) || p1 < 0 ||
-		math.IsNaN(p2) || math.IsInf(p2, 0) || p2 < 0 {
+	st, err := v.ensure()
+	if err != nil {
 		return 0
 	}
-	a := p0 * float64(v.Count(cell, 0)+1)
-	b := p1 * float64(v.Count(cell, 1)+1)
-	c := p2 * float64(v.Count(cell, 2)+1)
-	total := a + b + c
-	if total <= 0 || math.IsNaN(total) || math.IsInf(total, 0) {
+	out, err := bank.TryVotePosterior(st, int64(cell), int64(k), p0, p1, p2)
+	if err != nil {
 		return 0
 	}
-	switch k {
-	case 0:
-		return a / total
-	case 1:
-		return b / total
-	default:
-		return c / total
-	}
+	return out
 }
 
 // MemoriaHandoffRead holds one deterministic vote-bank posterior readout.
@@ -514,7 +496,7 @@ type MemoriaHandoffRead struct {
 // Read evaluates a student's logits at temperature against the sealed vote bank
 // for (room, history) with first-letter tie breaking (A>B>C).
 func (v *MemoriaVoteBank) Read(room int, history string, logits [3]float64, temperature float64) (MemoriaHandoffRead, error) {
-	cell, err := MemoriaVoteAddress(room, history)
+	st, err := v.ensure()
 	if err != nil {
 		return MemoriaHandoffRead{}, err
 	}
@@ -522,28 +504,23 @@ func (v *MemoriaVoteBank) Read(room int, history string, logits [3]float64, temp
 	if err != nil {
 		return MemoriaHandoffRead{}, err
 	}
-	votes := [3]int64{v.Count(cell, 0), v.Count(cell, 1), v.Count(cell, 2)}
-	probs := [3]float64{
-		v.Posterior(cell, 0, p[0], p[1], p[2]),
-		v.Posterior(cell, 1, p[0], p[1], p[2]),
-		v.Posterior(cell, 2, p[0], p[1], p[2]),
+	arg, tooLong := safeHistoryArg(history)
+	res, err := bank.TryVoteReadWithProposal(st, int64(room), arg, tooLong, p[0], p[1], p[2])
+	if err != nil {
+		return MemoriaHandoffRead{}, err
 	}
-	best := 0
-	for k := 1; k < 3; k++ {
-		if probs[k] > probs[best] {
-			best = k
-		}
+	if !res.Ok {
+		return MemoriaHandoffRead{}, errors.New(res.Err)
 	}
-	tieCount := 0
-	for _, prob := range probs {
-		if prob == probs[best] {
-			tieCount++
-		}
-	}
+	ro := res.Val
+	var votes [3]int64
+	var probs [3]float64
+	copy(votes[:], ro.Votes)
+	copy(probs[:], ro.Probabilities)
 	return MemoriaHandoffRead{
-		Room: room, Cell: cell, History: history, Temperature: temperature,
-		Votes: votes, Support: votes[0] + votes[1] + votes[2],
-		Probabilities: probs, Pick: best, Prediction: memoriaSymbols[best], Tie: tieCount > 1,
+		Room: int(ro.Room), Cell: int(ro.Cell), History: history, Temperature: temperature,
+		Votes: votes, Support: ro.Support, Probabilities: probs,
+		Pick: int(ro.Pick), Prediction: ro.Prediction, Tie: ro.Tie,
 	}, nil
 }
 
@@ -658,37 +635,40 @@ func MemoriaParseVoteSnapshot(raw []byte, expectedSHA256, expectedSource string)
 	if len(wire.Counts) != MemoriaVoteCells {
 		return nil, MemoriaVoteSnapshotInfo{}, fmt.Errorf("memoria: expected %d vote cells, got %d", MemoriaVoteCells, len(wire.Counts))
 	}
-	bank := NewMemoriaVoteBank()
-	for i, row := range wire.Counts {
-		if len(row) != 3 {
-			return nil, MemoriaVoteSnapshotInfo{}, fmt.Errorf("memoria: invalid vote row length %d at cell %d", len(row), i)
-		}
-		for k, n := range row {
-			if !bank.Add(i, k, n) {
-				return nil, MemoriaVoteSnapshotInfo{}, fmt.Errorf("memoria: invalid vote count %d at cell %d symbol %d", n, i, k)
+	flat := make([]int64, 0, MemoriaVoteCells*3)
+	wrongShape := len(wire.Counts) != MemoriaVoteCells
+	if !wrongShape {
+		for _, row := range wire.Counts {
+			if len(row) != 3 {
+				wrongShape = true
+				break
 			}
+			flat = append(flat, row[0], row[1], row[2])
 		}
 	}
-	bank.Freeze()
-	return bank, MemoriaVoteSnapshotInfo{Kind: *wire.Kind, Source: *wire.Source, SHA256: digest}, nil
+	if wrongShape {
+		flat = nil
+	}
+	loadRes, lerr := bank.TryVoteLoadSnapshotRows(flat, wrongShape)
+	if lerr != nil {
+		return nil, MemoriaVoteSnapshotInfo{}, lerr
+	}
+	if !loadRes.Ok {
+		return nil, MemoriaVoteSnapshotInfo{}, errors.New(loadRes.Err)
+	}
+	return &MemoriaVoteBank{state: loadRes.Val, init: true}, MemoriaVoteSnapshotInfo{Kind: *wire.Kind, Source: *wire.Source, SHA256: digest}, nil
 }
 
 // isValidMemoriaToken mirrors /^[a-z0-9][a-z0-9_-]{0,62}$/ from catena/memoria/memory.cjs.
 func isValidMemoriaToken(s string) bool {
-	if len(s) == 0 || len(s) > 63 {
-		return false
+	empty := len(s) == 0
+	tooLong := !utf8.ValidString(s) || len(s) > 63
+	arg := ""
+	if !tooLong {
+		arg = s
 	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		isAlnum := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
-		if i == 0 && !isAlnum {
-			return false
-		}
-		if !isAlnum && c != '_' && c != '-' {
-			return false
-		}
-	}
-	return true
+	ok, err := bank.TryIsValidToken(arg, empty, tooLong)
+	return err == nil && ok
 }
 
 func sha256Hex(b []byte) string {
@@ -697,16 +677,13 @@ func sha256Hex(b []byte) string {
 }
 
 func isLowerHex64(s string) bool {
-	if len(s) != 64 {
-		return false
+	lenOK := len(s) == 64 && utf8.ValidString(s)
+	arg := ""
+	if lenOK {
+		arg = s
 	}
-	for i := 0; i < 64; i++ {
-		c := s[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
-			return false
-		}
-	}
-	return true
+	ok, err := bank.TryIsLowerHex64(arg, lenOK)
+	return err == nil && ok
 }
 
 func memoriaDecodeEnvelope(data []byte, dst any) error {
