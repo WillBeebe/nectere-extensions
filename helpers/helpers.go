@@ -13,8 +13,32 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/WillBeebe/nectere-extensions/helpers/internal/gatesw5"
 	"github.com/WillBeebe/nectere/v2/exthelper"
 )
+
+func gatesStrMeta(s string, maxBytes int) (val string, empty, tooLong, validUTF8 bool) {
+	empty = s == ""
+	validUTF8 = utf8.ValidString(s)
+	tooLong = len(s) > maxBytes
+	if validUTF8 && !tooLong {
+		val = s
+	}
+	return val, empty, tooLong, validUTF8
+}
+
+func gatesOutcomeErr(out gatesw5.GateOutcome, ferr error, fallbackMsg string) error {
+	if ferr != nil {
+		return ferr
+	}
+	if !out.Ok {
+		if out.Message != "" {
+			return errors.New(out.Message)
+		}
+		return errors.New(fallbackMsg)
+	}
+	return nil
+}
 
 func posOr[T ~int | ~int64 | ~float64](v, def T) T {
 	if v <= 0 {
@@ -50,8 +74,12 @@ func readVerifiedMCPArtifact(ctx context.Context, client exthelper.SidecarClient
 	content, hasContent := item["content"].(string)
 	truncated, hasTruncation := item["truncated"].(bool)
 	digest, _ := item["digest"].(string)
-	if !hasContent || !hasTruncation || truncated || !isLowerHex64(digest) || digest != sha256Hex([]byte(content)) {
-		return nil, 1, errors.New("artifact response lacks complete digest-verified content")
+	actual := sha256Hex([]byte(content))
+	dVal, dEmpty, dTooLong, dUTF8 := gatesStrMeta(digest, 128)
+	aVal, aEmpty, aTooLong, aUTF8 := gatesStrMeta(actual, 128)
+	out, verr := gatesw5.TryVerifyMcpArtifactResponse(hasContent, hasTruncation, truncated, dVal, dEmpty, dTooLong, dUTF8, aVal, aEmpty, aTooLong, aUTF8)
+	if err := gatesOutcomeErr(out, verr, "artifact response lacks complete digest-verified content"); err != nil {
+		return nil, 1, err
 	}
 	return []byte(content), 1, nil
 }
@@ -59,8 +87,9 @@ func readVerifiedMCPArtifact(ctx context.Context, client exthelper.SidecarClient
 // strictDecode rejects duplicate/case-variant keys, unknown fields, invalid
 // UTF-8, nulls, excess nesting, and trailing JSON before typed decoding.
 func strictDecode(data []byte, dst any) error {
-	if !utf8.Valid(data) {
-		return errors.New("invalid UTF-8")
+	out, err := gatesw5.TryCheckJsonDecodeState(utf8.Valid(data), 0, 64, false, true, false)
+	if err := gatesOutcomeErr(out, err, "invalid UTF-8"); err != nil {
+		return err
 	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	tok, err := dec.Token()
@@ -70,8 +99,10 @@ func strictDecode(data []byte, dst any) error {
 	if err := validateJSONValue(dec, tok, 0, false, false); err != nil {
 		return err
 	}
-	if _, err := dec.Token(); err != io.EOF {
-		return errors.New("unexpected trailing JSON")
+	_, trailErr := dec.Token()
+	tOut, tErr := gatesw5.TryCheckJsonDecodeState(true, 0, 64, false, true, trailErr != io.EOF)
+	if err := gatesOutcomeErr(tOut, tErr, "unexpected trailing JSON"); err != nil {
+		return err
 	}
 	dec = json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
@@ -84,8 +115,9 @@ func strictDecode(data []byte, dst any) error {
 // decodeStrictEnvelope rejects invalid UTF-8, duplicate/non-lowercase keys,
 // unknown fields, excess nesting, and trailing JSON on the outer turn payload.
 func decodeStrictEnvelope(data []byte, dst any) error {
-	if !utf8.Valid(data) {
-		return errors.New("invalid UTF-8")
+	out, err := gatesw5.TryCheckJsonDecodeState(utf8.Valid(data), 0, 64, false, true, false)
+	if err := gatesOutcomeErr(out, err, "invalid UTF-8"); err != nil {
+		return err
 	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	tok, err := dec.Token()
@@ -95,8 +127,10 @@ func decodeStrictEnvelope(data []byte, dst any) error {
 	if err := validateJSONValue(dec, tok, 0, true, true); err != nil {
 		return err
 	}
-	if _, err := dec.Token(); err != io.EOF {
-		return errors.New("unexpected trailing JSON")
+	_, trailErr := dec.Token()
+	tOut, tErr := gatesw5.TryCheckJsonDecodeState(true, 0, 64, false, true, trailErr != io.EOF)
+	if err := gatesOutcomeErr(tOut, tErr, "unexpected trailing JSON"); err != nil {
+		return err
 	}
 	dec = json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
@@ -107,14 +141,12 @@ func decodeStrictEnvelope(data []byte, dst any) error {
 }
 
 func validateJSONValue(dec *json.Decoder, tok json.Token, depth int, allowNull, skipRawPayloadFields bool) error {
-	if depth > 64 {
-		return errors.New("JSON nesting exceeds 64 levels")
+	out, err := gatesw5.TryCheckJsonDecodeState(true, int64(depth), 64, tok == nil, allowNull, false)
+	if err := gatesOutcomeErr(out, err, "invalid JSON state"); err != nil {
+		return err
 	}
 	if tok == nil {
-		if allowNull {
-			return nil
-		}
-		return errors.New("null values are not allowed")
+		return nil
 	}
 	d, ok := tok.(json.Delim)
 	if !ok {
@@ -129,11 +161,15 @@ func validateJSONValue(dec *json.Decoder, tok json.Token, depth int, allowNull, 
 				return err
 			}
 			key, ok := kt.(string)
-			if !ok {
-				return errors.New("object key must be a string")
-			}
 			lower := strings.ToLower(key)
-			if key != lower || seen[lower] {
+			kOut, kErr := gatesw5.TryCheckJsonKeyPolicy(ok, key == lower, seen[lower], true)
+			if !ok {
+				return gatesOutcomeErr(kOut, kErr, "object key must be a string")
+			}
+			if kErr != nil {
+				return kErr
+			}
+			if !kOut.Ok {
 				return fmt.Errorf("duplicate or non-lowercase JSON key %q", key)
 			}
 			seen[lower] = true
@@ -170,8 +206,9 @@ func validateJSONValue(dec *json.Decoder, tok json.Token, depth int, allowNull, 
 }
 
 func skipJSONValue(dec *json.Decoder, tok json.Token, depth int) error {
-	if depth > 64 {
-		return errors.New("JSON nesting exceeds 64 levels")
+	out, err := gatesw5.TryCheckJsonDecodeState(true, int64(depth), 64, false, true, false)
+	if err := gatesOutcomeErr(out, err, "JSON nesting exceeds 64 levels"); err != nil {
+		return err
 	}
 	d, ok := tok.(json.Delim)
 	if !ok {
@@ -215,14 +252,7 @@ func sha256Hex(b []byte) string {
 }
 
 func isLowerHex64(s string) bool {
-	if len(s) != 64 {
-		return false
-	}
-	for i := 0; i < 64; i++ {
-		c := s[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
-			return false
-		}
-	}
-	return true
+	val, empty, tooLong, validUTF8 := gatesStrMeta(s, 128)
+	ok, err := gatesw5.TryIsLowerHex64(val, empty, tooLong, validUTF8)
+	return err == nil && ok
 }

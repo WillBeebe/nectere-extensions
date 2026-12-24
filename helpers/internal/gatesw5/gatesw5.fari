@@ -1,0 +1,1506 @@
+fari 5
+
+export application gatesw5
+
+profile
+    name "gatesw5"
+    max_loop_steps 4194304
+    max_alloc_bytes 67108864
+    max_call_depth 48
+    allow_float64 true
+    float_nan canonical
+    float_inf allow
+    float_rounding half_even
+end
+
+export type F64 = Float64<canonical, allow, half_even>
+
+# ===========================================================================
+# Common Types & Helpers
+# ===========================================================================
+
+export record GateOutcome
+    ok: Bool
+    err_code: Utf8<0, 64>
+    message: Utf8<0, 512>
+    index: Int64
+end
+
+pure fn outcome_ok() -> GateOutcome
+    GateOutcome { ok: true, err_code: "", message: "", index: -1i64 }
+end
+
+pure fn outcome_err(code: Utf8<0, 64>, msg: Utf8<0, 512>) -> GateOutcome
+    GateOutcome { ok: false, err_code: code, message: msg, index: -1i64 }
+end
+
+pure fn outcome_err_idx(code: Utf8<0, 64>, msg: Utf8<0, 512>, idx: Int64) -> GateOutcome
+    GateOutcome { ok: false, err_code: code, message: msg, index: idx }
+end
+
+pure fn is_lower_hex_byte(b: UInt8) -> Bool
+    (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+end
+
+pure fn set_add_256_1024(s: Set<Utf8<0, 256>, 1024>, v: Utf8<0, 256>) -> Result<Set<Utf8<0, 256>, 1024>, Unit>
+    s.add(v)
+end
+
+pure fn str_cmp_256(a: Utf8<0, 256>, b: Utf8<0, 256>) -> Int8
+    let la: UInt64 = a.byte_len()
+    let lb: UInt64 = b.byte_len()
+    let n: UInt64 = if la < lb then la else lb end
+    let d: Int8 = repeat max_iters 258 with i: UInt64 = 0u64
+        if i >= n then
+            break 0i8
+        end
+        let ba: UInt8 = a.byte_at(i).unwrap_or(0u8)
+        let bb: UInt8 = b.byte_at(i).unwrap_or(0u8)
+        if ba < bb then
+            break -1i8
+        end
+        if ba > bb then
+            break 1i8
+        end
+        continue(i + 1u64)
+    end
+    if d != 0i8 then
+        d
+    else
+        if la < lb then
+            -1i8
+        else
+            if la > lb then
+                1i8
+            else
+                0i8
+            end
+        end
+    end
+end
+
+# ===========================================================================
+# helpers.go: Hex, MCP Artifact Verification, Strict JSON Policy
+# ===========================================================================
+
+export pure fn is_lower_hex_64(s: Utf8<0, 128>, is_empty: Bool, too_long: Bool, valid_utf8: Bool) -> Bool
+    if is_empty || too_long || !valid_utf8 then
+        false
+    else
+        if s.byte_len() != 64u64 then
+            false
+        else
+            repeat max_iters 65 with i: UInt64 = 0u64
+                if i >= 64u64 then
+                    break true
+                end
+                let b: UInt8 = s.byte_at(i).unwrap_or(0u8)
+                if !is_lower_hex_byte(b) then
+                    break false
+                end
+                continue(i + 1u64)
+            end
+        end
+    end
+end
+
+export pure fn verify_mcp_artifact_response(
+    has_content: Bool,
+    has_truncation: Bool,
+    truncated: Bool,
+    digest: Utf8<0, 128>,
+    digest_empty: Bool,
+    digest_too_long: Bool,
+    digest_valid_utf8: Bool,
+    actual_sha256: Utf8<0, 128>,
+    actual_empty: Bool,
+    actual_too_long: Bool,
+    actual_valid_utf8: Bool
+) -> GateOutcome
+    if !has_content || !has_truncation || truncated then
+        return outcome_err("invalid_artifact", "artifact response lacks complete digest-verified content")
+    end
+    if !is_lower_hex_64(digest, digest_empty, digest_too_long, digest_valid_utf8) then
+        return outcome_err("invalid_artifact", "artifact response lacks complete digest-verified content")
+    end
+    if !is_lower_hex_64(actual_sha256, actual_empty, actual_too_long, actual_valid_utf8) then
+        return outcome_err("invalid_artifact", "artifact response lacks complete digest-verified content")
+    end
+    if !str_eq(digest, actual_sha256) then
+        return outcome_err("invalid_artifact", "artifact response lacks complete digest-verified content")
+    end
+    outcome_ok()
+end
+
+export pure fn check_json_decode_state(
+    valid_utf8: Bool,
+    depth: Int64,
+    max_depth: Int64,
+    is_null: Bool,
+    allow_null: Bool,
+    has_trailing: Bool
+) -> GateOutcome
+    if !valid_utf8 then
+        return outcome_err("invalid_utf8", "invalid UTF-8")
+    end
+    if depth > max_depth then
+        return outcome_err("max_depth", "JSON nesting exceeds 64 levels")
+    end
+    if is_null && !allow_null then
+        return outcome_err("null_not_allowed", "null values are not allowed")
+    end
+    if has_trailing then
+        return outcome_err("trailing_json", "unexpected trailing JSON")
+    end
+    outcome_ok()
+end
+
+export pure fn check_json_key_policy(
+    key_is_string: Bool,
+    same_as_lower: Bool,
+    already_seen: Bool,
+    require_lower: Bool
+) -> GateOutcome
+    if !key_is_string then
+        return outcome_err("key_not_string", "object key must be a string")
+    end
+    if already_seen then
+        return outcome_err("duplicate_key", "duplicate or case-variant JSON key")
+    end
+    if require_lower && !same_as_lower then
+        return outcome_err("non_lowercase_key", "non-lowercase JSON key")
+    end
+    outcome_ok()
+end
+
+# ===========================================================================
+# gate_witness.go: Chunked Line Counting, Assertions, Summary, Truncation
+# ===========================================================================
+
+export record LineCountAcc
+    ok: Bool
+    newlines: Int64
+    bytes: Int64
+    last_was_nl: Bool
+end
+
+export pure fn count_lines_chunk(
+    chunk: Bytes<0, 4096>,
+    prev_newlines: Int64,
+    prev_bytes: Int64,
+    prev_last_nl: Bool
+) -> LineCountAcc
+    if prev_newlines < 0i64 || prev_bytes < 0i64 then
+        return LineCountAcc { ok: false, newlines: 0i64, bytes: 0i64, last_was_nl: false }
+    end
+    let n: UInt64 = chunk.len()
+    if n == 0u64 then
+        return LineCountAcc { ok: true, newlines: prev_newlines, bytes: prev_bytes, last_was_nl: prev_last_nl }
+    end
+    let chunk_nl: Int64 = repeat max_iters 4097 with i: UInt64 = 0u64, cnt: Int64 = 0i64
+        if i >= n then
+            break cnt
+        end
+        let b: UInt8 = chunk.at(i).unwrap_or(0u8)
+        continue(i + 1u64, if b == 10u8 then cnt + 1i64 else cnt end)
+    end
+    let last_b: UInt8 = chunk.at(n - 1u64).unwrap_or(0u8)
+    let mx: Int64 = 9223372036854775807i64
+    let n_i64: Int64 = n as Int64
+    if prev_newlines > mx - chunk_nl || prev_bytes > mx - n_i64 then
+        return LineCountAcc { ok: false, newlines: 0i64, bytes: 0i64, last_was_nl: false }
+    end
+    LineCountAcc {
+        ok: true,
+        newlines: prev_newlines + chunk_nl,
+        bytes: prev_bytes + n_i64,
+        last_was_nl: last_b == 10u8
+    }
+end
+
+export pure fn finalize_line_count(acc: LineCountAcc) -> (Bool, Int64)
+    if !acc.ok then
+        return (false, 0i64)
+    end
+    if acc.bytes <= 0i64 then
+        return (true, 0i64)
+    end
+    if acc.last_was_nl then
+        return (true, acc.newlines)
+    end
+    if acc.newlines >= 9223372036854775807i64 then
+        return (false, 0i64)
+    end
+    (true, acc.newlines + 1i64)
+end
+
+export record ContentAssertionsIn
+    content_len: Int64
+    line_count: Int64
+    min_bytes: Int64
+    max_bytes: Int64
+    max_lines: Int64
+    want_hash: Utf8<0, 128>
+    want_hash_empty: Bool
+    want_hash_too_long: Bool
+    want_hash_valid_utf8: Bool
+    got_hash: Utf8<0, 128>
+    got_hash_empty: Bool
+    got_hash_too_long: Bool
+    got_hash_valid_utf8: Bool
+    missing_found: Bool
+    missing_idx: Int64
+    banned_found: Bool
+    banned_idx: Int64
+end
+
+export pure fn eval_content_assertions_policy(in: ContentAssertionsIn) -> GateOutcome
+    if in.content_len < 0i64 || in.line_count < 0i64 then
+        return outcome_err("invalid", "negative content metrics")
+    end
+    if in.min_bytes > 0i64 && in.content_len < in.min_bytes then
+        return outcome_err("min_bytes", "size below min_bytes")
+    end
+    if in.max_bytes > 0i64 && in.content_len > in.max_bytes then
+        return outcome_err("max_bytes", "size exceeds max_bytes")
+    end
+    if in.max_lines > 0i64 && in.line_count > in.max_lines then
+        return outcome_err("max_lines", "lines exceed max_lines")
+    end
+    if !in.want_hash_empty then
+        if in.want_hash_too_long || !in.want_hash_valid_utf8 || in.got_hash_empty || in.got_hash_too_long || !in.got_hash_valid_utf8 then
+            return outcome_err("sha256_mismatch", "sha256 mismatch")
+        end
+        if !str_eq(in.got_hash, in.want_hash) then
+            return outcome_err("sha256_mismatch", "sha256 mismatch")
+        end
+    end
+    if in.missing_found then
+        return outcome_err_idx("missing_substring", "output missing required substring", in.missing_idx)
+    end
+    if in.banned_found then
+        return outcome_err_idx("banned_substring", "output contains forbidden substring", in.banned_idx)
+    end
+    outcome_ok()
+end
+
+export record GateCheckEvalItem
+    required: Bool
+    passed: Bool
+end
+
+export record GateEvalSummary
+    ok: Bool
+    total: Int64
+    passed_count: Int64
+    failed_count: Int64
+    passed_all_required: Bool
+    dissent: Bool
+    action: Utf8<0, 32>
+    verdict: Utf8<0, 32>
+end
+
+export pure fn evaluate_gate_results(items: Seq<GateCheckEvalItem, 0, 512>, items_overflow: Bool) -> GateEvalSummary
+    if items_overflow then
+        return GateEvalSummary {
+            ok: false,
+            total: 0i64,
+            passed_count: 0i64,
+            failed_count: 0i64,
+            passed_all_required: false,
+            dissent: true,
+            action: "error",
+            verdict: "DISSENT"
+        }
+    end
+    let n: UInt64 = items.len()
+    let acc: (Int64, Int64, Bool) = repeat max_iters 513 with i: UInt64 = 0u64, pc: Int64 = 0i64, fc: Int64 = 0i64, all_req: Bool = true
+        if i >= n then
+            break (pc, fc, all_req)
+        end
+        let it: GateCheckEvalItem = items.get(i).unwrap_or(GateCheckEvalItem { required: true, passed: false })
+        if it.passed then
+            continue(i + 1u64, pc + 1i64, fc, all_req)
+        else
+            continue(i + 1u64, pc, fc + 1i64, all_req && !it.required)
+        end
+    end
+    let dissent: Bool = !acc.2
+    GateEvalSummary {
+        ok: true,
+        total: n as Int64,
+        passed_count: acc.0,
+        failed_count: acc.1,
+        passed_all_required: acc.2,
+        dissent: dissent,
+        action: if dissent then "dissent" else "approve" end,
+        verdict: if dissent then "DISSENT" else "APPROVE" end
+    }
+end
+
+export record TruncatePlan
+    keep_len: Int64
+    append_ellipsis: Bool
+end
+
+export pure fn plan_truncate_len(total_len: Int64, max_len: Int64) -> TruncatePlan
+    if total_len < 0i64 then
+        return TruncatePlan { keep_len: 0i64, append_ellipsis: false }
+    end
+    if max_len <= 0i64 || total_len <= max_len then
+        return TruncatePlan { keep_len: total_len, append_ellipsis: false }
+    end
+    if max_len <= 3i64 then
+        return TruncatePlan { keep_len: max_len, append_ellipsis: false }
+    end
+    TruncatePlan { keep_len: max_len - 3i64, append_ellipsis: true }
+end
+
+export pure fn validate_gate_check_spec(
+    kind: Utf8<0, 64>,
+    kind_empty: Bool,
+    kind_too_long: Bool,
+    kind_valid_utf8: Bool,
+    has_argv: Bool,
+    path_empty: Bool,
+    has_inline: Bool,
+    task_empty: Bool,
+    has_client: Bool
+) -> GateOutcome
+    if kind_empty || kind_too_long || !kind_valid_utf8 then
+        return outcome_err("unsupported_kind", "unsupported check kind")
+    end
+    if str_eq(kind, "command") then
+        if !has_argv then
+            return outcome_err("missing_argv", "command check requires non-empty argv")
+        end
+        return outcome_ok()
+    end
+    if str_eq(kind, "file_exists") then
+        if path_empty then
+            return outcome_err("missing_target", "file_exists check requires path")
+        end
+        return outcome_ok()
+    end
+    if str_eq(kind, "json_valid") || str_eq(kind, "artifact_check") then
+        if !has_inline && path_empty && (!has_client || task_empty) then
+            return outcome_err("missing_target", "artifact_check requires inline_content, path, or sidecar client + task_name")
+        end
+        return outcome_ok()
+    end
+    outcome_err("unsupported_kind", "unsupported check kind")
+end
+
+export pure fn validate_fides_artifact_check_spec(
+    kind: Utf8<0, 64>,
+    kind_empty: Bool,
+    kind_too_long: Bool,
+    kind_valid_utf8: Bool,
+    path_empty: Bool
+) -> GateOutcome
+    if kind_empty || kind_too_long || !kind_valid_utf8 || !str_eq(kind, "artifact_check") then
+        return outcome_err("unsupported_kind", "unsupported check kind (fides-standing-gate allows artifact_check only)")
+    end
+    if !path_empty then
+        return outcome_err("forbidden_path", "filesystem path reads are not permitted by fides-standing-gate checks")
+    end
+    outcome_ok()
+end
+
+# ===========================================================================
+# pacer.go: Policy Normalization & Stateful AIMD Decision Engine
+# ===========================================================================
+
+export record PacerPolicyRec
+    min_concurrency: Int64
+    max_concurrency: Int64
+    initial_concurrency: Int64
+    additive_step: Int64
+    decrease_factor: F64
+    soft_quota_floor_pct: F64
+    hard_quota_floor_pct: F64
+    verifier_reserve_pct: F64
+    slow_latency_threshold_ms: Int64
+    error_rate_trigger: F64
+    cooldown_seconds: Int64
+    clean_windows_to_expand: Int64
+end
+
+pure fn pos_or_i64(v: Int64, def_v: Int64) -> Int64
+    if v <= 0i64 then def_v else v end
+end
+
+pure fn is_finite_f64(v: F64) -> Bool
+    v >= -1.7976931348623157e+308 && v <= 1.7976931348623157e+308
+end
+
+pure fn is_not_nan_f64(v: F64) -> Bool
+    let big_f: F64 = 1.0e308
+    let ten_f: F64 = 10.0
+    let pos_inf: F64 = big_f * ten_f
+    v <= pos_inf
+end
+
+pure fn sat_add_i64(a: Int64, b: Int64) -> Int64
+    let mx: Int64 = 9223372036854775807i64
+    let mn: Int64 = -9223372036854775807i64 - 1i64
+    if b > 0i64 && a > mx - b then
+        mx
+    else
+        if b < 0i64 && a < mn - b then mn else a + b end
+    end
+end
+
+pure fn sat_sub_i64(a: Int64, b: Int64) -> Int64
+    let mx: Int64 = 9223372036854775807i64
+    let mn: Int64 = -9223372036854775807i64 - 1i64
+    if b < 0i64 && a > mx + b then
+        mx
+    else
+        if b > 0i64 && a < mn + b then mn else a - b end
+    end
+end
+
+pure fn sum_gt_i64(a: Int64, b_pos: Int64, limit: Int64) -> Bool
+    let mx: Int64 = 9223372036854775807i64
+    if b_pos > 0i64 && a > mx - b_pos then
+        true
+    else
+        sat_add_i64(a, b_pos) > limit
+    end
+end
+
+pure fn pos_or_f64(v: F64, def_v: F64) -> F64
+    if !is_finite_f64(v) || v <= 0.0 then def_v else v end
+end
+
+export pure fn normalize_pacer_policy(p: PacerPolicyRec) -> PacerPolicyRec
+    let min_c: Int64 = pos_or_i64(p.min_concurrency, 1i64)
+    let raw_max: Int64 = pos_or_i64(p.max_concurrency, 64i64)
+    let max_c: Int64 = if raw_max < min_c then min_c else raw_max end
+    let init_c: Int64 = pos_or_i64(p.initial_concurrency, 4i64)
+    let add_step: Int64 = pos_or_i64(p.additive_step, 1i64)
+    let dec_f: F64 = if !is_finite_f64(p.decrease_factor) || p.decrease_factor <= 0.0 || p.decrease_factor >= 1.0 then 0.5 else p.decrease_factor end
+    let soft_f: F64 = pos_or_f64(p.soft_quota_floor_pct, 15.0)
+    let raw_hard: F64 = pos_or_f64(p.hard_quota_floor_pct, 5.0)
+    let hard_f: F64 = if !(raw_hard < soft_f) then soft_f / 2.0 else raw_hard end
+    let ver_res: F64 = pos_or_f64(p.verifier_reserve_pct, 40.0)
+    let slow_ms: Int64 = pos_or_i64(p.slow_latency_threshold_ms, 5000i64)
+    let err_trig: F64 = if !is_finite_f64(p.error_rate_trigger) || p.error_rate_trigger <= 0.0 || p.error_rate_trigger > 1.0 then 0.15 else p.error_rate_trigger end
+    let cd_sec: Int64 = pos_or_i64(p.cooldown_seconds, 30i64)
+    let cw_exp: Int64 = pos_or_i64(p.clean_windows_to_expand, 1i64)
+    PacerPolicyRec {
+        min_concurrency: min_c,
+        max_concurrency: max_c,
+        initial_concurrency: init_c,
+        additive_step: add_step,
+        decrease_factor: dec_f,
+        soft_quota_floor_pct: soft_f,
+        hard_quota_floor_pct: hard_f,
+        verifier_reserve_pct: ver_res,
+        slow_latency_threshold_ms: slow_ms,
+        error_rate_trigger: err_trig,
+        cooldown_seconds: cd_sec,
+        clean_windows_to_expand: cw_exp
+    }
+end
+
+export record QuotaBucketRec
+    bucket_id: Utf8<0, 256>
+    family: Utf8<0, 128>
+    bucket_empty: Bool
+    family_empty: Bool
+    remaining_pct: F64
+    congested: Bool
+    queue_depth: Int64
+    verifier_only: Bool
+end
+
+export record PacerStateRec
+    limit: Int64
+    clean_streak: Int64
+    consecutive_drops: Int64
+    cooldown_until_unix: Int64
+    initialized: Bool
+end
+
+export record PacerStepIn
+    now_unix: Int64
+    ready_tasks: Int64
+    active_workers: Int64
+    queued_spawns: Int64
+    rate_limit_429_count: Int64
+    timeout_count: Int64
+    error_rate: F64
+    error_rate_is_nan: Bool
+    p95_latency_ms: Int64
+    policy: PacerPolicyRec
+    buckets: Seq<QuotaBucketRec, 0, 256>
+    buckets_overflow: Bool
+end
+
+export record PacerReasonRec
+    kind: Utf8<0, 64>
+    label: Utf8<0, 256>
+    i64_a: Int64
+    i64_b: Int64
+    f64_a: F64
+    f64_b: F64
+    flag: Bool
+end
+
+export record PacerStepOut
+    ok: Bool
+    err_code: Utf8<0, 64>
+    next_state: PacerStateRec
+    action: Utf8<0, 32>
+    previous_concurrency: Int64
+    recommended_concurrency: Int64
+    recommended_dispatch_batch: Int64
+    backoff_ms: Int64
+    pause_non_critical: Bool
+    protect_verifier_reserve: Bool
+    throttled_buckets: Seq<Utf8<0, 256>, 0, 256>
+    clean_window_streak: Int64
+    reasons: Seq<PacerReasonRec, 0, 600>
+end
+
+pure fn cmp_quota_bucket(a: QuotaBucketRec, b: QuotaBucketRec) -> Int8
+    str_cmp_256(a.bucket_id, b.bucket_id)
+end
+
+pure fn floor_nonneg_f64_to_i64(x: F64) -> Int64
+    if !is_finite_f64(x) || !(x > 0.0) then
+        0i64
+    else
+        if x >= 9223372036854774784.0 then
+            9223372036854774784i64
+        else
+            let t: Int64 = x as Int64
+            if (t as F64) > x then t - 1i64 else t end
+        end
+    end
+end
+
+pure fn min_i64_v(a: Int64, b: Int64) -> Int64
+    if a < b then a else b end
+end
+
+pure fn max_i64_v(a: Int64, b: Int64) -> Int64
+    if a > b then a else b end
+end
+
+pure fn clamp_i64(v: Int64, lo: Int64, hi: Int64) -> Int64
+    min_i64_v(max_i64_v(v, lo), hi)
+end
+
+pure fn pow2_shift_ms(drops_minus_1: Int64) -> Int64
+    let s: Int64 = clamp_i64(drops_minus_1, 0i64, 5i64)
+    if s == 0i64 then
+        1000i64
+    else
+        if s == 1i64 then
+            2000i64
+        else
+            if s == 2i64 then
+                4000i64
+            else
+                if s == 3i64 then
+                    8000i64
+                else
+                    if s == 4i64 then
+                        16000i64
+                    else
+                        32000i64
+                    end
+                end
+            end
+        end
+    end
+end
+
+pure fn pacer_err(err_code: Utf8<0, 64>, st: PacerStateRec) -> PacerStepOut
+    PacerStepOut {
+        ok: false,
+        err_code: err_code,
+        next_state: st,
+        action: "error",
+        previous_concurrency: st.limit,
+        recommended_concurrency: st.limit,
+        recommended_dispatch_batch: 0i64,
+        backoff_ms: 0i64,
+        pause_non_critical: false,
+        protect_verifier_reserve: false,
+        throttled_buckets: [],
+        clean_window_streak: st.clean_streak,
+        reasons: []
+    }
+end
+
+pure fn append_reason(rs: Seq<PacerReasonRec, 0, 600>, r: PacerReasonRec) -> Result<Seq<PacerReasonRec, 0, 600>, Unit>
+    rs.append(r)
+end
+
+pure fn append_bucket_id(bs: Seq<Utf8<0, 256>, 0, 256>, id: Utf8<0, 256>) -> Result<Seq<Utf8<0, 256>, 0, 256>, Unit>
+    bs.append(id)
+end
+
+pure fn pacer_bucket_step(
+    cur_ov: Bool,
+    cur_hb: Bool,
+    cur_sd: Bool,
+    cur_pr: Bool,
+    c_tb: Seq<Utf8<0, 256>, 0, 256>,
+    c_rs: Seq<PacerReasonRec, 0, 600>,
+    b: QuotaBucketRec,
+    pol: PacerPolicyRec
+) -> (Bool, Bool, Bool, Bool, Seq<Utf8<0, 256>, 0, 256>, Seq<PacerReasonRec, 0, 600>)
+    if cur_ov then
+        return (true, cur_hb, cur_sd, cur_pr, [], [])
+    end
+    let fam256: Utf8<0, 256> = b.family
+    let id: Utf8<0, 256> = if !b.bucket_empty then b.bucket_id else if !b.family_empty then fam256 else "bucket" end end
+    if b.remaining_pct <= pol.hard_quota_floor_pct then
+        let ntb: Result<Seq<Utf8<0, 256>, 0, 256>, Unit> = append_bucket_id(c_tb, id)
+        let ntb_pair: (Bool, Seq<Utf8<0, 256>, 0, 256>) = match ntb
+            Ok(x) -> (true, x)
+            Err(_) -> (false, [])
+        end
+        if !ntb_pair.0 then
+            return (true, cur_hb, cur_sd, cur_pr, [], [])
+        end
+        let nrs: Result<Seq<PacerReasonRec, 0, 600>, Unit> = append_reason(c_rs, PacerReasonRec { kind: "bucket_hard", label: id, i64_a: b.queue_depth, i64_b: 0i64, f64_a: b.remaining_pct, f64_b: pol.hard_quota_floor_pct, flag: false })
+        return match nrs
+            Ok(rs_next) -> (false, true, cur_sd, cur_pr, ntb_pair.1, rs_next)
+            Err(_) -> (true, cur_hb, cur_sd, cur_pr, [], [])
+        end
+    end
+    let soft_hit: Bool = b.remaining_pct <= pol.soft_quota_floor_pct || b.congested
+    let s1: (Bool, Seq<Utf8<0, 256>, 0, 256>, Seq<PacerReasonRec, 0, 600>) = if soft_hit then
+        let ntb: Result<Seq<Utf8<0, 256>, 0, 256>, Unit> = append_bucket_id(c_tb, id)
+        let ntb_pair: (Bool, Seq<Utf8<0, 256>, 0, 256>) = match ntb
+            Ok(x) -> (true, x)
+            Err(_) -> (false, [])
+        end
+        if !ntb_pair.0 then
+            (true, [], [])
+        else
+            let nrs: Result<Seq<PacerReasonRec, 0, 600>, Unit> = append_reason(c_rs, PacerReasonRec { kind: "bucket_soft", label: id, i64_a: b.queue_depth, i64_b: 0i64, f64_a: b.remaining_pct, f64_b: 0.0, flag: b.congested })
+            match nrs
+                Ok(rs_next) -> (false, ntb_pair.1, rs_next)
+                Err(_) -> (true, [], [])
+            end
+        end
+    else
+        (false, c_tb, c_rs)
+    end
+    if s1.0 then
+        return (true, cur_hb, cur_sd, cur_pr, [], [])
+    end
+    let n_sd: Bool = cur_sd || soft_hit
+    let res_hit: Bool = b.remaining_pct <= pol.verifier_reserve_pct && !b.verifier_only
+    if res_hit then
+        let nrs: Result<Seq<PacerReasonRec, 0, 600>, Unit> = append_reason(s1.2, PacerReasonRec { kind: "bucket_reserve", label: id, i64_a: b.queue_depth, i64_b: 0i64, f64_a: b.remaining_pct, f64_b: pol.verifier_reserve_pct, flag: false })
+        return match nrs
+            Ok(rs_next) -> (false, cur_hb, n_sd, true, s1.1, rs_next)
+            Err(_) -> (true, cur_hb, n_sd, cur_pr, [], [])
+        end
+    end
+    (false, cur_hb, n_sd, cur_pr, s1.1, s1.2)
+end
+
+export pure fn evaluate_pacer_step(in: PacerStepIn, cur: PacerStateRec) -> PacerStepOut
+    if in.buckets_overflow then
+        return pacer_err("buckets_overflow", cur)
+    end
+    let pol: PacerPolicyRec = normalize_pacer_policy(in.policy)
+    let st_limit: Int64 = if !cur.initialized then clamp_i64(pol.initial_concurrency, pol.min_concurrency, pol.max_concurrency) else cur.limit end
+    let prev: Int64 = st_limit
+
+    let init_reasons: Seq<PacerReasonRec, 0, 600> = []
+    let r1: (Bool, Bool, Seq<PacerReasonRec, 0, 600>) = if in.rate_limit_429_count > 0i64 then
+        match append_reason(init_reasons, PacerReasonRec { kind: "429", label: "", i64_a: in.rate_limit_429_count, i64_b: 0i64, f64_a: 0.0, f64_b: 0.0, flag: false })
+            Ok(xs) -> (false, true, xs)
+            Err(_) -> (true, false, [])
+        end
+    else
+        (false, false, init_reasons)
+    end
+    if r1.0 then
+        return pacer_err("reasons_overflow", cur)
+    end
+    let r2: (Bool, Bool, Seq<PacerReasonRec, 0, 600>) = if in.timeout_count > 0i64 then
+        match append_reason(r1.2, PacerReasonRec { kind: "timeouts", label: "", i64_a: in.timeout_count, i64_b: 0i64, f64_a: 0.0, f64_b: 0.0, flag: false })
+            Ok(xs) -> (false, true, xs)
+            Err(_) -> (true, false, [])
+        end
+    else
+        (false, r1.1, r1.2)
+    end
+    if r2.0 then
+        return pacer_err("reasons_overflow", cur)
+    end
+    let r3: (Bool, Bool, Seq<PacerReasonRec, 0, 600>) = if !in.error_rate_is_nan && is_not_nan_f64(in.error_rate) && in.error_rate >= pol.error_rate_trigger then
+        match append_reason(r2.2, PacerReasonRec { kind: "error_rate", label: "", i64_a: 0i64, i64_b: 0i64, f64_a: in.error_rate, f64_b: pol.error_rate_trigger, flag: false })
+            Ok(xs) -> (false, true, xs)
+            Err(_) -> (true, false, [])
+        end
+    else
+        (false, r2.1, r2.2)
+    end
+    if r3.0 then
+        return pacer_err("reasons_overflow", cur)
+    end
+    let r4: (Bool, Bool, Seq<PacerReasonRec, 0, 600>) = if in.p95_latency_ms > pol.slow_latency_threshold_ms then
+        match append_reason(r3.2, PacerReasonRec { kind: "p95_latency", label: "", i64_a: in.p95_latency_ms, i64_b: pol.slow_latency_threshold_ms, f64_a: 0.0, f64_b: 0.0, flag: false })
+            Ok(xs) -> (false, true, xs)
+            Err(_) -> (true, false, [])
+        end
+    else
+        (false, r3.1, r3.2)
+    end
+    if r4.0 then
+        return pacer_err("reasons_overflow", cur)
+    end
+
+    let buckets: Seq<QuotaBucketRec, 0, 256> = in.buckets.sort(cmp_quota_bucket)
+    let nb: UInt64 = buckets.len()
+    let init_tb: Seq<Utf8<0, 256>, 0, 256> = []
+    let b_scan: (Bool, Bool, Bool, Bool, Seq<Utf8<0, 256>, 0, 256>, Seq<PacerReasonRec, 0, 600>) = repeat max_iters 257 with i: UInt64 = 0u64, ov: Bool = false, hb: Bool = false, sd: Bool = r4.1, pr: Bool = false, tb: Seq<Utf8<0, 256>, 0, 256> = init_tb, rs: Seq<PacerReasonRec, 0, 600> = r4.2
+        let c_tb: Seq<Utf8<0, 256>, 0, 256> = tb
+        let c_rs: Seq<PacerReasonRec, 0, 600> = rs
+        if ov then
+            break (true, hb, sd, pr, c_tb, c_rs)
+        end
+        if i >= nb then
+            break (false, hb, sd, pr, c_tb, c_rs)
+        end
+        let b: QuotaBucketRec = buckets.get(i).unwrap_or(QuotaBucketRec { bucket_id: "", family: "", bucket_empty: true, family_empty: true, remaining_pct: 0.0, congested: false, queue_depth: 0i64, verifier_only: false })
+        let nxt: (Bool, Bool, Bool, Bool, Seq<Utf8<0, 256>, 0, 256>, Seq<PacerReasonRec, 0, 600>) = pacer_bucket_step(ov, hb, sd, pr, c_tb, c_rs, b, pol)
+        continue(i + 1u64, nxt.0, nxt.1, nxt.2, nxt.3, nxt.4, nxt.5)
+    end
+    if b_scan.0 then
+        return pacer_err("overflow", cur)
+    end
+    let hard_brake: Bool = b_scan.1
+    let soft_decrease: Bool = b_scan.2
+    let protect_reserve: Bool = b_scan.3
+    let throttled_buckets: Seq<Utf8<0, 256>, 0, 256> = b_scan.4
+    let reasons_a: Seq<PacerReasonRec, 0, 600> = b_scan.5
+
+    let backlog: Int64 = sat_add_i64(in.ready_tasks, in.queued_spawns)
+    let step_res: (Bool, Utf8<0, 32>, Int64, Int64, Int64, Int64, Int64, Seq<PacerReasonRec, 0, 600>) = if hard_brake then
+        let ndrops: Int64 = sat_add_i64(cur.consecutive_drops, 1i64)
+        let cd_until: Int64 = sat_add_i64(in.now_unix, pol.cooldown_seconds)
+        let raw_b: Int64 = pow2_shift_ms(sat_sub_i64(ndrops, 1i64))
+        let b_ms: Int64 = if pol.cooldown_seconds < 32i64 && raw_b > pol.cooldown_seconds * 1000i64 then pol.cooldown_seconds * 1000i64 else raw_b end
+        (false, "pause", pol.min_concurrency, 0i64, ndrops, cd_until, b_ms, reasons_a)
+    else
+        if soft_decrease then
+            let raw_next: Int64 = floor_nonneg_f64_to_i64((st_limit as F64) * pol.decrease_factor)
+            let dec_next: Int64 = if raw_next >= st_limit && st_limit > pol.min_concurrency then st_limit - 1i64 else raw_next end
+            let next_lim: Int64 = max_i64_v(dec_next, pol.min_concurrency)
+            let ndrops: Int64 = sat_add_i64(cur.consecutive_drops, 1i64)
+            let cd_until: Int64 = sat_add_i64(in.now_unix, pol.cooldown_seconds)
+            let raw_b: Int64 = pow2_shift_ms(sat_sub_i64(ndrops, 1i64))
+            let b_ms: Int64 = if pol.cooldown_seconds < 32i64 && raw_b > pol.cooldown_seconds * 1000i64 then pol.cooldown_seconds * 1000i64 else raw_b end
+            (false, "decrease", next_lim, 0i64, ndrops, cd_until, b_ms, reasons_a)
+        else
+            let next_cs: Int64 = sat_add_i64(cur.clean_streak, 1i64)
+            let has_pressure: Bool = backlog > 0i64 && (sum_gt_i64(in.active_workers, backlog, st_limit) || in.queued_spawns > 0i64 || in.ready_tasks > in.active_workers)
+            if cur.cooldown_until_unix > 0i64 && in.now_unix < cur.cooldown_until_unix then
+                match append_reason(reasons_a, PacerReasonRec { kind: "cooldown", label: "", i64_a: sat_sub_i64(cur.cooldown_until_unix, in.now_unix), i64_b: 0i64, f64_a: 0.0, f64_b: 0.0, flag: false })
+                    Ok(nrs) -> (false, "hold", st_limit, next_cs, cur.consecutive_drops, cur.cooldown_until_unix, 0i64, nrs)
+                    Err(_) -> (true, "error", st_limit, next_cs, cur.consecutive_drops, cur.cooldown_until_unix, 0i64, [])
+                end
+            else
+                if protect_reserve then
+                    match append_reason(reasons_a, PacerReasonRec { kind: "protect_reserve", label: "", i64_a: 0i64, i64_b: 0i64, f64_a: 0.0, f64_b: 0.0, flag: false })
+                        Ok(nrs) -> (false, "hold", st_limit, next_cs, cur.consecutive_drops, cur.cooldown_until_unix, 0i64, nrs)
+                        Err(_) -> (true, "error", st_limit, next_cs, cur.consecutive_drops, cur.cooldown_until_unix, 0i64, [])
+                    end
+                else
+                    if next_cs < pol.clean_windows_to_expand then
+                        match append_reason(reasons_a, PacerReasonRec { kind: "clean_streak", label: "", i64_a: next_cs, i64_b: pol.clean_windows_to_expand, f64_a: 0.0, f64_b: 0.0, flag: false })
+                            Ok(nrs) -> (false, "hold", st_limit, next_cs, cur.consecutive_drops, cur.cooldown_until_unix, 0i64, nrs)
+                            Err(_) -> (true, "error", st_limit, next_cs, cur.consecutive_drops, cur.cooldown_until_unix, 0i64, [])
+                        end
+                    else
+                        if !has_pressure then
+                            match append_reason(reasons_a, PacerReasonRec { kind: "no_pressure", label: "", i64_a: 0i64, i64_b: 0i64, f64_a: 0.0, f64_b: 0.0, flag: false })
+                                Ok(nrs) -> (false, "hold", st_limit, next_cs, 0i64, cur.cooldown_until_unix, 0i64, nrs)
+                                Err(_) -> (true, "error", st_limit, next_cs, 0i64, cur.cooldown_until_unix, 0i64, [])
+                            end
+                        else
+                            if st_limit >= pol.max_concurrency then
+                                match append_reason(reasons_a, PacerReasonRec { kind: "at_max", label: "", i64_a: pol.max_concurrency, i64_b: 0i64, f64_a: 0.0, f64_b: 0.0, flag: false })
+                                    Ok(nrs) -> (false, "hold", st_limit, next_cs, 0i64, cur.cooldown_until_unix, 0i64, nrs)
+                                    Err(_) -> (true, "error", st_limit, next_cs, 0i64, cur.cooldown_until_unix, 0i64, [])
+                                end
+                            else
+                                let next_lim: Int64 = min_i64_v(sat_add_i64(st_limit, pol.additive_step), pol.max_concurrency)
+                                match append_reason(reasons_a, PacerReasonRec { kind: "additive_increase", label: "", i64_a: pol.additive_step, i64_b: backlog, f64_a: 0.0, f64_b: 0.0, flag: false })
+                                    Ok(nrs) -> (false, "increase", next_lim, next_cs, 0i64, cur.cooldown_until_unix, 0i64, nrs)
+                                    Err(_) -> (true, "error", next_lim, next_cs, 0i64, cur.cooldown_until_unix, 0i64, [])
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    if step_res.0 then
+        return pacer_err("reasons_overflow", cur)
+    end
+    let final_limit: Int64 = step_res.2
+    let dispatch_batch: Int64 = if !hard_brake && backlog > 0i64 then
+        min_i64_v(max_i64_v(sat_sub_i64(final_limit, in.active_workers), 0i64), backlog)
+    else
+        0i64
+    end
+    let next_st: PacerStateRec = PacerStateRec {
+        limit: final_limit,
+        clean_streak: step_res.3,
+        consecutive_drops: step_res.4,
+        cooldown_until_unix: step_res.5,
+        initialized: true
+    }
+    PacerStepOut {
+        ok: true,
+        err_code: "",
+        next_state: next_st,
+        action: step_res.1,
+        previous_concurrency: prev,
+        recommended_concurrency: final_limit,
+        recommended_dispatch_batch: dispatch_batch,
+        backoff_ms: step_res.6,
+        pause_non_critical: hard_brake,
+        protect_verifier_reserve: protect_reserve || hard_brake,
+        throttled_buckets: throttled_buckets,
+        clean_window_streak: step_res.3,
+        reasons: step_res.7
+    }
+end
+
+# ===========================================================================
+# fides_gate.go: Standing Policy, Pin Validation & Gate Policy
+# ===========================================================================
+
+export pure fn fides_coverage_rank(cov: Utf8<0, 64>, is_empty: Bool, too_long: Bool, valid_utf8: Bool) -> Int64
+    if is_empty || too_long || !valid_utf8 then
+        return 0i64
+    end
+    if str_eq(cov, "selected") then
+        1i64
+    else
+        if str_eq(cov, "goal_scoped") then
+            2i64
+        else
+            if str_eq(cov, "attested") then
+                3i64
+            else
+                0i64
+            end
+        end
+    end
+end
+
+export record FidesPolicyRec
+    has_min_accepted: Bool
+    min_accepted: Int64
+    has_max_rejected: Bool
+    max_rejected: Int64
+    has_max_incomplete: Bool
+    max_incomplete: Int64
+    has_max_with_dissent: Bool
+    max_with_dissent: Int64
+    has_max_disputed: Bool
+    max_disputed: Int64
+    has_min_witness_families: Bool
+    min_witness_families: Int64
+    has_min_witness_ids: Bool
+    min_witness_ids: Int64
+    has_min_authority_ids: Bool
+    min_authority_ids: Int64
+    require_coverage: Utf8<0, 64>
+    require_coverage_empty: Bool
+    require_coverage_too_long: Bool
+    require_coverage_valid_utf8: Bool
+    require_publication: Bool
+end
+
+export record FidesStandingRec
+    coverage: Utf8<0, 64>
+    coverage_empty: Bool
+    coverage_too_long: Bool
+    coverage_valid_utf8: Bool
+    accepted: UInt64
+    rejected: UInt64
+    incomplete: UInt64
+    with_dissent: UInt64
+    disputed: UInt64
+    witness_families_len: UInt64
+    witness_ids_len: UInt64
+    authority_ids_len: UInt64
+end
+
+export record FidesViolationRec
+    kind: Utf8<0, 64>
+    actual_u64: UInt64
+    limit_i64: Int64
+    actual_cov: Utf8<0, 64>
+    req_cov: Utf8<0, 64>
+end
+
+export record FidesPolicyEvalOut
+    ok: Bool
+    err_field: Utf8<0, 64>
+    err_kind: Utf8<0, 64>
+    violations: Seq<FidesViolationRec, 0, 16>
+end
+
+export pure fn validate_fides_policy(p: FidesPolicyRec) -> GateOutcome
+    if p.has_min_accepted && p.min_accepted < 0i64 then
+        return outcome_err("min_accepted", "fides-standing-gate: policy min_accepted cannot be negative")
+    end
+    if p.has_max_rejected && p.max_rejected < 0i64 then
+        return outcome_err("max_rejected", "fides-standing-gate: policy max_rejected cannot be negative")
+    end
+    if p.has_max_incomplete && p.max_incomplete < 0i64 then
+        return outcome_err("max_incomplete", "fides-standing-gate: policy max_incomplete cannot be negative")
+    end
+    if p.has_max_with_dissent && p.max_with_dissent < 0i64 then
+        return outcome_err("max_with_dissent", "fides-standing-gate: policy max_with_dissent cannot be negative")
+    end
+    if p.has_max_disputed && p.max_disputed < 0i64 then
+        return outcome_err("max_disputed", "fides-standing-gate: policy max_disputed cannot be negative")
+    end
+    if p.has_min_witness_families && p.min_witness_families < 0i64 then
+        return outcome_err("min_witness_families", "fides-standing-gate: policy min_witness_families cannot be negative")
+    end
+    if p.has_min_witness_ids && p.min_witness_ids < 0i64 then
+        return outcome_err("min_witness_ids", "fides-standing-gate: policy min_witness_ids cannot be negative")
+    end
+    if p.has_min_authority_ids && p.min_authority_ids < 0i64 then
+        return outcome_err("min_authority_ids", "fides-standing-gate: policy min_authority_ids cannot be negative")
+    end
+    if !p.require_coverage_empty then
+        if fides_coverage_rank(p.require_coverage, p.require_coverage_empty, p.require_coverage_too_long, p.require_coverage_valid_utf8) == 0i64 then
+            return outcome_err("require_coverage", "fides-standing-gate: invalid require_coverage")
+        end
+    end
+    outcome_ok()
+end
+
+pure fn append_violation(vs: Seq<FidesViolationRec, 0, 16>, v: FidesViolationRec) -> Result<Seq<FidesViolationRec, 0, 16>, Unit>
+    vs.append(v)
+end
+
+pure fn fides_eval_err(field: Utf8<0, 64>, kind: Utf8<0, 64>) -> FidesPolicyEvalOut
+    FidesPolicyEvalOut { ok: false, err_field: field, err_kind: kind, violations: [] }
+end
+
+pure fn step_violation(st: (Bool, Seq<FidesViolationRec, 0, 16>), cond: Bool, v: FidesViolationRec) -> (Bool, Seq<FidesViolationRec, 0, 16>)
+    if st.0 || !cond then
+        return st
+    end
+    let r: Result<Seq<FidesViolationRec, 0, 16>, Unit> = append_violation(st.1, v)
+    match r
+        Ok(xs) -> (false, xs)
+        Err(_) -> (true, [])
+    end
+end
+
+export pure fn evaluate_fides_policy(st: FidesStandingRec, p: FidesPolicyRec) -> FidesPolicyEvalOut
+    let val: GateOutcome = validate_fides_policy(p)
+    if !val.ok then
+        return fides_eval_err(val.err_code, "invalid_policy")
+    end
+    let s0: (Bool, Seq<FidesViolationRec, 0, 16>) = (false, [])
+    let cov_bad: Bool = if !p.require_coverage_empty then
+        let st_rank: Int64 = fides_coverage_rank(st.coverage, st.coverage_empty, st.coverage_too_long, st.coverage_valid_utf8)
+        let req_rank: Int64 = fides_coverage_rank(p.require_coverage, false, p.require_coverage_too_long, p.require_coverage_valid_utf8)
+        st_rank < req_rank
+    else
+        false
+    end
+    let s1: (Bool, Seq<FidesViolationRec, 0, 16>) = step_violation(s0, cov_bad, FidesViolationRec { kind: "require_coverage", actual_u64: 0u64, limit_i64: 0i64, actual_cov: st.coverage, req_cov: p.require_coverage })
+    let s2: (Bool, Seq<FidesViolationRec, 0, 16>) = step_violation(s1, p.has_min_accepted && st.accepted < (p.min_accepted as UInt64), FidesViolationRec { kind: "min_accepted", actual_u64: st.accepted, limit_i64: p.min_accepted, actual_cov: "", req_cov: "" })
+    let s3: (Bool, Seq<FidesViolationRec, 0, 16>) = step_violation(s2, p.has_max_rejected && st.rejected > (p.max_rejected as UInt64), FidesViolationRec { kind: "max_rejected", actual_u64: st.rejected, limit_i64: p.max_rejected, actual_cov: "", req_cov: "" })
+    let s4: (Bool, Seq<FidesViolationRec, 0, 16>) = step_violation(s3, p.has_max_incomplete && st.incomplete > (p.max_incomplete as UInt64), FidesViolationRec { kind: "max_incomplete", actual_u64: st.incomplete, limit_i64: p.max_incomplete, actual_cov: "", req_cov: "" })
+    let s5: (Bool, Seq<FidesViolationRec, 0, 16>) = step_violation(s4, p.has_max_with_dissent && st.with_dissent > (p.max_with_dissent as UInt64), FidesViolationRec { kind: "max_with_dissent", actual_u64: st.with_dissent, limit_i64: p.max_with_dissent, actual_cov: "", req_cov: "" })
+    let s6: (Bool, Seq<FidesViolationRec, 0, 16>) = step_violation(s5, p.has_max_disputed && st.disputed > (p.max_disputed as UInt64), FidesViolationRec { kind: "max_disputed", actual_u64: st.disputed, limit_i64: p.max_disputed, actual_cov: "", req_cov: "" })
+    let s7: (Bool, Seq<FidesViolationRec, 0, 16>) = step_violation(s6, p.has_min_witness_families && st.witness_families_len < (p.min_witness_families as UInt64), FidesViolationRec { kind: "min_witness_families", actual_u64: st.witness_families_len, limit_i64: p.min_witness_families, actual_cov: "", req_cov: "" })
+    let s8: (Bool, Seq<FidesViolationRec, 0, 16>) = step_violation(s7, p.has_min_witness_ids && st.witness_ids_len < (p.min_witness_ids as UInt64), FidesViolationRec { kind: "min_witness_ids", actual_u64: st.witness_ids_len, limit_i64: p.min_witness_ids, actual_cov: "", req_cov: "" })
+    let s9: (Bool, Seq<FidesViolationRec, 0, 16>) = step_violation(s8, p.has_min_authority_ids && st.authority_ids_len < (p.min_authority_ids as UInt64), FidesViolationRec { kind: "min_authority_ids", actual_u64: st.authority_ids_len, limit_i64: p.min_authority_ids, actual_cov: "", req_cov: "" })
+    if s9.0 then
+        return fides_eval_err("", "overflow")
+    end
+    FidesPolicyEvalOut { ok: true, err_field: "", err_kind: "", violations: s9.1 }
+end
+
+export record FidesHexStr
+    val: Utf8<0, 128>
+    empty: Bool
+    too_long: Bool
+    valid_utf8: Bool
+end
+
+export record FidesHandoffPinRec
+    task_id: FidesHexStr
+    result_hash: FidesHexStr
+end
+
+export record FidesAppealPinRec
+    head: FidesHexStr
+    case_task_id: FidesHexStr
+    case_result_hash: FidesHexStr
+end
+
+export record FidesPinsRec
+    subject_id: FidesHexStr
+    handoffs: Seq<FidesHandoffPinRec, 0, 1024>
+    handoffs_overflow: Bool
+    has_goal: Bool
+    goal_id: FidesHexStr
+    plan_head: FidesHexStr
+    has_attestation: Bool
+    attestor_id: FidesHexStr
+    scope_hash: FidesHexStr
+    digest: FidesHexStr
+    revision: UInt64
+    binding_hashes: Seq<FidesHexStr, 0, 1024>
+    bindings_overflow: Bool
+    appeals: Seq<FidesAppealPinRec, 0, 1024>
+    appeals_overflow: Bool
+end
+
+pure fn hex64_ok(h: FidesHexStr) -> Bool
+    is_lower_hex_64(h.val, h.empty, h.too_long, h.valid_utf8)
+end
+
+pure fn concat_256(a: Utf8<0, 256>, b: Utf8<0, 256>) -> (Bool, Utf8<0, 256>)
+    let r: Result<Utf8<0, 256>, Unit> = a.concat(b)
+    match r
+        Ok(s) -> (true, s)
+        Err(_) -> (false, "")
+    end
+end
+
+pure fn make_handoff_key(task_id: Utf8<0, 128>, result_hash: Utf8<0, 128>) -> (Bool, Utf8<0, 256>)
+    let tk: Utf8<0, 256> = task_id
+    let rh: Utf8<0, 256> = result_hash
+    let p1: (Bool, Utf8<0, 256>) = concat_256(tk, ":")
+    if !p1.0 then
+        return (false, "")
+    end
+    concat_256(p1.1, rh)
+end
+
+pure fn add_seen_256(s: Set<Utf8<0, 256>, 1024>, key: Utf8<0, 256>) -> (Bool, Set<Utf8<0, 256>, 1024>)
+    match set_add_256_1024(s, key)
+        Ok(ns) -> (true, ns)
+        Err(_) -> (false, set_new<Utf8<0, 256>, 1024>())
+    end
+end
+
+export pure fn validate_fides_pins(pins: FidesPinsRec) -> GateOutcome
+    if !hex64_ok(pins.subject_id) then
+        return outcome_err("invalid_subject_id", "fides-standing-gate: pins.subject_id must be a lowercase 64-hex public ID")
+    end
+    if pins.handoffs_overflow || pins.bindings_overflow || pins.appeals_overflow then
+        return outcome_err("overflow", "fides-standing-gate: pin list exceeds capacity")
+    end
+    let nh: UInt64 = pins.handoffs.len()
+    if nh == 0u64 then
+        return outcome_err("missing_handoffs", "fides-standing-gate: pins.handoffs must contain at least one HandoffPin")
+    end
+    let h_res: (Bool, Utf8<0, 64>, Int64) = repeat max_iters 1025 with i: UInt64 = 0u64, seen: Set<Utf8<0, 256>, 1024> = set_new<Utf8<0, 256>, 1024>()
+        if i >= nh then
+            break (true, "", -1i64)
+        end
+        let c_seen: Set<Utf8<0, 256>, 1024> = seen
+        let hp: FidesHandoffPinRec = pins.handoffs.get(i).unwrap_or(FidesHandoffPinRec {
+            task_id: FidesHexStr { val: "", empty: true, too_long: false, valid_utf8: true },
+            result_hash: FidesHexStr { val: "", empty: true, too_long: false, valid_utf8: true }
+        })
+        if !hex64_ok(hp.task_id) || !hex64_ok(hp.result_hash) then
+            break (false, "invalid_handoff_pin", i as Int64)
+        end
+        let k_res: (Bool, Utf8<0, 256>) = make_handoff_key(hp.task_id.val, hp.result_hash.val)
+        if !k_res.0 then
+            break (false, "overflow", i as Int64)
+        end
+        if c_seen.has(k_res.1) then
+            break (false, "duplicate_handoff_pin", i as Int64)
+        end
+        let s_res: (Bool, Set<Utf8<0, 256>, 1024>) = add_seen_256(c_seen, k_res.1)
+        if !s_res.0 then
+            break (false, "overflow", i as Int64)
+        end
+        continue(i + 1u64, s_res.1)
+    end
+    if !h_res.0 then
+        if str_eq(h_res.1, "duplicate_handoff_pin") then
+            return outcome_err("duplicate_handoff_pin", "fides: duplicate handoff pin")
+        end
+        if str_eq(h_res.1, "overflow") then
+            return outcome_err("overflow", "fides-standing-gate: pin validation overflow")
+        end
+        return outcome_err_idx("invalid_handoff_pin", "fides-standing-gate: invalid handoff pin", h_res.2)
+    end
+    if pins.has_goal then
+        if !hex64_ok(pins.goal_id) || !hex64_ok(pins.plan_head) then
+            return outcome_err("invalid_goal_pin", "fides-standing-gate: invalid goal pin digests")
+        end
+    end
+    if pins.has_attestation then
+        if !hex64_ok(pins.attestor_id) || !hex64_ok(pins.scope_hash) || !hex64_ok(pins.digest) || pins.revision == 0u64 then
+            return outcome_err("invalid_attestation_pin", "fides-standing-gate: invalid attestation pin fields")
+        end
+        if str_eq(pins.attestor_id.val, pins.subject_id.val) then
+            return outcome_err("self_attestation_pin", "fides-standing-gate: attestation pin attestor cannot equal subject")
+        end
+    end
+    let nb: UInt64 = pins.binding_hashes.len()
+    let b_res: (Bool, Utf8<0, 64>, Int64) = repeat max_iters 1025 with i: UInt64 = 0u64, seen: Set<Utf8<0, 256>, 1024> = set_new<Utf8<0, 256>, 1024>()
+        if i >= nb then
+            break (true, "", -1i64)
+        end
+        let c_seen: Set<Utf8<0, 256>, 1024> = seen
+        let bh: FidesHexStr = pins.binding_hashes.get(i).unwrap_or(FidesHexStr { val: "", empty: true, too_long: false, valid_utf8: true })
+        if !hex64_ok(bh) then
+            break (false, "invalid_binding_hash", i as Int64)
+        end
+        let key: Utf8<0, 256> = bh.val
+        if c_seen.has(key) then
+            break (false, "duplicate_binding_hash", i as Int64)
+        end
+        let s_res: (Bool, Set<Utf8<0, 256>, 1024>) = add_seen_256(c_seen, key)
+        if !s_res.0 then
+            break (false, "overflow", i as Int64)
+        end
+        continue(i + 1u64, s_res.1)
+    end
+    if !b_res.0 then
+        if str_eq(b_res.1, "duplicate_binding_hash") then
+            return outcome_err("duplicate_binding_hash", "fides-standing-gate: duplicate binding hash pin")
+        end
+        if str_eq(b_res.1, "overflow") then
+            return outcome_err("overflow", "fides-standing-gate: binding hash overflow")
+        end
+        return outcome_err_idx("invalid_binding_hash", "fides-standing-gate: invalid binding hash pin", b_res.2)
+    end
+    let na: UInt64 = pins.appeals.len()
+    let a_res: (Bool, Utf8<0, 64>, Int64) = repeat max_iters 1025 with i: UInt64 = 0u64, seen: Set<Utf8<0, 256>, 1024> = set_new<Utf8<0, 256>, 1024>()
+        if i >= na then
+            break (true, "", -1i64)
+        end
+        let c_seen: Set<Utf8<0, 256>, 1024> = seen
+        let ap: FidesAppealPinRec = pins.appeals.get(i).unwrap_or(FidesAppealPinRec {
+            head: FidesHexStr { val: "", empty: true, too_long: false, valid_utf8: true },
+            case_task_id: FidesHexStr { val: "", empty: true, too_long: false, valid_utf8: true },
+            case_result_hash: FidesHexStr { val: "", empty: true, too_long: false, valid_utf8: true }
+        })
+        if !hex64_ok(ap.head) || !hex64_ok(ap.case_task_id) || !hex64_ok(ap.case_result_hash) then
+            break (false, "invalid_appeal_pin", i as Int64)
+        end
+        let key: Utf8<0, 256> = ap.head.val
+        if c_seen.has(key) then
+            break (false, "duplicate_appeal_pin", i as Int64)
+        end
+        let s_res: (Bool, Set<Utf8<0, 256>, 1024>) = add_seen_256(c_seen, key)
+        if !s_res.0 then
+            break (false, "overflow", i as Int64)
+        end
+        continue(i + 1u64, s_res.1)
+    end
+    if !a_res.0 then
+        if str_eq(a_res.1, "duplicate_appeal_pin") then
+            return outcome_err("duplicate_appeal_pin", "fides: duplicate appeal pin")
+        end
+        if str_eq(a_res.1, "overflow") then
+            return outcome_err("overflow", "fides-standing-gate: appeal pin overflow")
+        end
+        return outcome_err_idx("invalid_appeal_pin", "fides-standing-gate: invalid appeal pin", a_res.2)
+    end
+    outcome_ok()
+end
+
+export pure fn check_fides_pin_source_policy(
+    has_inline_raw: Bool,
+    has_inline_b64: Bool,
+    allow_inline_test_pins: Bool,
+    test_only_inline_pins: Bool,
+    submit_review: Bool,
+    pin_path_empty: Bool,
+    trusted_pin_path_empty: Bool,
+    default_pin_path_empty: Bool
+) -> GateOutcome
+    let has_inline: Bool = has_inline_raw || has_inline_b64
+    if has_inline then
+        if !allow_inline_test_pins || !test_only_inline_pins then
+            return outcome_err("inline_pins_forbidden", "fides-standing-gate: inline publisher-supplied pins are forbidden; supply an operator-trusted local pin file via pin_path or trusted_pin_path")
+        end
+        if submit_review then
+            return outcome_err("inline_review_forbidden", "fides-standing-gate: test-only inline pins cannot submit nex_witness_review")
+        end
+        if !pin_path_empty || !trusted_pin_path_empty then
+            return outcome_err("conflicting_pin_source", "fides-standing-gate: cannot combine inline test pins with pin_path or trusted_pin_path")
+        end
+        if has_inline_raw && has_inline_b64 then
+            return outcome_err("ambiguous_inline_pins", "fides-standing-gate: specify only one of pins or pins_base64")
+        end
+        return outcome_ok()
+    end
+    if test_only_inline_pins then
+        return outcome_err("missing_inline_pins", "fides-standing-gate: test_only_inline_pins requires inline pins and test-only engine opt-in")
+    end
+    if !pin_path_empty && !trusted_pin_path_empty then
+        return outcome_err("ambiguous_pin_path", "fides-standing-gate: specify only one of pin_path or trusted_pin_path")
+    end
+    if pin_path_empty && trusted_pin_path_empty && default_pin_path_empty then
+        return outcome_err("missing_pin_path", "fides-standing-gate: operator-trusted local pin file (pin_path or trusted_pin_path) is required (fail closed)")
+    end
+    outcome_ok()
+end
+
+# ===========================================================================
+# Boundary Spec Helpers (driven by gatesw5.fari.spec under eval & go)
+# ===========================================================================
+
+export pure fn spec_hex_and_artifact_bounds() -> Bool
+    let good: Utf8<0, 128> = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let upper: Utf8<0, 128> = "0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef"
+    let h1: Bool = is_lower_hex_64(good, false, false, true)
+    let h2: Bool = !is_lower_hex_64(upper, false, false, true)
+    let h3: Bool = !is_lower_hex_64("", false, true, true)
+    let h4: Bool = !is_lower_hex_64(good, false, false, false)
+    let a1: GateOutcome = verify_mcp_artifact_response(true, true, false, good, false, false, true, good, false, false, true)
+    let a2: GateOutcome = verify_mcp_artifact_response(true, true, true, good, false, false, true, good, false, false, true)
+    let a3: GateOutcome = verify_mcp_artifact_response(true, true, false, good, false, false, true, "", false, true, true)
+    h1 && h2 && h3 && h4 && a1.ok && !a2.ok && !a3.ok
+end
+
+export pure fn spec_content_and_truncate_bounds(len_val: Int64) -> Bool
+    let c1: GateOutcome = eval_content_assertions_policy(ContentAssertionsIn {
+        content_len: len_val,
+        line_count: 1i64,
+        min_bytes: 5i64,
+        max_bytes: 100i64,
+        max_lines: 10i64,
+        want_hash: "",
+        want_hash_empty: true,
+        want_hash_too_long: false,
+        want_hash_valid_utf8: true,
+        got_hash: "",
+        got_hash_empty: true,
+        got_hash_too_long: false,
+        got_hash_valid_utf8: true,
+        missing_found: false,
+        missing_idx: -1i64,
+        banned_found: false,
+        banned_idx: -1i64
+    })
+    let expect_ok: Bool = len_val >= 5i64 && len_val <= 100i64
+    let tp: TruncatePlan = plan_truncate_len(100i64, 10i64)
+    let tp_short: TruncatePlan = plan_truncate_len(100i64, 3i64)
+    (c1.ok == expect_ok) && (tp.keep_len == 7i64 && tp.append_ellipsis) && (tp_short.keep_len == 3i64 && !tp_short.append_ellipsis)
+end
+
+export pure fn spec_pacer_aimd_bounds() -> Bool
+    let pol: PacerPolicyRec = normalize_pacer_policy(PacerPolicyRec {
+        min_concurrency: 0i64,
+        max_concurrency: 0i64,
+        initial_concurrency: 0i64,
+        additive_step: 0i64,
+        decrease_factor: 0.0,
+        soft_quota_floor_pct: 0.0,
+        hard_quota_floor_pct: 0.0,
+        verifier_reserve_pct: 0.0,
+        slow_latency_threshold_ms: 0i64,
+        error_rate_trigger: 0.0,
+        cooldown_seconds: 0i64,
+        clean_windows_to_expand: 0i64
+    })
+    let s0: PacerStateRec = PacerStateRec { limit: 4i64, clean_streak: 0i64, consecutive_drops: 0i64, cooldown_until_unix: 0i64, initialized: true }
+    let r_inc: PacerStepOut = evaluate_pacer_step(PacerStepIn {
+        now_unix: 100i64,
+        ready_tasks: 10i64,
+        active_workers: 2i64,
+        queued_spawns: 2i64,
+        rate_limit_429_count: 0i64,
+        timeout_count: 0i64,
+        error_rate: 0.0,
+        error_rate_is_nan: false,
+        p95_latency_ms: 100i64,
+        policy: pol,
+        buckets: [],
+        buckets_overflow: false
+    }, s0)
+    let r_hard: PacerStepOut = evaluate_pacer_step(PacerStepIn {
+        now_unix: 101i64,
+        ready_tasks: 10i64,
+        active_workers: 2i64,
+        queued_spawns: 0i64,
+        rate_limit_429_count: 0i64,
+        timeout_count: 0i64,
+        error_rate: 0.0,
+        error_rate_is_nan: false,
+        p95_latency_ms: 100i64,
+        policy: pol,
+        buckets: [QuotaBucketRec { bucket_id: "b1", family: "gem", bucket_empty: false, family_empty: false, remaining_pct: 4.0, congested: false, queue_depth: 0i64, verifier_only: false }],
+        buckets_overflow: false
+    }, r_inc.next_state)
+    let r_ov: PacerStepOut = evaluate_pacer_step(PacerStepIn {
+        now_unix: 102i64,
+        ready_tasks: 1i64,
+        active_workers: 0i64,
+        queued_spawns: 0i64,
+        rate_limit_429_count: 0i64,
+        timeout_count: 0i64,
+        error_rate: 0.0,
+        error_rate_is_nan: false,
+        p95_latency_ms: 100i64,
+        policy: pol,
+        buckets: [],
+        buckets_overflow: true
+    }, s0)
+    let big_f: F64 = 1.0e308
+    let ten_f: F64 = 10.0
+    let pos_inf: F64 = big_f * ten_f
+    let nan_v: F64 = pos_inf - pos_inf
+    let r_nan: PacerStepOut = evaluate_pacer_step(PacerStepIn {
+        now_unix: 103i64,
+        ready_tasks: 10i64,
+        active_workers: 2i64,
+        queued_spawns: 2i64,
+        rate_limit_429_count: 0i64,
+        timeout_count: 0i64,
+        error_rate: nan_v,
+        error_rate_is_nan: true,
+        p95_latency_ms: 100i64,
+        policy: pol,
+        buckets: [],
+        buckets_overflow: false
+    }, s0)
+    let r_pinf: PacerStepOut = evaluate_pacer_step(PacerStepIn {
+        now_unix: 104i64,
+        ready_tasks: 10i64,
+        active_workers: 2i64,
+        queued_spawns: 2i64,
+        rate_limit_429_count: 0i64,
+        timeout_count: 0i64,
+        error_rate: pos_inf,
+        error_rate_is_nan: false,
+        p95_latency_ms: 100i64,
+        policy: pol,
+        buckets: [],
+        buckets_overflow: false
+    }, s0)
+    let mx_i64: Int64 = 9223372036854775807i64
+    let r_max: PacerStepOut = evaluate_pacer_step(PacerStepIn {
+        now_unix: 105i64,
+        ready_tasks: mx_i64,
+        active_workers: 1i64,
+        queued_spawns: 1i64,
+        rate_limit_429_count: 0i64,
+        timeout_count: 0i64,
+        error_rate: 0.0,
+        error_rate_is_nan: false,
+        p95_latency_ms: 100i64,
+        policy: pol,
+        buckets: [],
+        buckets_overflow: false
+    }, s0)
+    let ok1: Bool = r_inc.ok && str_eq(r_inc.action, "increase") && r_inc.recommended_concurrency == 5i64
+    let ok2: Bool = r_hard.ok && str_eq(r_hard.action, "pause") && r_hard.pause_non_critical && r_hard.recommended_concurrency == 1i64 && r_hard.recommended_dispatch_batch == 0i64
+    let ok_nan: Bool = r_nan.ok && str_eq(r_nan.action, "increase") && r_nan.recommended_concurrency == 5i64 && r_nan.backoff_ms == 0i64
+    let ok_pinf: Bool = r_pinf.ok && str_eq(r_pinf.action, "decrease") && r_pinf.recommended_concurrency == 2i64 && r_pinf.backoff_ms == 1000i64
+    let ok_max: Bool = r_max.ok && str_eq(r_max.action, "increase") && r_max.recommended_concurrency == 5i64 && r_max.recommended_dispatch_batch == 4i64
+    ok1 && ok2 && !r_ov.ok && ok_nan && ok_pinf && ok_max
+end
+
+export pure fn spec_fides_pin_and_policy_bounds() -> Bool
+    let hex_a: FidesHexStr = FidesHexStr { val: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", empty: false, too_long: false, valid_utf8: true }
+    let hex_b: FidesHexStr = FidesHexStr { val: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", empty: false, too_long: false, valid_utf8: true }
+    let p_ok: GateOutcome = validate_fides_pins(FidesPinsRec {
+        subject_id: hex_a,
+        handoffs: [FidesHandoffPinRec { task_id: hex_a, result_hash: hex_b }],
+        handoffs_overflow: false,
+        has_goal: false,
+        goal_id: FidesHexStr { val: "", empty: true, too_long: false, valid_utf8: true },
+        plan_head: FidesHexStr { val: "", empty: true, too_long: false, valid_utf8: true },
+        has_attestation: true,
+        attestor_id: hex_b,
+        scope_hash: hex_a,
+        digest: hex_b,
+        revision: 1u64,
+        binding_hashes: [hex_a],
+        bindings_overflow: false,
+        appeals: [],
+        appeals_overflow: false
+    })
+    let p_dup: GateOutcome = validate_fides_pins(FidesPinsRec {
+        subject_id: hex_a,
+        handoffs: [
+            FidesHandoffPinRec { task_id: hex_a, result_hash: hex_b },
+            FidesHandoffPinRec { task_id: hex_a, result_hash: hex_b }
+        ],
+        handoffs_overflow: false,
+        has_goal: false,
+        goal_id: FidesHexStr { val: "", empty: true, too_long: false, valid_utf8: true },
+        plan_head: FidesHexStr { val: "", empty: true, too_long: false, valid_utf8: true },
+        has_attestation: false,
+        attestor_id: hex_b,
+        scope_hash: hex_a,
+        digest: hex_b,
+        revision: 0u64,
+        binding_hashes: [],
+        bindings_overflow: false,
+        appeals: [],
+        appeals_overflow: false
+    })
+    let p_self_att: GateOutcome = validate_fides_pins(FidesPinsRec {
+        subject_id: hex_a,
+        handoffs: [FidesHandoffPinRec { task_id: hex_a, result_hash: hex_b }],
+        handoffs_overflow: false,
+        has_goal: false,
+        goal_id: FidesHexStr { val: "", empty: true, too_long: false, valid_utf8: true },
+        plan_head: FidesHexStr { val: "", empty: true, too_long: false, valid_utf8: true },
+        has_attestation: true,
+        attestor_id: hex_a,
+        scope_hash: hex_a,
+        digest: hex_b,
+        revision: 1u64,
+        binding_hashes: [],
+        bindings_overflow: false,
+        appeals: [],
+        appeals_overflow: false
+    })
+    let pol: FidesPolicyRec = FidesPolicyRec {
+        has_min_accepted: true, min_accepted: 2i64,
+        has_max_rejected: true, max_rejected: 0i64,
+        has_max_incomplete: false, max_incomplete: 0i64,
+        has_max_with_dissent: false, max_with_dissent: 0i64,
+        has_max_disputed: false, max_disputed: 0i64,
+        has_min_witness_families: false, min_witness_families: 0i64,
+        has_min_witness_ids: false, min_witness_ids: 0i64,
+        has_min_authority_ids: false, min_authority_ids: 0i64,
+        require_coverage: "attested", require_coverage_empty: false, require_coverage_too_long: false, require_coverage_valid_utf8: true,
+        require_publication: false
+    }
+    let st_bad: FidesStandingRec = FidesStandingRec {
+        coverage: "selected", coverage_empty: false, coverage_too_long: false, coverage_valid_utf8: true,
+        accepted: 1u64, rejected: 1u64, incomplete: 0u64, with_dissent: 0u64, disputed: 0u64,
+        witness_families_len: 1u64, witness_ids_len: 1u64, authority_ids_len: 0u64
+    }
+    let ev: FidesPolicyEvalOut = evaluate_fides_policy(st_bad, pol)
+    let src_bad: GateOutcome = check_fides_pin_source_policy(true, false, false, true, false, true, true, true)
+    let ok_dup: Bool = !p_dup.ok && str_eq(p_dup.err_code, "duplicate_handoff_pin")
+    let ok_att: Bool = !p_self_att.ok && str_eq(p_self_att.err_code, "self_attestation_pin")
+    p_ok.ok && ok_dup && ok_att && ev.ok && ev.violations.len() == 3u64 && !src_bad.ok
+end
+

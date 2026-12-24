@@ -17,6 +17,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/WillBeebe/nectere-extensions/helpers/internal/gatesw5"
 	"github.com/WillBeebe/nectere/v2/exthelper"
 	"github.com/WillBeebe/nectere/v2/fides"
 	"github.com/WillBeebe/nexum/v3/nex"
@@ -55,29 +56,59 @@ type FidesStandingPolicy struct {
 	RequirePublication bool   `json:"require_publication,omitempty"`
 }
 
+func toF5FidesPolicy(p FidesStandingPolicy) gatesw5.FidesPolicyRec {
+	reqCovTrim := strings.TrimSpace(p.RequireCoverage)
+	covVal, covEmpty, covTooLong, covUTF8 := gatesStrMeta(reqCovTrim, 64)
+	rec := gatesw5.FidesPolicyRec{
+		RequireCoverage:          covVal,
+		RequireCoverageEmpty:     covEmpty,
+		RequireCoverageTooLong:   covTooLong,
+		RequireCoverageValidUtf8: covUTF8,
+		RequirePublication:       p.RequirePublication,
+	}
+	if p.MinAccepted != nil {
+		rec.HasMinAccepted, rec.MinAccepted = true, *p.MinAccepted
+	}
+	if p.MaxRejected != nil {
+		rec.HasMaxRejected, rec.MaxRejected = true, *p.MaxRejected
+	}
+	if p.MaxIncomplete != nil {
+		rec.HasMaxIncomplete, rec.MaxIncomplete = true, *p.MaxIncomplete
+	}
+	if p.MaxWithDissent != nil {
+		rec.HasMaxWithDissent, rec.MaxWithDissent = true, *p.MaxWithDissent
+	}
+	if p.MaxDisputed != nil {
+		rec.HasMaxDisputed, rec.MaxDisputed = true, *p.MaxDisputed
+	}
+	if p.MinWitnessFamilies != nil {
+		rec.HasMinWitnessFamilies, rec.MinWitnessFamilies = true, *p.MinWitnessFamilies
+	}
+	if p.MinWitnessIDs != nil {
+		rec.HasMinWitnessIds, rec.MinWitnessIds = true, *p.MinWitnessIDs
+	}
+	if p.MinAuthorityIDs != nil {
+		rec.HasMinAuthorityIds, rec.MinAuthorityIds = true, *p.MinAuthorityIDs
+	}
+	return rec
+}
+
+func toF5HexStr(s string) gatesw5.FidesHexStr {
+	val, empty, tooLong, validUTF8 := gatesStrMeta(s, 128)
+	return gatesw5.FidesHexStr{Val: val, Empty: empty, TooLong: tooLong, ValidUtf8: validUTF8}
+}
+
 // Validate checks that policy thresholds are non-negative and require_coverage is known.
 func (p FidesStandingPolicy) Validate() error {
-	for _, tc := range []struct {
-		name string
-		val  *int64
-	}{
-		{"min_accepted", p.MinAccepted},
-		{"max_rejected", p.MaxRejected},
-		{"max_incomplete", p.MaxIncomplete},
-		{"max_with_dissent", p.MaxWithDissent},
-		{"max_disputed", p.MaxDisputed},
-		{"min_witness_families", p.MinWitnessFamilies},
-		{"min_witness_ids", p.MinWitnessIDs},
-		{"min_authority_ids", p.MinAuthorityIDs},
-	} {
-		if tc.val != nil && *tc.val < 0 {
-			return fmt.Errorf("fides-standing-gate: policy %s cannot be negative", tc.name)
-		}
+	out, err := gatesw5.TryValidateFidesPolicy(toF5FidesPolicy(p))
+	if err != nil {
+		return err
 	}
-	if cov := strings.TrimSpace(p.RequireCoverage); cov != "" {
-		if fidesCoverageRank(fides.Coverage(cov)) == 0 {
+	if !out.Ok {
+		if out.ErrCode == "require_coverage" {
 			return fmt.Errorf("fides-standing-gate: invalid require_coverage %q (want selected|goal_scoped|attested)", p.RequireCoverage)
 		}
+		return fmt.Errorf("fides-standing-gate: policy %s cannot be negative", out.ErrCode)
 	}
 	return nil
 }
@@ -195,38 +226,59 @@ func (e *FidesGateEngine) lookupEnv(key string) string {
 // EvaluateFidesPolicy checks a verified fides.Standing against operator thresholds
 // and returns all deterministic policy violations.
 func EvaluateFidesPolicy(standing fides.Standing, policy FidesStandingPolicy) ([]string, error) {
-	if err := policy.Validate(); err != nil {
+	scVal, scEmpty, scTooLong, scUTF8 := gatesStrMeta(string(standing.Coverage), 64)
+	res, err := gatesw5.TryEvaluateFidesPolicy(gatesw5.FidesStandingRec{
+		Coverage:           scVal,
+		CoverageEmpty:      scEmpty,
+		CoverageTooLong:    scTooLong,
+		CoverageValidUtf8:  scUTF8,
+		Accepted:           standing.Accepted,
+		Rejected:           standing.Rejected,
+		Incomplete:         standing.Incomplete,
+		WithDissent:        standing.WithDissent,
+		Disputed:           standing.Disputed,
+		WitnessFamiliesLen: uint64(len(standing.WitnessFamilies)),
+		WitnessIdsLen:      uint64(len(standing.WitnessIDs)),
+		AuthorityIdsLen:    uint64(len(standing.AuthorityIDs)),
+	}, toF5FidesPolicy(policy))
+	if err != nil {
 		return nil, err
 	}
-	var violations []string
-	if reqCov := fides.Coverage(strings.TrimSpace(policy.RequireCoverage)); reqCov != "" {
-		if fidesCoverageRank(standing.Coverage) < fidesCoverageRank(reqCov) {
-			violations = append(violations, fmt.Sprintf("coverage %q below required %q", standing.Coverage, reqCov))
+	if !res.Ok {
+		if res.ErrField == "require_coverage" {
+			return nil, fmt.Errorf("fides-standing-gate: invalid require_coverage %q (want selected|goal_scoped|attested)", policy.RequireCoverage)
 		}
+		if res.ErrKind == "invalid_policy" {
+			return nil, fmt.Errorf("fides-standing-gate: policy %s cannot be negative", res.ErrField)
+		}
+		return nil, errors.New("fides-standing-gate: policy evaluation overflow")
 	}
-	if policy.MinAccepted != nil && standing.Accepted < uint64(*policy.MinAccepted) {
-		violations = append(violations, fmt.Sprintf("accepted=%d < min_accepted=%d", standing.Accepted, *policy.MinAccepted))
+	if len(res.Violations) == 0 {
+		return nil, nil
 	}
-	if policy.MaxRejected != nil && standing.Rejected > uint64(*policy.MaxRejected) {
-		violations = append(violations, fmt.Sprintf("rejected=%d > max_rejected=%d", standing.Rejected, *policy.MaxRejected))
-	}
-	if policy.MaxIncomplete != nil && standing.Incomplete > uint64(*policy.MaxIncomplete) {
-		violations = append(violations, fmt.Sprintf("incomplete=%d > max_incomplete=%d", standing.Incomplete, *policy.MaxIncomplete))
-	}
-	if policy.MaxWithDissent != nil && standing.WithDissent > uint64(*policy.MaxWithDissent) {
-		violations = append(violations, fmt.Sprintf("with_dissent=%d > max_with_dissent=%d", standing.WithDissent, *policy.MaxWithDissent))
-	}
-	if policy.MaxDisputed != nil && standing.Disputed > uint64(*policy.MaxDisputed) {
-		violations = append(violations, fmt.Sprintf("disputed=%d > max_disputed=%d", standing.Disputed, *policy.MaxDisputed))
-	}
-	if policy.MinWitnessFamilies != nil && uint64(len(standing.WitnessFamilies)) < uint64(*policy.MinWitnessFamilies) {
-		violations = append(violations, fmt.Sprintf("witness_families=%d < min_witness_families=%d", len(standing.WitnessFamilies), *policy.MinWitnessFamilies))
-	}
-	if policy.MinWitnessIDs != nil && uint64(len(standing.WitnessIDs)) < uint64(*policy.MinWitnessIDs) {
-		violations = append(violations, fmt.Sprintf("witness_ids=%d < min_witness_ids=%d", len(standing.WitnessIDs), *policy.MinWitnessIDs))
-	}
-	if policy.MinAuthorityIDs != nil && uint64(len(standing.AuthorityIDs)) < uint64(*policy.MinAuthorityIDs) {
-		violations = append(violations, fmt.Sprintf("authority_ids=%d < min_authority_ids=%d", len(standing.AuthorityIDs), *policy.MinAuthorityIDs))
+	reqCovTrim := strings.TrimSpace(policy.RequireCoverage)
+	violations := make([]string, 0, len(res.Violations))
+	for _, v := range res.Violations {
+		switch v.Kind {
+		case "require_coverage":
+			violations = append(violations, fmt.Sprintf("coverage %q below required %q", standing.Coverage, reqCovTrim))
+		case "min_accepted":
+			violations = append(violations, fmt.Sprintf("accepted=%d < min_accepted=%d", v.ActualU64, v.LimitI64))
+		case "max_rejected":
+			violations = append(violations, fmt.Sprintf("rejected=%d > max_rejected=%d", v.ActualU64, v.LimitI64))
+		case "max_incomplete":
+			violations = append(violations, fmt.Sprintf("incomplete=%d > max_incomplete=%d", v.ActualU64, v.LimitI64))
+		case "max_with_dissent":
+			violations = append(violations, fmt.Sprintf("with_dissent=%d > max_with_dissent=%d", v.ActualU64, v.LimitI64))
+		case "max_disputed":
+			violations = append(violations, fmt.Sprintf("disputed=%d > max_disputed=%d", v.ActualU64, v.LimitI64))
+		case "min_witness_families":
+			violations = append(violations, fmt.Sprintf("witness_families=%d < min_witness_families=%d", v.ActualU64, v.LimitI64))
+		case "min_witness_ids":
+			violations = append(violations, fmt.Sprintf("witness_ids=%d < min_witness_ids=%d", v.ActualU64, v.LimitI64))
+		case "min_authority_ids":
+			violations = append(violations, fmt.Sprintf("authority_ids=%d < min_authority_ids=%d", v.ActualU64, v.LimitI64))
+		}
 	}
 	return violations, nil
 }
@@ -595,12 +647,18 @@ func runFidesArtifactCheck(ctx context.Context, client exthelper.SidecarClient, 
 	defer func() { res.DurationMs = time.Since(start).Milliseconds() }()
 	kind := strings.ToLower(strings.TrimSpace(chk.Kind))
 	res = GateCheckResult{Name: name, Kind: kind, Required: derefOr(chk.Required, true)}
-	if kind != "artifact_check" {
-		res.Detail = fmt.Sprintf("unsupported check kind %q (fides-standing-gate allows artifact_check only)", chk.Kind)
+	kVal, kEmpty, kTooLong, kUTF8 := gatesStrMeta(kind, 64)
+	cOut, cErr := gatesw5.TryValidateFidesArtifactCheckSpec(kVal, kEmpty, kTooLong, kUTF8, strings.TrimSpace(chk.Path) == "")
+	if cErr != nil {
+		res.Detail = cErr.Error()
 		return
 	}
-	if strings.TrimSpace(chk.Path) != "" {
-		res.Detail = "filesystem path reads are not permitted by fides-standing-gate checks"
+	if !cOut.Ok {
+		if cOut.ErrCode == "unsupported_kind" {
+			res.Detail = fmt.Sprintf("unsupported check kind %q (fides-standing-gate allows artifact_check only)", chk.Kind)
+		} else {
+			res.Detail = cOut.Message
+		}
 		return
 	}
 	var content string
@@ -632,20 +690,20 @@ func (e *FidesGateEngine) loadTrustedPins(auth exthelper.ExecAuthEnvelope, req e
 	hasInline := hasInlineRaw || hasInlineB64
 	pinPath := strings.TrimSpace(payload.PinPath)
 	trustedPinPath := strings.TrimSpace(payload.TrustedPinPath)
+	trustedRoot := firstNonEmpty(e.TrustedPinRoot, e.lookupEnv(FidesPinRootEnv), auth.WorkspaceRoot, req.WorkspaceRoot)
+	defaultPinPath := ""
+	if !hasInline && pinPath == "" && trustedPinPath == "" {
+		defaultPinPath = firstNonEmpty(e.TrustedPinPath, e.lookupEnv(FidesPinPathEnv))
+	}
+	srcOut, srcErr := gatesw5.TryCheckFidesPinSourcePolicy(
+		hasInlineRaw, hasInlineB64, e.AllowInlineTestPins, payload.TestOnlyInlinePins,
+		submitReview, pinPath == "", trustedPinPath == "", defaultPinPath == "",
+	)
+	if err := gatesOutcomeErr(srcOut, srcErr, "pin source policy check failed"); err != nil {
+		return fides.Pins{}, "", "", err
+	}
 
 	if hasInline {
-		if !e.AllowInlineTestPins || !payload.TestOnlyInlinePins {
-			return fides.Pins{}, "", "", errors.New("fides-standing-gate: inline publisher-supplied pins are forbidden; supply an operator-trusted local pin file via pin_path or trusted_pin_path")
-		}
-		if submitReview {
-			return fides.Pins{}, "", "", errors.New("fides-standing-gate: test-only inline pins cannot submit nex_witness_review")
-		}
-		if pinPath != "" || trustedPinPath != "" {
-			return fides.Pins{}, "", "", errors.New("fides-standing-gate: cannot combine inline test pins with pin_path or trusted_pin_path")
-		}
-		if hasInlineRaw && hasInlineB64 {
-			return fides.Pins{}, "", "", errors.New("fides-standing-gate: specify only one of pins or pins_base64")
-		}
 		var raw []byte
 		if hasInlineRaw {
 			raw = bytes.Clone(payload.Pins)
@@ -662,19 +720,7 @@ func (e *FidesGateEngine) loadTrustedPins(auth exthelper.ExecAuthEnvelope, req e
 		return decodeAndValidateFidesPins(raw, payload.ExpectedPinSHA256, "test_only_inline_pins")
 	}
 
-	if payload.TestOnlyInlinePins {
-		return fides.Pins{}, "", "", errors.New("fides-standing-gate: test_only_inline_pins requires inline pins and test-only engine opt-in")
-	}
-	if pinPath != "" && trustedPinPath != "" {
-		return fides.Pins{}, "", "", errors.New("fides-standing-gate: specify only one of pin_path or trusted_pin_path")
-	}
-
-	trustedRoot := firstNonEmpty(e.TrustedPinRoot, e.lookupEnv(FidesPinRootEnv), auth.WorkspaceRoot, req.WorkspaceRoot)
 	if pinPath == "" && trustedPinPath == "" {
-		defaultPinPath := firstNonEmpty(e.TrustedPinPath, e.lookupEnv(FidesPinPathEnv))
-		if defaultPinPath == "" {
-			return fides.Pins{}, "", "", errors.New("fides-standing-gate: operator-trusted local pin file (pin_path or trusted_pin_path) is required (fail closed)")
-		}
 		if filepath.IsAbs(defaultPinPath) {
 			trustedPinPath = defaultPinPath
 		} else {
@@ -714,55 +760,61 @@ func decodeAndValidateFidesPins(raw []byte, expectedSHA, source string) (fides.P
 }
 
 func fidesValidatePins(pins fides.Pins) error {
-	if !isLowerHex64(pins.SubjectID) {
-		return errors.New("fides-standing-gate: pins.subject_id must be a lowercase 64-hex public ID")
+	if len(pins.Handoffs) > 1024 || len(pins.BindingHashes) > 1024 || len(pins.Appeals) > 1024 {
+		return errors.New("fides-standing-gate: pin list exceeds capacity")
 	}
-	if len(pins.Handoffs) == 0 {
-		return errors.New("fides-standing-gate: pins.handoffs must contain at least one HandoffPin")
-	}
-	seenHandoffs := make(map[fides.HandoffPin]bool, len(pins.Handoffs))
+	handoffs := make([]gatesw5.FidesHandoffPinRec, len(pins.Handoffs))
 	for i, hp := range pins.Handoffs {
-		if !isLowerHex64(hp.TaskID) || !isLowerHex64(hp.ResultHash) {
-			return fmt.Errorf("fides-standing-gate: invalid handoff pin at index %d", i)
+		handoffs[i] = gatesw5.FidesHandoffPinRec{
+			TaskId:     toF5HexStr(hp.TaskID),
+			ResultHash: toF5HexStr(hp.ResultHash),
 		}
-		if seenHandoffs[hp] {
-			return errors.New("fides: duplicate handoff pin")
+	}
+	bindings := make([]gatesw5.FidesHexStr, len(pins.BindingHashes))
+	for i, bh := range pins.BindingHashes {
+		bindings[i] = toF5HexStr(bh)
+	}
+	appeals := make([]gatesw5.FidesAppealPinRec, len(pins.Appeals))
+	for i, ap := range pins.Appeals {
+		appeals[i] = gatesw5.FidesAppealPinRec{
+			Head:           toF5HexStr(ap.Head),
+			CaseTaskId:     toF5HexStr(ap.Case.TaskID),
+			CaseResultHash: toF5HexStr(ap.Case.ResultHash),
 		}
-		seenHandoffs[hp] = true
+	}
+	rec := gatesw5.FidesPinsRec{
+		SubjectId:     toF5HexStr(pins.SubjectID),
+		Handoffs:      handoffs,
+		BindingHashes: bindings,
+		Appeals:       appeals,
 	}
 	if pins.Goal != nil {
-		if !isLowerHex64(pins.Goal.GoalID) || !isLowerHex64(pins.Goal.PlanHead) {
-			return errors.New("fides-standing-gate: invalid goal pin digests")
-		}
+		rec.HasGoal = true
+		rec.GoalId = toF5HexStr(pins.Goal.GoalID)
+		rec.PlanHead = toF5HexStr(pins.Goal.PlanHead)
 	}
 	if pins.Attestation != nil {
-		ap := pins.Attestation
-		if !isLowerHex64(ap.AttestorID) || !isLowerHex64(ap.ScopeHash) || !isLowerHex64(ap.Digest) || ap.Revision == 0 {
-			return errors.New("fides-standing-gate: invalid attestation pin fields")
-		}
-		if ap.AttestorID == pins.SubjectID {
-			return errors.New("fides-standing-gate: attestation pin attestor cannot equal subject")
-		}
+		rec.HasAttestation = true
+		rec.AttestorId = toF5HexStr(pins.Attestation.AttestorID)
+		rec.ScopeHash = toF5HexStr(pins.Attestation.ScopeHash)
+		rec.Digest = toF5HexStr(pins.Attestation.Digest)
+		rec.Revision = pins.Attestation.Revision
 	}
-	seenBindings := make(map[string]bool, len(pins.BindingHashes))
-	for i, bh := range pins.BindingHashes {
-		if !isLowerHex64(bh) {
-			return fmt.Errorf("fides-standing-gate: invalid binding hash pin at index %d", i)
-		}
-		if seenBindings[bh] {
-			return errors.New("fides-standing-gate: duplicate binding hash pin")
-		}
-		seenBindings[bh] = true
+	out, err := gatesw5.TryValidateFidesPins(rec)
+	if err != nil {
+		return err
 	}
-	seenAppeals := make(map[string]bool, len(pins.Appeals))
-	for i, ap := range pins.Appeals {
-		if !isLowerHex64(ap.Head) || !isLowerHex64(ap.Case.TaskID) || !isLowerHex64(ap.Case.ResultHash) {
-			return fmt.Errorf("fides-standing-gate: invalid appeal pin at index %d", i)
+	if !out.Ok {
+		switch out.ErrCode {
+		case "invalid_handoff_pin":
+			return fmt.Errorf("fides-standing-gate: invalid handoff pin at index %d", out.Index)
+		case "invalid_binding_hash":
+			return fmt.Errorf("fides-standing-gate: invalid binding hash pin at index %d", out.Index)
+		case "invalid_appeal_pin":
+			return fmt.Errorf("fides-standing-gate: invalid appeal pin at index %d", out.Index)
+		default:
+			return errors.New(out.Message)
 		}
-		if seenAppeals[ap.Head] {
-			return errors.New("fides: duplicate appeal pin")
-		}
-		seenAppeals[ap.Head] = true
 	}
 	return nil
 }
@@ -973,16 +1025,12 @@ func loadFidesPublication(payload FidesGatePayload) (fides.Publication, bool, er
 }
 
 func fidesCoverageRank(c fides.Coverage) int {
-	switch c {
-	case fides.Selected:
-		return 1
-	case fides.GoalScoped:
-		return 2
-	case fides.Attested:
-		return 3
-	default:
+	val, empty, tooLong, validUTF8 := gatesStrMeta(string(c), 64)
+	r, err := gatesw5.TryFidesCoverageRank(val, empty, tooLong, validUTF8)
+	if err != nil {
 		return 0
 	}
+	return int(r)
 }
 
 func formatFidesAssessment(action, taskName string, out FidesGateResult, note string) string {
@@ -1075,8 +1123,9 @@ func fidesStrictDecode(data []byte, dst any, requireLowerKeys bool) error {
 }
 
 func fidesValidateJSONValue(dec *json.Decoder, tok json.Token, depth int, requireLowerKeys, outerEnvelope bool) error {
-	if depth > maxFidesJSONDepth {
-		return errors.New("JSON nesting exceeds 64 levels")
+	out, err := gatesw5.TryCheckJsonDecodeState(true, int64(depth), maxFidesJSONDepth, false, true, false)
+	if err := gatesOutcomeErr(out, err, "JSON nesting exceeds 64 levels"); err != nil {
+		return err
 	}
 	d, ok := tok.(json.Delim)
 	if !ok {
@@ -1091,15 +1140,19 @@ func fidesValidateJSONValue(dec *json.Decoder, tok json.Token, depth int, requir
 				return err
 			}
 			key, ok := kt.(string)
-			if !ok {
-				return errors.New("object key must be a string")
-			}
 			lower := strings.ToLower(key)
-			if seen[lower] {
-				return fmt.Errorf("duplicate or case-variant JSON key %q", key)
+			kOut, kErr := gatesw5.TryCheckJsonKeyPolicy(ok, key == lower, seen[lower], requireLowerKeys)
+			if !ok {
+				return gatesOutcomeErr(kOut, kErr, "object key must be a string")
 			}
-			if requireLowerKeys && key != lower {
-				return fmt.Errorf("non-lowercase JSON key %q", key)
+			if kErr != nil {
+				return kErr
+			}
+			if !kOut.Ok {
+				if kOut.ErrCode == "non_lowercase_key" {
+					return fmt.Errorf("non-lowercase JSON key %q", key)
+				}
+				return fmt.Errorf("duplicate or case-variant JSON key %q", key)
 			}
 			seen[lower] = true
 			vt, err := dec.Token()

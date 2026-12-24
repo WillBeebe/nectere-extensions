@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/WillBeebe/nectere-extensions/helpers/internal/gatesw5"
 	"github.com/WillBeebe/nectere/v2/exthelper"
 )
 
@@ -154,97 +155,126 @@ func (e *PacerEngine) HandleTurn(ctx context.Context, client exthelper.SidecarCl
 }
 
 func (e *PacerEngine) evaluate(scopeKey string, in PacerInput, now time.Time) PacerDecision {
-	pol := normalizePacerPolicy(in.Policy)
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	st := e.states[scopeKey]
+	var curRec gatesw5.PacerStateRec
+	if st != nil {
+		curRec = gatesw5.PacerStateRec{
+			Limit:             int64(st.limit),
+			CleanStreak:       int64(st.cleanStreak),
+			ConsecutiveDrops:  int64(st.consecutiveDrops),
+			CooldownUntilUnix: st.cooldownUntilUnix,
+			Initialized:       st.initialized,
+		}
+	}
+
+	overflow := len(in.QuotaBuckets) > 256
+	bucketsIn := make([]gatesw5.QuotaBucketRec, 0, min(len(in.QuotaBuckets), 256))
+	for i := 0; i < len(in.QuotaBuckets) && i < 256 && !overflow; i++ {
+		b := in.QuotaBuckets[i]
+		bTrim := strings.TrimSpace(b.BucketID)
+		fTrim := strings.TrimSpace(b.Family)
+		bVal, bEmpty, bTL, bU8 := gatesStrMeta(bTrim, 256)
+		fVal, fEmpty, fTL, fU8 := gatesStrMeta(fTrim, 128)
+		if bTL || !bU8 || (bEmpty && (fTL || !fU8)) {
+			overflow = true
+			break
+		}
+		bucketsIn = append(bucketsIn, gatesw5.QuotaBucketRec{
+			BucketId:     bVal,
+			Family:       fVal,
+			BucketEmpty:  bEmpty,
+			FamilyEmpty:  fEmpty,
+			RemainingPct: b.RemainingPct,
+			Congested:    b.Congested,
+			QueueDepth:   int64(i),
+			VerifierOnly: b.VerifierOnly,
+		})
+	}
+	stepOut, err := gatesw5.TryEvaluatePacerStep(gatesw5.PacerStepIn{
+		NowUnix:           now.Unix(),
+		ReadyTasks:        int64(in.ReadyTasks),
+		ActiveWorkers:     int64(in.ActiveWorkers),
+		QueuedSpawns:      int64(in.QueuedSpawns),
+		RateLimit429Count: int64(in.RateLimit429Count),
+		TimeoutCount:      int64(in.TimeoutCount),
+		ErrorRate:         in.ErrorRate,
+		ErrorRateIsNan:    math.IsNaN(in.ErrorRate),
+		P95LatencyMs:      in.P95LatencyMs,
+		Policy:            toF5PacerPolicy(in.Policy),
+		Buckets:           bucketsIn,
+		BucketsOverflow:   overflow,
+	}, curRec)
+	if err != nil || !stepOut.Ok {
+		return e.evaluateFallback(scopeKey, in, now)
+	}
+
 	if st == nil {
-		st = &pacerScopeState{limit: min(max(pol.InitialConcurrency, pol.MinConcurrency), pol.MaxConcurrency), initialized: true}
+		st = &pacerScopeState{}
 		e.states[scopeKey] = st
 	}
-	prev := st.limit
-	var reasons, throttledBuckets []string
-	var hardBrake, softDecrease, protectReserve bool
+	st.limit = int(stepOut.NextState.Limit)
+	st.cleanStreak = int(stepOut.NextState.CleanStreak)
+	st.consecutiveDrops = int(stepOut.NextState.ConsecutiveDrops)
+	st.cooldownUntilUnix = stepOut.NextState.CooldownUntilUnix
+	st.initialized = stepOut.NextState.Initialized
 
-	addSignal := func(cond bool, msg string) {
-		if cond {
-			softDecrease, reasons = true, append(reasons, msg)
+	bucketLabel := func(r gatesw5.PacerReasonRec) string {
+		if r.I64A >= 0 && int(r.I64A) < len(in.QuotaBuckets) {
+			b := in.QuotaBuckets[r.I64A]
+			return firstNonEmpty(b.BucketID, b.Family, "bucket")
 		}
+		return r.Label
 	}
-	addSignal(in.RateLimit429Count > 0, fmt.Sprintf("429_rate_limits=%d", in.RateLimit429Count))
-	addSignal(in.TimeoutCount > 0, fmt.Sprintf("timeouts=%d", in.TimeoutCount))
-	addSignal(in.ErrorRate >= pol.ErrorRateTrigger, fmt.Sprintf("error_rate=%.2f>=%.2f", in.ErrorRate, pol.ErrorRateTrigger))
-	addSignal(in.P95LatencyMs > pol.SlowLatencyThreshold, fmt.Sprintf("p95_latency_ms=%d>%d", in.P95LatencyMs, pol.SlowLatencyThreshold))
-
-	buckets := slices.Clone(in.QuotaBuckets)
-	slices.SortFunc(buckets, func(a, b QuotaBucketSample) int { return cmp.Compare(a.BucketID, b.BucketID) })
-	for _, b := range buckets {
-		id := firstNonEmpty(b.BucketID, b.Family, "bucket")
-		if b.RemainingPct <= pol.HardQuotaFloorPct {
-			hardBrake, throttledBuckets, reasons = true, append(throttledBuckets, id), append(reasons, fmt.Sprintf("bucket %s remaining=%.1f%%<=hard_floor=%.1f%%", id, b.RemainingPct, pol.HardQuotaFloorPct))
-			continue
-		}
-		if b.RemainingPct <= pol.SoftQuotaFloorPct || b.Congested {
-			softDecrease, throttledBuckets, reasons = true, append(throttledBuckets, id), append(reasons, fmt.Sprintf("bucket %s soft_throttle remaining=%.1f%% congested=%v", id, b.RemainingPct, b.Congested))
-		}
-		if b.RemainingPct <= pol.VerifierReservePct && !b.VerifierOnly {
-			protectReserve, reasons = true, append(reasons, fmt.Sprintf("bucket %s within verifier_reserve=%.1f%%", id, pol.VerifierReservePct))
-		}
-	}
-
-	action, backoffMs := "hold", int64(0)
-	switch {
-	case hardBrake:
-		action, st.limit = "pause", pol.MinConcurrency
-	case softDecrease:
-		action = "decrease"
-		next := int(math.Floor(float64(st.limit) * pol.DecreaseFactor))
-		if next >= st.limit && st.limit > pol.MinConcurrency {
-			next = st.limit - 1
-		}
-		st.limit = max(next, pol.MinConcurrency)
-	default:
-		st.cleanStreak++
-		backlog := in.ReadyTasks + in.QueuedSpawns
-		hasPressure := backlog > 0 && (in.ActiveWorkers+backlog > st.limit || in.QueuedSpawns > 0 || in.ReadyTasks > in.ActiveWorkers)
-		switch {
-		case st.cooldownUntilUnix > 0 && now.Unix() < st.cooldownUntilUnix:
-			reasons = append(reasons, fmt.Sprintf("cooldown_active_remaining_s=%d", st.cooldownUntilUnix-now.Unix()))
-		case protectReserve:
+	var throttledBuckets []string
+	reasons := make([]string, 0, len(stepOut.Reasons))
+	for _, r := range stepOut.Reasons {
+		switch r.Kind {
+		case "429":
+			reasons = append(reasons, fmt.Sprintf("429_rate_limits=%d", r.I64A))
+		case "timeouts":
+			reasons = append(reasons, fmt.Sprintf("timeouts=%d", r.I64A))
+		case "error_rate":
+			reasons = append(reasons, fmt.Sprintf("error_rate=%.2f>=%.2f", r.F64A, r.F64B))
+		case "p95_latency":
+			reasons = append(reasons, fmt.Sprintf("p95_latency_ms=%d>%d", r.I64A, r.I64B))
+		case "bucket_hard":
+			id := bucketLabel(r)
+			throttledBuckets = append(throttledBuckets, id)
+			reasons = append(reasons, fmt.Sprintf("bucket %s remaining=%.1f%%<=hard_floor=%.1f%%", id, r.F64A, r.F64B))
+		case "bucket_soft":
+			id := bucketLabel(r)
+			throttledBuckets = append(throttledBuckets, id)
+			reasons = append(reasons, fmt.Sprintf("bucket %s soft_throttle remaining=%.1f%% congested=%v", id, r.F64A, r.Flag))
+		case "bucket_reserve":
+			reasons = append(reasons, fmt.Sprintf("bucket %s within verifier_reserve=%.1f%%", bucketLabel(r), r.F64B))
+		case "cooldown":
+			reasons = append(reasons, fmt.Sprintf("cooldown_active_remaining_s=%d", r.I64A))
+		case "protect_reserve":
 			reasons = append(reasons, "holding expansion to protect verifier quota reserve")
-		case st.cleanStreak < pol.CleanWindowsToExpand:
-			reasons = append(reasons, fmt.Sprintf("clean_streak=%d<%d", st.cleanStreak, pol.CleanWindowsToExpand))
-		case !hasPressure:
-			st.consecutiveDrops, reasons = 0, append(reasons, "no backlog pressure")
-		case st.limit >= pol.MaxConcurrency:
-			st.consecutiveDrops, reasons = 0, append(reasons, fmt.Sprintf("at_max_concurrency=%d", pol.MaxConcurrency))
-		default:
-			action, st.consecutiveDrops = "increase", 0
-			st.limit = min(st.limit+pol.AdditiveStep, pol.MaxConcurrency)
-			reasons = append(reasons, fmt.Sprintf("clean_window additive_increase +%d (backlog=%d)", pol.AdditiveStep, backlog))
-		}
-	}
-	if hardBrake || softDecrease {
-		st.cleanStreak = 0
-		st.consecutiveDrops++
-		st.cooldownUntilUnix = now.Add(time.Duration(pol.CooldownSeconds) * time.Second).Unix()
-		backoffMs = int64(1000) << min(st.consecutiveDrops-1, 5)
-		if maxMs := int64(pol.CooldownSeconds) * 1000; maxMs > 0 {
-			backoffMs = min(backoffMs, maxMs)
-		}
-	}
-
-	dispatchBatch := 0
-	if !hardBrake {
-		if backlog := in.ReadyTasks + in.QueuedSpawns; backlog > 0 {
-			dispatchBatch = min(max(st.limit-in.ActiveWorkers, 0), backlog)
+		case "clean_streak":
+			reasons = append(reasons, fmt.Sprintf("clean_streak=%d<%d", r.I64A, r.I64B))
+		case "no_pressure":
+			reasons = append(reasons, "no backlog pressure")
+		case "at_max":
+			reasons = append(reasons, fmt.Sprintf("at_max_concurrency=%d", r.I64A))
+		case "additive_increase":
+			reasons = append(reasons, fmt.Sprintf("clean_window additive_increase +%d (backlog=%d)", r.I64A, r.I64B))
 		}
 	}
 	return PacerDecision{
-		ScopeKey: scopeKey, Action: action, PreviousConcurrency: prev, RecommendedConcurrency: st.limit,
-		RecommendedDispatchBatch: dispatchBatch, BackoffMs: backoffMs, PauseNonCritical: hardBrake,
-		ProtectVerifierReserve: protectReserve || hardBrake, ThrottledBuckets: throttledBuckets,
-		CleanWindowStreak: st.cleanStreak, Reasons: reasons,
+		ScopeKey:                 scopeKey,
+		Action:                   stepOut.Action,
+		PreviousConcurrency:      int(stepOut.PreviousConcurrency),
+		RecommendedConcurrency:   int(stepOut.RecommendedConcurrency),
+		RecommendedDispatchBatch: int(stepOut.RecommendedDispatchBatch),
+		BackoffMs:                stepOut.BackoffMs,
+		PauseNonCritical:         stepOut.PauseNonCritical,
+		ProtectVerifierReserve:   stepOut.ProtectVerifierReserve,
+		ThrottledBuckets:         throttledBuckets,
+		CleanWindowStreak:        int(stepOut.CleanWindowStreak),
+		Reasons:                  reasons,
 	}
 }
 
@@ -280,25 +310,205 @@ func (e *PacerEngine) enrichFromSidecar(ctx context.Context, client exthelper.Si
 	}
 }
 
+func toF5PacerPolicy(p PacerPolicy) gatesw5.PacerPolicyRec {
+	return gatesw5.PacerPolicyRec{
+		MinConcurrency:         int64(p.MinConcurrency),
+		MaxConcurrency:         int64(p.MaxConcurrency),
+		InitialConcurrency:     int64(p.InitialConcurrency),
+		AdditiveStep:           int64(p.AdditiveStep),
+		DecreaseFactor:         p.DecreaseFactor,
+		SoftQuotaFloorPct:      p.SoftQuotaFloorPct,
+		HardQuotaFloorPct:      p.HardQuotaFloorPct,
+		VerifierReservePct:     p.VerifierReservePct,
+		SlowLatencyThresholdMs: p.SlowLatencyThreshold,
+		ErrorRateTrigger:       p.ErrorRateTrigger,
+		CooldownSeconds:        int64(p.CooldownSeconds),
+		CleanWindowsToExpand:   int64(p.CleanWindowsToExpand),
+	}
+}
+
 func normalizePacerPolicy(p PacerPolicy) PacerPolicy {
+	out, err := gatesw5.TryNormalizePacerPolicy(toF5PacerPolicy(p))
+	if err != nil {
+		return normalizePacerPolicyFallback(p)
+	}
+	return PacerPolicy{
+		MinConcurrency:       int(out.MinConcurrency),
+		MaxConcurrency:       int(out.MaxConcurrency),
+		InitialConcurrency:   int(out.InitialConcurrency),
+		AdditiveStep:         int(out.AdditiveStep),
+		DecreaseFactor:       out.DecreaseFactor,
+		SoftQuotaFloorPct:    out.SoftQuotaFloorPct,
+		HardQuotaFloorPct:    out.HardQuotaFloorPct,
+		VerifierReservePct:   out.VerifierReservePct,
+		SlowLatencyThreshold: out.SlowLatencyThresholdMs,
+		ErrorRateTrigger:     out.ErrorRateTrigger,
+		CooldownSeconds:      int(out.CooldownSeconds),
+		CleanWindowsToExpand: int(out.CleanWindowsToExpand),
+	}
+}
+
+func pacerPosOrFinite(v, def float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
+		return def
+	}
+	return v
+}
+
+func normalizePacerPolicyFallback(p PacerPolicy) PacerPolicy {
 	p.MinConcurrency = posOr(p.MinConcurrency, defaultPacerMinConcurrency)
 	p.MaxConcurrency = max(posOr(p.MaxConcurrency, defaultPacerMaxConcurrency), p.MinConcurrency)
 	p.InitialConcurrency = posOr(p.InitialConcurrency, defaultPacerInitialLimit)
 	p.AdditiveStep = posOr(p.AdditiveStep, defaultPacerAdditiveStep)
-	if p.DecreaseFactor <= 0 || p.DecreaseFactor >= 1 {
+	if math.IsNaN(p.DecreaseFactor) || math.IsInf(p.DecreaseFactor, 0) || p.DecreaseFactor <= 0 || p.DecreaseFactor >= 1 {
 		p.DecreaseFactor = defaultPacerDecreaseFactor
 	}
-	p.SoftQuotaFloorPct = posOr(p.SoftQuotaFloorPct, defaultPacerSoftQuotaFloor)
-	p.HardQuotaFloorPct = posOr(p.HardQuotaFloorPct, defaultPacerHardQuotaFloor)
+	p.SoftQuotaFloorPct = pacerPosOrFinite(p.SoftQuotaFloorPct, defaultPacerSoftQuotaFloor)
+	p.HardQuotaFloorPct = pacerPosOrFinite(p.HardQuotaFloorPct, defaultPacerHardQuotaFloor)
 	if p.HardQuotaFloorPct >= p.SoftQuotaFloorPct {
 		p.HardQuotaFloorPct = p.SoftQuotaFloorPct / 2
 	}
-	p.VerifierReservePct = posOr(p.VerifierReservePct, defaultPacerVerifierReserve)
+	p.VerifierReservePct = pacerPosOrFinite(p.VerifierReservePct, defaultPacerVerifierReserve)
 	p.SlowLatencyThreshold = posOr(p.SlowLatencyThreshold, defaultPacerSlowLatencyMs)
-	if p.ErrorRateTrigger <= 0 || p.ErrorRateTrigger > 1 {
+	if math.IsNaN(p.ErrorRateTrigger) || math.IsInf(p.ErrorRateTrigger, 0) || p.ErrorRateTrigger <= 0 || p.ErrorRateTrigger > 1 {
 		p.ErrorRateTrigger = defaultPacerErrorRateTrigger
 	}
 	p.CooldownSeconds = posOr(p.CooldownSeconds, defaultPacerCooldownSeconds)
 	p.CleanWindowsToExpand = posOr(p.CleanWindowsToExpand, 1)
 	return p
+}
+
+func pacerSatAddInt(a, b int) int {
+	if b > 0 && a > math.MaxInt-b {
+		return math.MaxInt
+	}
+	if b < 0 && a < math.MinInt-b {
+		return math.MinInt
+	}
+	return a + b
+}
+
+func pacerSatSubInt(a, b int) int {
+	if b < 0 && a > math.MaxInt+b {
+		return math.MaxInt
+	}
+	if b > 0 && a < math.MinInt+b {
+		return math.MinInt
+	}
+	return a - b
+}
+
+func pacerSatAddInt64(a, b int64) int64 {
+	if b > 0 && a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	if b < 0 && a < math.MinInt64-b {
+		return math.MinInt64
+	}
+	return a + b
+}
+
+func pacerSatSubInt64(a, b int64) int64 {
+	if b < 0 && a > math.MaxInt64+b {
+		return math.MaxInt64
+	}
+	if b > 0 && a < math.MinInt64+b {
+		return math.MinInt64
+	}
+	return a - b
+}
+
+func (e *PacerEngine) evaluateFallback(scopeKey string, in PacerInput, now time.Time) PacerDecision {
+	pol := normalizePacerPolicy(in.Policy)
+	st := e.states[scopeKey]
+	if st == nil {
+		st = &pacerScopeState{limit: min(max(pol.InitialConcurrency, pol.MinConcurrency), pol.MaxConcurrency), initialized: true}
+		e.states[scopeKey] = st
+	}
+	prev := st.limit
+	var reasons, throttledBuckets []string
+	var hardBrake, softDecrease, protectReserve bool
+
+	addSignal := func(cond bool, msg string) {
+		if cond {
+			softDecrease, reasons = true, append(reasons, msg)
+		}
+	}
+	addSignal(in.RateLimit429Count > 0, fmt.Sprintf("429_rate_limits=%d", in.RateLimit429Count))
+	addSignal(in.TimeoutCount > 0, fmt.Sprintf("timeouts=%d", in.TimeoutCount))
+	addSignal(in.ErrorRate >= pol.ErrorRateTrigger, fmt.Sprintf("error_rate=%.2f>=%.2f", in.ErrorRate, pol.ErrorRateTrigger))
+	addSignal(in.P95LatencyMs > pol.SlowLatencyThreshold, fmt.Sprintf("p95_latency_ms=%d>%d", in.P95LatencyMs, pol.SlowLatencyThreshold))
+
+	buckets := slices.Clone(in.QuotaBuckets)
+	slices.SortFunc(buckets, func(a, b QuotaBucketSample) int { return cmp.Compare(a.BucketID, b.BucketID) })
+	for _, b := range buckets {
+		id := firstNonEmpty(b.BucketID, b.Family, "bucket")
+		if b.RemainingPct <= pol.HardQuotaFloorPct {
+			hardBrake, throttledBuckets, reasons = true, append(throttledBuckets, id), append(reasons, fmt.Sprintf("bucket %s remaining=%.1f%%<=hard_floor=%.1f%%", id, b.RemainingPct, pol.HardQuotaFloorPct))
+			continue
+		}
+		if b.RemainingPct <= pol.SoftQuotaFloorPct || b.Congested {
+			softDecrease, throttledBuckets, reasons = true, append(throttledBuckets, id), append(reasons, fmt.Sprintf("bucket %s soft_throttle remaining=%.1f%% congested=%v", id, b.RemainingPct, b.Congested))
+		}
+		if b.RemainingPct <= pol.VerifierReservePct && !b.VerifierOnly {
+			protectReserve, reasons = true, append(reasons, fmt.Sprintf("bucket %s within verifier_reserve=%.1f%%", id, pol.VerifierReservePct))
+		}
+	}
+
+	backlog := pacerSatAddInt(in.ReadyTasks, in.QueuedSpawns)
+	action, backoffMs := "hold", int64(0)
+	switch {
+	case hardBrake:
+		action, st.limit = "pause", pol.MinConcurrency
+	case softDecrease:
+		action = "decrease"
+		next := int(math.Floor(float64(st.limit) * pol.DecreaseFactor))
+		if next >= st.limit && st.limit > pol.MinConcurrency {
+			next = st.limit - 1
+		}
+		st.limit = max(next, pol.MinConcurrency)
+	default:
+		st.cleanStreak = pacerSatAddInt(st.cleanStreak, 1)
+		overLimit := backlog > 0 && (in.ActiveWorkers > math.MaxInt-backlog || pacerSatAddInt(in.ActiveWorkers, backlog) > st.limit)
+		hasPressure := backlog > 0 && (overLimit || in.QueuedSpawns > 0 || in.ReadyTasks > in.ActiveWorkers)
+		switch {
+		case st.cooldownUntilUnix > 0 && now.Unix() < st.cooldownUntilUnix:
+			reasons = append(reasons, fmt.Sprintf("cooldown_active_remaining_s=%d", pacerSatSubInt64(st.cooldownUntilUnix, now.Unix())))
+		case protectReserve:
+			reasons = append(reasons, "holding expansion to protect verifier quota reserve")
+		case st.cleanStreak < pol.CleanWindowsToExpand:
+			reasons = append(reasons, fmt.Sprintf("clean_streak=%d<%d", st.cleanStreak, pol.CleanWindowsToExpand))
+		case !hasPressure:
+			st.consecutiveDrops, reasons = 0, append(reasons, "no backlog pressure")
+		case st.limit >= pol.MaxConcurrency:
+			st.consecutiveDrops, reasons = 0, append(reasons, fmt.Sprintf("at_max_concurrency=%d", pol.MaxConcurrency))
+		default:
+			action, st.consecutiveDrops = "increase", 0
+			st.limit = min(pacerSatAddInt(st.limit, pol.AdditiveStep), pol.MaxConcurrency)
+			reasons = append(reasons, fmt.Sprintf("clean_window additive_increase +%d (backlog=%d)", pol.AdditiveStep, backlog))
+		}
+	}
+	if hardBrake || softDecrease {
+		st.cleanStreak = 0
+		st.consecutiveDrops = pacerSatAddInt(st.consecutiveDrops, 1)
+		st.cooldownUntilUnix = pacerSatAddInt64(now.Unix(), int64(pol.CooldownSeconds))
+		shift := min(max(pacerSatSubInt(st.consecutiveDrops, 1), 0), 5)
+		backoffMs = int64(1000) << shift
+		if pol.CooldownSeconds < 32 {
+			if maxMs := int64(pol.CooldownSeconds) * 1000; maxMs > 0 {
+				backoffMs = min(backoffMs, maxMs)
+			}
+		}
+	}
+
+	dispatchBatch := 0
+	if !hardBrake && backlog > 0 {
+		dispatchBatch = min(max(pacerSatSubInt(st.limit, in.ActiveWorkers), 0), backlog)
+	}
+	return PacerDecision{
+		ScopeKey: scopeKey, Action: action, PreviousConcurrency: prev, RecommendedConcurrency: st.limit,
+		RecommendedDispatchBatch: dispatchBatch, BackoffMs: backoffMs, PauseNonCritical: hardBrake,
+		ProtectVerifierReserve: protectReserve || hardBrake, ThrottledBuckets: throttledBuckets,
+		CleanWindowStreak: st.cleanStreak, Reasons: reasons,
+	}
 }

@@ -1,0 +1,1501 @@
+fari 5
+
+export application fabricagw5
+
+profile
+    name "fabricagw5"
+    max_loop_steps 4194304
+    max_alloc_bytes 67108864
+    max_call_depth 48
+    allow_float64 true
+    float_nan canonical
+    float_inf allow
+    float_rounding half_even
+end
+
+export type F64 = Float64<canonical, allow, half_even>
+
+# ===========================================================================
+# Policy, Arithmetic, IDs, Paths, Severity, Slug
+# ===========================================================================
+
+export record GuardPolicyRec
+    budget_warn_pct: F64
+    budget_hard_pct: F64
+    unsettled_hold_warn_ratio: F64
+    unsettled_hold_high_ratio: F64
+    max_unsettled_calls_per_reservation: Int64
+    max_unsettled_hold_age_seconds: Int64
+    report_all_unsettled_holds: Bool
+    max_findings: Int64
+end
+
+pure fn min_i64_f(a: Int64, b: Int64) -> Int64
+    if a < b then a else b end
+end
+
+pure fn max_i64_f(a: Int64, b: Int64) -> Int64
+    if a > b then a else b end
+end
+
+pure fn min_f64_f(a: F64, b: F64) -> F64
+    if a < b then a else b end
+end
+
+pure fn max_f64_f(a: F64, b: F64) -> F64
+    if a > b then a else b end
+end
+
+export pure fn normalize_policy(p: GuardPolicyRec) -> GuardPolicyRec
+    let raw_warn: F64 = if !(p.budget_warn_pct > 0.0 && p.budget_warn_pct <= 100.0) then 80.0 else p.budget_warn_pct end
+    let hard: F64 = if !(p.budget_hard_pct > 0.0 && p.budget_hard_pct <= 100.0) then 95.0 else p.budget_hard_pct end
+    let warn: F64 = min_f64_f(raw_warn, hard)
+    let raw_hw: F64 = if !(p.unsettled_hold_warn_ratio > 0.0 && p.unsettled_hold_warn_ratio <= 1.0) then 0.50 else p.unsettled_hold_warn_ratio end
+    let hh: F64 = if !(p.unsettled_hold_high_ratio > 0.0 && p.unsettled_hold_high_ratio <= 1.0) then 0.80 else p.unsettled_hold_high_ratio end
+    let hw: F64 = min_f64_f(raw_hw, hh)
+    let max_u: Int64 = if p.max_unsettled_calls_per_reservation <= 0i64 then 4i64 else p.max_unsettled_calls_per_reservation end
+    let hold_age: Int64 = if p.max_unsettled_hold_age_seconds <= 0i64 then 120i64 else p.max_unsettled_hold_age_seconds end
+    let raw_mf: Int64 = if p.max_findings <= 0i64 then 128i64 else p.max_findings end
+    let mf: Int64 = min_i64_f(raw_mf, 256i64)
+    GuardPolicyRec {
+        budget_warn_pct: warn,
+        budget_hard_pct: hard,
+        unsettled_hold_warn_ratio: hw,
+        unsettled_hold_high_ratio: hh,
+        max_unsettled_calls_per_reservation: max_u,
+        max_unsettled_hold_age_seconds: hold_age,
+        report_all_unsettled_holds: p.report_all_unsettled_holds,
+        max_findings: mf
+    }
+end
+
+export record CheckedI64Out
+    ok: Bool
+    value: Int64
+end
+
+export pure fn checked_add_i64(a: Int64, b: Int64) -> CheckedI64Out
+    let mx: Int64 = 9223372036854775807i64
+    let mn: Int64 = -9223372036854775807i64 - 1i64
+    if b > 0i64 && a > mx - b then
+        return CheckedI64Out { ok: false, value: 0i64 }
+    end
+    if b < 0i64 && a < mn - b then
+        return CheckedI64Out { ok: false, value: 0i64 }
+    end
+    CheckedI64Out { ok: true, value: a + b }
+end
+
+export pure fn counters_reconcile(used: Int64, free: Int64, total: Int64) -> Bool
+    if used < 0i64 || free < 0i64 || total < 0i64 then
+        return false
+    end
+    let res: CheckedI64Out = checked_add_i64(used, free)
+    res.ok && res.value == total
+end
+
+export pure fn severity_rank(sev: Utf8<0, 32>) -> Int64
+    if str_eq(sev, "critical") then
+        0i64
+    else
+        if str_eq(sev, "high") then
+            1i64
+        else
+            2i64
+        end
+    end
+end
+
+pure fn is_unicode_control(cp: UInt32) -> Bool
+    cp <= 31u32 || (cp >= 127u32 && cp <= 159u32)
+end
+
+pure fn is_unicode_space(cp: UInt32) -> Bool
+    if cp == 32u32 || (cp >= 9u32 && cp <= 13u32) then
+        true
+    else
+        if cp == 133u32 || cp == 160u32 || cp == 5760u32 then
+            true
+        else
+            (cp >= 8192u32 && cp <= 8202u32) || cp == 8232u32 || cp == 8233u32 || cp == 8239u32 || cp == 8287u32 || cp == 12288u32
+        end
+    end
+end
+
+pure fn has_unicode_ctrl_512(s: Utf8<0, 512>) -> Bool
+    let n: UInt64 = s.scalar_len()
+    repeat max_iters 513 with i: UInt64 = 0u64
+        if i >= n then
+            break false
+        end
+        let cp: UInt32 = s.scalar_at(i).unwrap_or(0u32)
+        if is_unicode_control(cp) then
+            break true
+        end
+        continue(i + 1u64)
+    end
+end
+
+pure fn has_unicode_space_or_ctrl_512(s: Utf8<0, 512>) -> Bool
+    let n: UInt64 = s.scalar_len()
+    repeat max_iters 513 with i: UInt64 = 0u64
+        if i >= n then
+            break false
+        end
+        let cp: UInt32 = s.scalar_at(i).unwrap_or(0u32)
+        if is_unicode_control(cp) || is_unicode_space(cp) then
+            break true
+        end
+        continue(i + 1u64)
+    end
+end
+
+pure fn has_unicode_ctrl_1024(s: Utf8<0, 1024>) -> Bool
+    let n: UInt64 = s.scalar_len()
+    repeat max_iters 1025 with i: UInt64 = 0u64
+        if i >= n then
+            break false
+        end
+        let cp: UInt32 = s.scalar_at(i).unwrap_or(0u32)
+        if is_unicode_control(cp) then
+            break true
+        end
+        continue(i + 1u64)
+    end
+end
+
+export pure fn valid_grant_id(v: Utf8<0, 512>, is_empty: Bool, too_long: Bool, valid_utf8: Bool) -> Bool
+    if is_empty || too_long || !valid_utf8 || v.byte_len() == 0u64 then
+        return false
+    end
+    if v.contains("*") || v.contains("?") || v.contains("[") || v.contains("]") then
+        return false
+    end
+    !has_unicode_space_or_ctrl_512(v)
+end
+
+export pure fn valid_posix_mount_path(p: Utf8<0, 1024>, is_empty: Bool, too_long: Bool, valid_utf8: Bool) -> Bool
+    if is_empty || too_long || !valid_utf8 || p.byte_len() <= 1u64 then
+        return false
+    end
+    if !p.starts_with("/") || p.ends_with("/") || !str_eq(p.trim(), p) then
+        return false
+    end
+    if p.contains("//") || p.contains("*") || p.contains("?") || p.contains("[") || p.contains("]") || p.contains("\\") then
+        return false
+    end
+    if p.ends_with("/.") || p.ends_with("/..") || p.contains("/./") || p.contains("/../") then
+        return false
+    end
+    !has_unicode_ctrl_1024(p)
+end
+
+export pure fn paths_overlap(a: Utf8<0, 1024>, b: Utf8<0, 1024>) -> Bool
+    if str_eq(a, b) then
+        return true
+    end
+    let la: UInt64 = a.byte_len()
+    let lb: UInt64 = b.byte_len()
+    if lb > 0u64 && la > lb && a.starts_with(b) then
+        if str_eq(b, "/") || a.byte_at(lb).unwrap_or(0u8) == 47u8 then
+            return true
+        end
+    end
+    if la > 0u64 && lb > la && b.starts_with(a) then
+        if str_eq(a, "/") || b.byte_at(la).unwrap_or(0u8) == 47u8 then
+            return true
+        end
+    end
+    false
+end
+
+pure fn append_slug_byte(buf: Utf8<0, 64>, b: UInt8) -> Result<Utf8<0, 64>, Unit>
+    let alpha: Utf8<0, 64> = "-0123456789abcdefghijklmnopqrstuvwxyz"
+    let idx: UInt64 = if b == 45u8 then
+        0u64
+    else
+        if b >= 48u8 && b <= 57u8 then
+            ((b - 48u8) as UInt64) + 1u64
+        else
+            if b >= 97u8 && b <= 122u8 then
+                ((b - 97u8) as UInt64) + 11u64
+            else
+                0u64
+            end
+        end
+    end
+    let sr: Result<Utf8<0, 64>, Unit> = alpha.byte_slice(idx, idx + 1u64)
+    match sr
+        Ok(ch) -> buf.concat(ch)
+        Err(_) -> Err(())
+    end
+end
+
+pure fn to_lower_ascii_cp(cp: UInt32) -> UInt32
+    if cp >= 65u32 && cp <= 90u32 then cp + 32u32 else cp end
+end
+
+pure fn is_slug_ascii_cp(cp: UInt32) -> Bool
+    (cp >= 97u32 && cp <= 122u32) || (cp >= 48u32 && cp <= 57u32) || cp == 45u32
+end
+
+export pure fn slugify(s: Utf8<0, 256>) -> (Bool, Utf8<0, 64>)
+    let tr: Utf8<0, 256> = s.trim()
+    let n: UInt64 = tr.scalar_len()
+    let acc: (Bool, Utf8<0, 64>) = repeat max_iters 257 with i: UInt64 = 0u64, ov: Bool = false, out: Utf8<0, 64> = ""
+        let c_out: Utf8<0, 64> = out
+        if ov then
+            break (true, "")
+        end
+        if i >= n || c_out.byte_len() >= 40u64 then
+            break (false, c_out)
+        end
+        let lcp: UInt32 = to_lower_ascii_cp(tr.scalar_at(i).unwrap_or(0u32))
+        let next_step: (Bool, Utf8<0, 64>) = if is_slug_ascii_cp(lcp) then
+            match append_slug_byte(c_out, lcp as UInt8)
+                Ok(ns) -> (false, ns)
+                Err(_) -> (true, "")
+            end
+        else
+            if c_out.byte_len() > 0u64 then
+                match append_slug_byte(c_out, 45u8)
+                    Ok(ns) -> (false, ns)
+                    Err(_) -> (true, "")
+                end
+            else
+                (false, c_out)
+            end
+        end
+        continue(i + 1u64, next_step.0, next_step.1)
+    end
+    if acc.0 then
+        return (false, "")
+    end
+    let fin: Utf8<0, 64> = trim_hyphens_64(acc.1)
+    if fin.byte_len() == 0u64 then
+        return (true, "default")
+    end
+    (true, fin)
+end
+
+pure fn trim_hyphens_64(s: Utf8<0, 64>) -> Utf8<0, 64>
+    let n: UInt64 = s.byte_len()
+    let start: UInt64 = repeat max_iters 65 with i: UInt64 = 0u64
+        if i >= n then
+            break n
+        end
+        if s.byte_at(i).unwrap_or(0u8) != 45u8 then
+            break i
+        end
+        continue(i + 1u64)
+    end
+    if start >= n then
+        return ""
+    end
+    let stop: UInt64 = repeat max_iters 65 with j: UInt64 = n
+        if j <= start then
+            break start
+        end
+        if s.byte_at(j - 1u64).unwrap_or(0u8) != 45u8 then
+            break j
+        end
+        continue(j - 1u64)
+    end
+    let sl: Result<Utf8<0, 64>, Unit> = s.byte_slice(start, stop)
+    match sl
+        Ok(x) -> x
+        Err(_) -> ""
+    end
+end
+
+# ===========================================================================
+# Bounds, Limits, Workspace Scopes & Controls Match
+# ===========================================================================
+
+export record GuardFindingTag
+    code: Utf8<0, 64>
+    severity: Utf8<0, 32>
+    category: Utf8<0, 32>
+    fabrica_err: Utf8<0, 32>
+    model: Utf8<0, 512>
+    path: Utf8<0, 1024>
+    index: Int64
+    extra_a: Utf8<0, 1024>
+    extra_b: Utf8<0, 64>
+end
+
+export record PreCallCheckOut
+    ok_bounds: Bool
+    neg_bound: Bool
+    zero_capped_dim: Bool
+    budget_exceeded: Bool
+end
+
+export pure fn check_pre_call_bounds(upper_tokens: Int64, upper_spend: Int64, max_tokens: Int64, max_spend: Int64) -> PreCallCheckOut
+    let neg: Bool = upper_tokens < 0i64 || upper_spend < 0i64
+    let zero_cap: Bool = (max_tokens > 0i64 && upper_tokens == 0i64) || (max_spend > 0i64 && upper_spend == 0i64)
+    let exc: Bool = (max_tokens > 0i64 && upper_tokens > max_tokens) || (max_spend > 0i64 && upper_spend > max_spend)
+    let ok: Bool = !neg && !zero_cap && !exc
+    PreCallCheckOut {
+        ok_bounds: ok,
+        neg_bound: neg,
+        zero_capped_dim: zero_cap,
+        budget_exceeded: exc
+    }
+end
+
+export record ModelLimitIn
+    model: Utf8<0, 512>
+    model_empty: Bool
+    model_too_long: Bool
+    model_valid_utf8: Bool
+    max_tokens: Int64
+    max_spend_micros: Int64
+end
+
+export record GuardTagListOut
+    ok: Bool
+    err_code: Utf8<0, 32>
+    tags: Seq<GuardFindingTag, 0, 1024>
+end
+
+pure fn append_tag_1024(ts: Seq<GuardFindingTag, 0, 1024>, t: GuardFindingTag) -> (Bool, Seq<GuardFindingTag, 0, 1024>)
+    let r: Result<Seq<GuardFindingTag, 0, 1024>, Unit> = ts.append(t)
+    match r
+        Ok(ns) -> (true, ns)
+        Err(_) -> (false, [])
+    end
+end
+
+pure fn set_add_512_512(s: Set<Utf8<0, 512>, 512>, k: Utf8<0, 512>) -> (Bool, Set<Utf8<0, 512>, 512>)
+    let r: Result<Set<Utf8<0, 512>, 512>, Unit> = s.add(k)
+    match r
+        Ok(ns) -> (true, ns)
+        Err(_) -> (false, set_new<Utf8<0, 512>, 512>())
+    end
+end
+
+pure fn set_add_1024_512(s: Set<Utf8<0, 1024>, 512>, k: Utf8<0, 1024>) -> (Bool, Set<Utf8<0, 1024>, 512>)
+    let r: Result<Set<Utf8<0, 1024>, 512>, Unit> = s.add(k)
+    match r
+        Ok(ns) -> (true, ns)
+        Err(_) -> (false, set_new<Utf8<0, 1024>, 512>())
+    end
+end
+
+export pure fn audit_model_limits(models: Seq<ModelLimitIn, 0, 512>, overflow_in: Bool) -> GuardTagListOut
+    if overflow_in then
+        return GuardTagListOut { ok: false, err_code: "overflow", tags: [] }
+    end
+    let n: UInt64 = models.len()
+    let init_tags: Seq<GuardFindingTag, 0, 1024> = []
+    let res: (Bool, Seq<GuardFindingTag, 0, 1024>, Set<Utf8<0, 512>, 512>) = repeat max_iters 513 with i: UInt64 = 0u64, ov: Bool = false, tags: Seq<GuardFindingTag, 0, 1024> = init_tags, seen: Set<Utf8<0, 512>, 512> = set_new<Utf8<0, 512>, 512>()
+        let c_tags: Seq<GuardFindingTag, 0, 1024> = tags
+        let c_seen: Set<Utf8<0, 512>, 512> = seen
+        if ov then
+            break (true, [], c_seen)
+        end
+        if i >= n then
+            break (false, c_tags, c_seen)
+        end
+        let m: ModelLimitIn = models.get(i).unwrap_or(ModelLimitIn { model: "", model_empty: true, model_too_long: false, model_valid_utf8: true, max_tokens: 0i64, max_spend_micros: 0i64 })
+        let step1: (Bool, Seq<GuardFindingTag, 0, 1024>) = if !valid_grant_id(m.model, m.model_empty, m.model_too_long, m.model_valid_utf8) then
+            let ap: (Bool, Seq<GuardFindingTag, 0, 1024>) = append_tag_1024(c_tags, GuardFindingTag {
+                code: "invalid_model_limit", severity: "critical", category: "grants", fabrica_err: "invalid_request",
+                model: m.model, path: "", index: i as Int64, extra_a: "bad_id", extra_b: ""
+            })
+            (!ap.0, ap.1)
+        else
+            (false, c_tags)
+        end
+        if step1.0 then
+            continue(i + 1u64, true, [], c_seen)
+        else
+            let step2: (Bool, Seq<GuardFindingTag, 0, 1024>) = if m.max_tokens < 0i64 || m.max_spend_micros < 0i64 || (m.max_tokens == 0i64 && m.max_spend_micros == 0i64) then
+                let ap: (Bool, Seq<GuardFindingTag, 0, 1024>) = append_tag_1024(step1.1, GuardFindingTag {
+                    code: "invalid_model_limit", severity: "critical", category: "grants", fabrica_err: "invalid_request",
+                    model: m.model, path: "", index: i as Int64, extra_a: "bad_caps", extra_b: ""
+                })
+                (!ap.0, ap.1)
+            else
+                (false, step1.1)
+            end
+            if step2.0 then
+                continue(i + 1u64, true, [], c_seen)
+            else
+                let non_empty_id: Bool = !m.model_empty && !m.model_too_long && m.model_valid_utf8
+                let step3: (Bool, Seq<GuardFindingTag, 0, 1024>, Set<Utf8<0, 512>, 512>) = if non_empty_id then
+                    if c_seen.has(m.model) then
+                        let ap: (Bool, Seq<GuardFindingTag, 0, 1024>) = append_tag_1024(step2.1, GuardFindingTag {
+                            code: "duplicate_model_limit", severity: "critical", category: "grants", fabrica_err: "invalid_request",
+                            model: m.model, path: "", index: i as Int64, extra_a: "dup_id", extra_b: ""
+                        })
+                        (!ap.0, ap.1, c_seen)
+                    else
+                        let sa: (Bool, Set<Utf8<0, 512>, 512>) = set_add_512_512(c_seen, m.model)
+                        (!sa.0, step2.1, sa.1)
+                    end
+                else
+                    (false, step2.1, c_seen)
+                end
+                continue(i + 1u64, step3.0, step3.1, step3.2)
+            end
+        end
+    end
+    if res.0 then
+        return GuardTagListOut { ok: false, err_code: "overflow", tags: [] }
+    end
+    GuardTagListOut { ok: true, err_code: "", tags: res.1 }
+end
+
+export record WorkspaceScopeIn
+    kind: Utf8<0, 64>
+    kind_empty: Bool
+    kind_too_long: Bool
+    kind_utf8: Bool
+    path: Utf8<0, 1024>
+    path_empty: Bool
+    path_too_long: Bool
+    path_utf8: Bool
+    access: Utf8<0, 64>
+    access_empty: Bool
+    access_too_long: Bool
+    access_utf8: Bool
+end
+
+pure fn str_cmp_1024(a: Utf8<0, 1024>, b: Utf8<0, 1024>) -> Int8
+    let la: UInt64 = a.byte_len()
+    let lb: UInt64 = b.byte_len()
+    let n: UInt64 = if la < lb then la else lb end
+    let d: Int8 = repeat max_iters 1026 with i: UInt64 = 0u64
+        if i >= n then
+            break 0i8
+        end
+        let ba: UInt8 = a.byte_at(i).unwrap_or(0u8)
+        let bb: UInt8 = b.byte_at(i).unwrap_or(0u8)
+        if ba < bb then
+            break -1i8
+        end
+        if ba > bb then
+            break 1i8
+        end
+        continue(i + 1u64)
+    end
+    if d != 0i8 then
+        d
+    else
+        if la < lb then
+            -1i8
+        else
+            if la > lb then 1i8 else 0i8 end
+        end
+    end
+end
+
+pure fn append_path_512(ps: Seq<Utf8<0, 1024>, 0, 512>, p: Utf8<0, 1024>) -> (Bool, Seq<Utf8<0, 1024>, 0, 512>)
+    let r: Result<Seq<Utf8<0, 1024>, 0, 512>, Unit> = ps.append(p)
+    match r
+        Ok(xs) -> (true, xs)
+        Err(_) -> (false, [])
+    end
+end
+
+pure fn find_seen_ancestor(seen: Set<Utf8<0, 1024>, 512>, p: Utf8<0, 1024>) -> (Bool, Utf8<0, 1024>)
+    let n: UInt64 = p.byte_len()
+    if n <= 1u64 then
+        return (false, "")
+    end
+    repeat max_iters 1025 with k: UInt64 = n - 1u64
+        if k <= 0u64 then
+            break (false, "")
+        end
+        let hit: (Bool, Utf8<0, 1024>) = if p.byte_at(k).unwrap_or(0u8) == 47u8 then
+            let sr: Result<Utf8<0, 1024>, Unit> = p.byte_slice(0u64, k)
+            match sr
+                Ok(x) -> (x.byte_len() > 0u64 && seen.has(x), x)
+                Err(_) -> (false, "")
+            end
+        else
+            (false, "")
+        end
+        if hit.0 then
+            break hit
+        end
+        continue(k - 1u64)
+    end
+end
+
+export pure fn audit_workspace_scopes(scopes: Seq<WorkspaceScopeIn, 0, 512>, overflow_in: Bool) -> GuardTagListOut
+    if overflow_in then
+        return GuardTagListOut { ok: false, err_code: "overflow", tags: [] }
+    end
+    let n: UInt64 = scopes.len()
+    let init_tags: Seq<GuardFindingTag, 0, 1024> = []
+    let init_paths: Seq<Utf8<0, 1024>, 0, 512> = []
+    let scan: (Bool, Seq<GuardFindingTag, 0, 1024>, Seq<Utf8<0, 1024>, 0, 512>) = repeat max_iters 513 with i: UInt64 = 0u64, ov: Bool = false, tags: Seq<GuardFindingTag, 0, 1024> = init_tags, vpaths: Seq<Utf8<0, 1024>, 0, 512> = init_paths
+        let c_tags: Seq<GuardFindingTag, 0, 1024> = tags
+        let c_paths: Seq<Utf8<0, 1024>, 0, 512> = vpaths
+        if ov then
+            break (true, [], [])
+        end
+        if i >= n then
+            break (false, c_tags, c_paths)
+        end
+        let sc: WorkspaceScopeIn = scopes.get(i).unwrap_or(WorkspaceScopeIn {
+            kind: "", kind_empty: true, kind_too_long: false, kind_utf8: true,
+            path: "", path_empty: true, path_too_long: false, path_utf8: true,
+            access: "", access_empty: true, access_too_long: false, access_utf8: true
+        })
+        let s1: (Bool, Seq<GuardFindingTag, 0, 1024>, Seq<Utf8<0, 1024>, 0, 512>) = if !valid_posix_mount_path(sc.path, sc.path_empty, sc.path_too_long, sc.path_utf8) then
+            let ap: (Bool, Seq<GuardFindingTag, 0, 1024>) = append_tag_1024(c_tags, GuardFindingTag {
+                code: "invalid_workspace_scope", severity: "critical", category: "workspace_mount", fabrica_err: "invalid_request",
+                model: "", path: sc.path, index: i as Int64, extra_a: "bad_path", extra_b: ""
+            })
+            (!ap.0, ap.1, c_paths)
+        else
+            let ap_p: (Bool, Seq<Utf8<0, 1024>, 0, 512>) = append_path_512(c_paths, sc.path)
+            (!ap_p.0, c_tags, ap_p.1)
+        end
+        if s1.0 then
+            continue(i + 1u64, true, [], [])
+        else
+            let kind_ok: Bool = !sc.kind_empty && !sc.kind_too_long && sc.kind_utf8 && (str_eq(sc.kind, "file") || str_eq(sc.kind, "directory") || str_eq(sc.kind, "repo"))
+            let s2: (Bool, Seq<GuardFindingTag, 0, 1024>) = if !kind_ok then
+                let ap: (Bool, Seq<GuardFindingTag, 0, 1024>) = append_tag_1024(s1.1, GuardFindingTag {
+                    code: "invalid_workspace_scope", severity: "critical", category: "workspace_mount", fabrica_err: "invalid_request",
+                    model: "", path: sc.path, index: i as Int64, extra_a: "bad_kind", extra_b: sc.kind
+                })
+                (!ap.0, ap.1)
+            else
+                (false, s1.1)
+            end
+            if s2.0 then
+                continue(i + 1u64, true, [], [])
+            else
+                let acc_ok: Bool = !sc.access_empty && !sc.access_too_long && sc.access_utf8 && (str_eq(sc.access, "read") || str_eq(sc.access, "read_write"))
+                let s3: (Bool, Seq<GuardFindingTag, 0, 1024>) = if !acc_ok then
+                    let ap: (Bool, Seq<GuardFindingTag, 0, 1024>) = append_tag_1024(s2.1, GuardFindingTag {
+                        code: "invalid_workspace_scope", severity: "critical", category: "workspace_mount", fabrica_err: "invalid_request",
+                        model: "", path: sc.path, index: i as Int64, extra_a: "bad_access", extra_b: sc.access
+                    })
+                    (!ap.0, ap.1)
+                else
+                    (false, s2.1)
+                end
+                continue(i + 1u64, s3.0, s3.1, s1.2)
+            end
+        end
+    end
+    if scan.0 then
+        return GuardTagListOut { ok: false, err_code: "overflow", tags: [] }
+    end
+    let sorted: Seq<Utf8<0, 1024>, 0, 512> = scan.2.sort(str_cmp_1024)
+    let nv: UInt64 = sorted.len()
+    let ov_scan: (Bool, Seq<GuardFindingTag, 0, 1024>) = repeat max_iters 513 with i: UInt64 = 0u64, ov: Bool = false, tags: Seq<GuardFindingTag, 0, 1024> = scan.1, seen: Set<Utf8<0, 1024>, 512> = set_new<Utf8<0, 1024>, 512>()
+        let c_tags: Seq<GuardFindingTag, 0, 1024> = tags
+        let c_seen: Set<Utf8<0, 1024>, 512> = seen
+        if ov then
+            break (true, [])
+        end
+        if i >= nv then
+            break (false, c_tags)
+        end
+        let p: Utf8<0, 1024> = sorted.get(i).unwrap_or("")
+        let st_ov: (Bool, Seq<GuardFindingTag, 0, 1024>, Set<Utf8<0, 1024>, 512>) = if c_seen.has(p) then
+            let ap: (Bool, Seq<GuardFindingTag, 0, 1024>) = append_tag_1024(c_tags, GuardFindingTag {
+                code: "overlapping_workspace_mount", severity: "critical", category: "workspace_mount", fabrica_err: "invalid_request",
+                model: "", path: p, index: i as Int64, extra_a: "dup_path", extra_b: ""
+            })
+            (!ap.0, ap.1, c_seen)
+        else
+            let anc: (Bool, Utf8<0, 1024>) = find_seen_ancestor(c_seen, p)
+            let ap_res: (Bool, Seq<GuardFindingTag, 0, 1024>) = if anc.0 then
+                append_tag_1024(c_tags, GuardFindingTag {
+                    code: "overlapping_workspace_mount", severity: "critical", category: "workspace_mount", fabrica_err: "invalid_request",
+                    model: "", path: p, index: i as Int64, extra_a: anc.1, extra_b: "parent_overlap"
+                })
+            else
+                (true, c_tags)
+            end
+            let sa: (Bool, Set<Utf8<0, 1024>, 512>) = set_add_1024_512(c_seen, p)
+            (!ap_res.0 || !sa.0, ap_res.1, sa.1)
+        end
+        continue(i + 1u64, st_ov.0, st_ov.1, st_ov.2)
+    end
+    if ov_scan.0 then
+        return GuardTagListOut { ok: false, err_code: "overflow", tags: [] }
+    end
+    GuardTagListOut { ok: true, err_code: "", tags: ov_scan.1 }
+end
+
+pure fn controls_cover_model(c_models: Seq<ModelLimitIn, 0, 512>, want: ModelLimitIn) -> Bool
+    if want.model_too_long || !want.model_valid_utf8 then
+        return false
+    end
+    let n: UInt64 = c_models.len()
+    repeat max_iters 513 with i: UInt64 = 0u64
+        if i >= n then
+            break false
+        end
+        let have: ModelLimitIn = c_models.get(i).unwrap_or(ModelLimitIn { model: "", model_empty: true, model_too_long: false, model_valid_utf8: true, max_tokens: 0i64, max_spend_micros: 0i64 })
+        if !have.model_too_long && have.model_valid_utf8 && str_eq(have.model, want.model) && have.max_tokens >= want.max_tokens && have.max_spend_micros >= want.max_spend_micros then
+            break true
+        end
+        continue(i + 1u64)
+    end
+end
+
+pure fn controls_cover_scope(c_ws: Seq<WorkspaceScopeIn, 0, 512>, want: WorkspaceScopeIn) -> Bool
+    if want.path_too_long || !want.path_utf8 || want.kind_too_long || !want.kind_utf8 || want.access_too_long || !want.access_utf8 then
+        return false
+    end
+    let n: UInt64 = c_ws.len()
+    repeat max_iters 513 with i: UInt64 = 0u64
+        if i >= n then
+            break false
+        end
+        let have: WorkspaceScopeIn = c_ws.get(i).unwrap_or(WorkspaceScopeIn {
+            kind: "", kind_empty: true, kind_too_long: false, kind_utf8: true,
+            path: "", path_empty: true, path_too_long: false, path_utf8: true,
+            access: "", access_empty: true, access_too_long: false, access_utf8: true
+        })
+        let valid_meta: Bool = !have.path_too_long && have.path_utf8 && !have.kind_too_long && have.kind_utf8 && !have.access_too_long && have.access_utf8
+        let acc_ok: Bool = valid_meta && (str_eq(have.access, "read_write") || !str_eq(want.access, "read_write"))
+        let match_ok: Bool = if !acc_ok then
+            false
+        else
+            if str_eq(have.path, want.path) then
+                str_eq(have.kind, want.kind)
+            else
+                !str_eq(want.kind, "repo") && !str_eq(have.kind, "file") && want.path.starts_with(have.path) && want.path.byte_len() > have.path.byte_len() && want.path.byte_at(have.path.byte_len()).unwrap_or(0u8) == 47u8
+            end
+        end
+        if match_ok then
+            break true
+        end
+        continue(i + 1u64)
+    end
+end
+
+export pure fn audit_controls_match(
+    has_controls: Bool,
+    c_cpu: Bool,
+    c_memory: Bool,
+    c_model_gate: Bool,
+    c_ws_iso: Bool,
+    c_models: Seq<ModelLimitIn, 0, 512>,
+    c_ws: Seq<WorkspaceScopeIn, 0, 512>,
+    g_models: Seq<ModelLimitIn, 0, 512>,
+    g_ws: Seq<WorkspaceScopeIn, 0, 512>,
+    cpu_milli: Int64,
+    mem_mib: Int64,
+    overflow_in: Bool
+) -> GuardTagListOut
+    if overflow_in then
+        return GuardTagListOut { ok: false, err_code: "overflow", tags: [] }
+    end
+    let tags0: Seq<GuardFindingTag, 0, 1024> = []
+    let base_bad: Bool = !has_controls || !c_model_gate || !c_ws_iso || (cpu_milli > 0i64 && !c_cpu) || (mem_mib > 0i64 && !c_memory)
+    let t1: (Bool, Seq<GuardFindingTag, 0, 1024>) = if base_bad then
+        let ap: (Bool, Seq<GuardFindingTag, 0, 1024>) = append_tag_1024(tags0, GuardFindingTag {
+            code: "controls_mismatch", severity: "critical", category: "controls", fabrica_err: "no_matching_machine",
+            model: "", path: "", index: -1i64, extra_a: "", extra_b: ""
+        })
+        (!ap.0, ap.1)
+    else
+        (false, tags0)
+    end
+    if t1.0 then
+        return GuardTagListOut { ok: false, err_code: "overflow", tags: [] }
+    end
+    if !has_controls then
+        return GuardTagListOut { ok: true, err_code: "", tags: t1.1 }
+    end
+    let nm: UInt64 = g_models.len()
+    let m_res: (Bool, Seq<GuardFindingTag, 0, 1024>) = repeat max_iters 513 with i: UInt64 = 0u64, ov: Bool = false, ts: Seq<GuardFindingTag, 0, 1024> = t1.1
+        let c_ts: Seq<GuardFindingTag, 0, 1024> = ts
+        if ov then break (true, []) end
+        if i >= nm then break (false, c_ts) end
+        let want: ModelLimitIn = g_models.get(i).unwrap_or(ModelLimitIn { model: "", model_empty: true, model_too_long: false, model_valid_utf8: true, max_tokens: 0i64, max_spend_micros: 0i64 })
+        let step_t: (Bool, Seq<GuardFindingTag, 0, 1024>) = if !controls_cover_model(c_models, want) then
+            let ap: (Bool, Seq<GuardFindingTag, 0, 1024>) = append_tag_1024(c_ts, GuardFindingTag {
+                code: "controls_model_ceiling_exceeded", severity: "critical", category: "controls", fabrica_err: "no_matching_machine",
+                model: want.model, path: "", index: i as Int64, extra_a: "", extra_b: ""
+            })
+            (!ap.0, ap.1)
+        else
+            (false, c_ts)
+        end
+        continue(i + 1u64, step_t.0, step_t.1)
+    end
+    if m_res.0 then
+        return GuardTagListOut { ok: false, err_code: "overflow", tags: [] }
+    end
+    let nw: UInt64 = g_ws.len()
+    let w_res: (Bool, Seq<GuardFindingTag, 0, 1024>) = repeat max_iters 513 with i: UInt64 = 0u64, ov: Bool = false, ts: Seq<GuardFindingTag, 0, 1024> = m_res.1
+        let c_ts: Seq<GuardFindingTag, 0, 1024> = ts
+        if ov then break (true, []) end
+        if i >= nw then break (false, c_ts) end
+        let want: WorkspaceScopeIn = g_ws.get(i).unwrap_or(WorkspaceScopeIn {
+            kind: "", kind_empty: true, kind_too_long: false, kind_utf8: true,
+            path: "", path_empty: true, path_too_long: false, path_utf8: true,
+            access: "", access_empty: true, access_too_long: false, access_utf8: true
+        })
+        let step_t: (Bool, Seq<GuardFindingTag, 0, 1024>) = if !controls_cover_scope(c_ws, want) then
+            let ap: (Bool, Seq<GuardFindingTag, 0, 1024>) = append_tag_1024(c_ts, GuardFindingTag {
+                code: "controls_workspace_mismatch", severity: "critical", category: "controls", fabrica_err: "no_matching_machine",
+                model: "", path: want.path, index: i as Int64, extra_a: want.kind, extra_b: want.access
+            })
+            (!ap.0, ap.1)
+        else
+            (false, c_ts)
+        end
+        continue(i + 1u64, step_t.0, step_t.1)
+    end
+    if w_res.0 then
+        return GuardTagListOut { ok: false, err_code: "overflow", tags: [] }
+    end
+    GuardTagListOut { ok: true, err_code: "", tags: w_res.1 }
+end
+
+# ===========================================================================
+# Credit & Model Budget Thresholds
+# ===========================================================================
+
+export record CreditBudgetEval
+    status: Utf8<0, 32>
+    pct: F64
+end
+
+export pure fn evaluate_credit_budget(spent: Int64, limit: Int64, warn_pct: F64, hard_pct: F64) -> CreditBudgetEval
+    if limit <= 0i64 then
+        return CreditBudgetEval { status: "ok", pct: 0.0 }
+    end
+    if spent > limit then
+        return CreditBudgetEval { status: "exceeded", pct: ((spent as F64) / (limit as F64)) * 100.0 }
+    end
+    let pct: F64 = ((spent as F64) / (limit as F64)) * 100.0
+    if pct >= hard_pct then
+        return CreditBudgetEval { status: "hard", pct: pct }
+    end
+    if pct >= warn_pct then
+        return CreditBudgetEval { status: "warn", pct: pct }
+    end
+    CreditBudgetEval { status: "ok", pct: pct }
+end
+
+export record ModelBudgetEval
+    tok_pct: F64
+    spend_pct: F64
+    tok_util_rounded: F64
+    spend_util_rounded: F64
+    budget_kind: Utf8<0, 32>
+    max_pct: F64
+    hold_kind: Utf8<0, 32>
+    hold_ratio: F64
+end
+
+pure fn is_finite_f64_fg(v: F64) -> Bool
+    v >= -1.7976931348623157e+308 && v <= 1.7976931348623157e+308
+end
+
+pure fn round_2dec_pos(v: F64) -> F64
+    let scaled: F64 = v * 100.0
+    if !is_finite_f64_fg(scaled) || scaled >= 4503599627370496.0 then
+        scaled / 100.0
+    else
+        let t: Int64 = scaled as Int64
+        let r: Int64 = if scaled - (t as F64) >= 0.5 then t + 1i64 else t end
+        (r as F64) / 100.0
+    end
+end
+
+pure fn round_2dec(v: F64) -> F64
+    if !is_finite_f64_fg(v) then
+        v
+    else
+        if v > 0.0 then
+            round_2dec_pos(v)
+        else
+            if v < 0.0 then
+                0.0 - round_2dec_pos(0.0 - v)
+            else
+                0.0
+            end
+        end
+    end
+end
+
+export pure fn evaluate_model_budget(
+    used_tok: Int64,
+    used_spend: Int64,
+    held_tok: Int64,
+    held_spend: Int64,
+    max_tok: Int64,
+    max_spend: Int64,
+    held_cnt: Int64,
+    is_active: Bool,
+    is_closed: Bool,
+    warn_pct: F64,
+    hard_pct: F64,
+    hold_warn_ratio: F64,
+    hold_high_ratio: F64
+) -> ModelBudgetEval
+    let tok_pct: F64 = if max_tok > 0i64 then ((used_tok as F64) / (max_tok as F64)) * 100.0 else 0.0 end
+    let spend_pct: F64 = if max_spend > 0i64 then ((used_spend as F64) / (max_spend as F64)) * 100.0 else 0.0 end
+    let max_pct: F64 = max_f64_f(tok_pct, spend_pct)
+    let budget_kind: Utf8<0, 32> = if (max_tok > 0i64 && used_tok > max_tok) || (max_spend > 0i64 && used_spend > max_spend) then
+        "exceeded"
+    else
+        if is_active then
+            if max_pct >= hard_pct then
+                "hard"
+            else
+                if max_pct >= warn_pct then "warn" else "ok" end
+            end
+        else
+            "ok"
+        end
+    end
+    let hold_t_r: F64 = if !is_closed && held_cnt > 0i64 && max_tok > 0i64 then (held_tok as F64) / (max_tok as F64) else 0.0 end
+    let hold_s_r: F64 = if !is_closed && held_cnt > 0i64 && max_spend > 0i64 then (held_spend as F64) / (max_spend as F64) else 0.0 end
+    let hold_ratio: F64 = max_f64_f(0.0, max_f64_f(hold_t_r, hold_s_r))
+    let hold_kind: Utf8<0, 32> = if !is_closed && held_cnt > 0i64 then
+        if hold_ratio >= hold_high_ratio then
+            "leak"
+        else
+            if hold_ratio >= hold_warn_ratio then "hold" else "ok" end
+        end
+    else
+        "ok"
+    end
+    ModelBudgetEval {
+        tok_pct: tok_pct,
+        spend_pct: spend_pct,
+        tok_util_rounded: round_2dec(tok_pct),
+        spend_util_rounded: round_2dec(spend_pct),
+        budget_kind: budget_kind,
+        max_pct: max_pct,
+        hold_kind: hold_kind,
+        hold_ratio: hold_ratio
+    }
+end
+
+# ===========================================================================
+# Stateful Call Event Simulation Step (Reserve / Settle / Check)
+# ===========================================================================
+
+export record CallEventIn
+    op: Utf8<0, 64>
+    op_empty: Bool
+    op_too_long: Bool
+    fence_token: UInt64
+    call_id: Utf8<0, 512>
+    call_id_empty: Bool
+    call_id_too_long: Bool
+    call_id_utf8: Bool
+    model_empty: Bool
+    upper_tokens: Int64
+    upper_spend: Int64
+    actual_tokens: Int64
+    actual_spend: Int64
+    has_state: Bool
+    res_found: Bool
+    res_fence: UInt64
+    res_active: Bool
+    res_expired: Bool
+    res_has_grants: Bool
+    call_exists: Bool
+    existing_settled: Bool
+    existing_model_match: Bool
+    existing_actual_match: Bool
+    existing_upper_tok: Int64
+    existing_upper_spend: Int64
+    model_granted: Bool
+    limit_tokens: Int64
+    limit_spend: Int64
+    cur_used_tokens: Int64
+    cur_used_spend: Int64
+end
+
+export record CallEventOut
+    action: Utf8<0, 32>
+    finding_code: Utf8<0, 64>
+    severity: Utf8<0, 32>
+    category: Utf8<0, 32>
+    fabrica_err: Utf8<0, 32>
+    rejected_fence: Bool
+    rejected_inactive: Bool
+    rejected_model_mismatch: Bool
+    precall_neg: Bool
+    precall_zero_cap: Bool
+    precall_exceeded: Bool
+    mutate_reserve: Bool
+    mutate_settle: Bool
+    next_used_tokens: Int64
+    next_used_spend: Int64
+end
+
+pure fn ce_noop(action: Utf8<0, 32>, code: Utf8<0, 64>, sev: Utf8<0, 32>, cat: Utf8<0, 32>, ferr: Utf8<0, 32>) -> CallEventOut
+    CallEventOut {
+        action: action,
+        finding_code: code,
+        severity: sev,
+        category: cat,
+        fabrica_err: ferr,
+        rejected_fence: false,
+        rejected_inactive: false,
+        rejected_model_mismatch: false,
+        precall_neg: false,
+        precall_zero_cap: false,
+        precall_exceeded: false,
+        mutate_reserve: false,
+        mutate_settle: false,
+        next_used_tokens: 0i64,
+        next_used_spend: 0i64
+    }
+end
+
+pure fn safe_sub_nonneg_i64(a: Int64, b_nonneg: Int64) -> Int64
+    let mn: Int64 = -9223372036854775807i64 - 1i64
+    if a < mn + b_nonneg then mn else a - b_nonneg end
+end
+
+export pure fn evaluate_call_event_step(in: CallEventIn) -> CallEventOut
+    let op_str: Utf8<0, 64> = if in.op_empty then "reserve" else in.op end
+    if in.op_too_long || (!str_eq(op_str, "reserve") && !str_eq(op_str, "settle") && !str_eq(op_str, "check")) then
+        return ce_noop("finding", "unsupported_call_operation", "high", "model_gate", "")
+    end
+    let zero_fence: Bool = in.fence_token == 0u64
+    if in.has_state && !in.res_found then
+        return CallEventOut {
+            action: "finding",
+            finding_code: "reservation_not_found",
+            severity: "critical",
+            category: "model_gate",
+            fabrica_err: "not_found",
+            rejected_fence: zero_fence,
+            rejected_inactive: false,
+            rejected_model_mismatch: false,
+            precall_neg: false, precall_zero_cap: false, precall_exceeded: false,
+            mutate_reserve: false, mutate_settle: false,
+            next_used_tokens: 0i64, next_used_spend: 0i64
+        }
+    end
+    let stale_fence: Bool = in.has_state && !zero_fence && in.res_fence != in.fence_token
+    let rej_fence: Bool = zero_fence || stale_fence
+    if str_eq(op_str, "check") then
+        let inactive: Bool = in.has_state && (!in.res_active || in.res_expired)
+        if rej_fence || inactive then
+            return CallEventOut {
+                action: "finding",
+                finding_code: if inactive && !rej_fence then "call_on_inactive_reservation" else "fence_token_drift" end,
+                severity: if rej_fence then "critical" else "high" end,
+                category: "fence",
+                fabrica_err: if rej_fence then "fenced" else "already_expired" end,
+                rejected_fence: rej_fence,
+                rejected_inactive: inactive,
+                rejected_model_mismatch: false,
+                precall_neg: false, precall_zero_cap: false, precall_exceeded: false,
+                mutate_reserve: false, mutate_settle: false, next_used_tokens: 0i64, next_used_spend: 0i64
+            }
+        end
+        return ce_noop("ok", "", "", "", "")
+    end
+    if !valid_grant_id(in.call_id, in.call_id_empty, in.call_id_too_long, in.call_id_utf8) then
+        return CallEventOut {
+            action: "finding", finding_code: "invalid_call_id", severity: "critical", category: "model_gate", fabrica_err: "invalid_request",
+            rejected_fence: rej_fence, rejected_inactive: false, rejected_model_mismatch: false,
+            precall_neg: false, precall_zero_cap: false, precall_exceeded: false,
+            mutate_reserve: false, mutate_settle: false, next_used_tokens: 0i64, next_used_spend: 0i64
+        }
+    end
+    if str_eq(op_str, "reserve") then
+        if in.call_exists then
+            return CallEventOut {
+                action: "finding", finding_code: "duplicate_call_id_retry", severity: "critical", category: "model_gate", fabrica_err: "request_conflict",
+                rejected_fence: rej_fence, rejected_inactive: false, rejected_model_mismatch: false,
+                precall_neg: false, precall_zero_cap: false, precall_exceeded: false,
+                mutate_reserve: false, mutate_settle: false, next_used_tokens: 0i64, next_used_spend: 0i64
+            }
+        end
+        let inactive: Bool = in.has_state && (!in.res_active || in.res_expired)
+        if in.has_state then
+            if !in.res_has_grants || !in.model_granted then
+                return CallEventOut {
+                    action: "finding", finding_code: "substituted_model_id", severity: "critical", category: "model_gate", fabrica_err: "model_not_granted",
+                    rejected_fence: rej_fence, rejected_inactive: inactive, rejected_model_mismatch: false,
+                    precall_neg: false, precall_zero_cap: false, precall_exceeded: false,
+                    mutate_reserve: false, mutate_settle: false, next_used_tokens: 0i64, next_used_spend: 0i64
+                }
+            end
+            let pc: PreCallCheckOut = check_pre_call_bounds(in.upper_tokens, in.upper_spend, in.limit_tokens, in.limit_spend)
+            if !pc.ok_bounds then
+                return CallEventOut {
+                    action: "finding", finding_code: "precall_failed", severity: "critical", category: "model_gate", fabrica_err: "invalid_request",
+                    rejected_fence: rej_fence, rejected_inactive: inactive, rejected_model_mismatch: false,
+                    precall_neg: pc.neg_bound, precall_zero_cap: pc.zero_capped_dim, precall_exceeded: pc.budget_exceeded,
+                    mutate_reserve: false, mutate_settle: false, next_used_tokens: 0i64, next_used_spend: 0i64
+                }
+            end
+            let nt: CheckedI64Out = checked_add_i64(in.cur_used_tokens, in.upper_tokens)
+            let ns: CheckedI64Out = checked_add_i64(in.cur_used_spend, in.upper_spend)
+            if !nt.ok || !ns.ok then
+                return CallEventOut {
+                    action: "finding", finding_code: "model_budget_overflow", severity: "critical", category: "budget", fabrica_err: "overflow",
+                    rejected_fence: rej_fence, rejected_inactive: inactive, rejected_model_mismatch: false,
+                    precall_neg: false, precall_zero_cap: false, precall_exceeded: false,
+                    mutate_reserve: false, mutate_settle: false, next_used_tokens: 0i64, next_used_spend: 0i64
+                }
+            end
+            if (in.limit_tokens > 0i64 && nt.value > in.limit_tokens) || (in.limit_spend > 0i64 && ns.value > in.limit_spend) then
+                return CallEventOut {
+                    action: "finding", finding_code: "model_budget_exceeded", severity: "critical", category: "budget", fabrica_err: "budget_exceeded",
+                    rejected_fence: rej_fence, rejected_inactive: inactive, rejected_model_mismatch: false,
+                    precall_neg: false, precall_zero_cap: false, precall_exceeded: false,
+                    mutate_reserve: false, mutate_settle: false, next_used_tokens: nt.value, next_used_spend: ns.value
+                }
+            end
+            if rej_fence || inactive then
+                return CallEventOut {
+                    action: "rejected", finding_code: "", severity: "", category: "", fabrica_err: "",
+                    rejected_fence: rej_fence, rejected_inactive: inactive, rejected_model_mismatch: false,
+                    precall_neg: false, precall_zero_cap: false, precall_exceeded: false,
+                    mutate_reserve: false, mutate_settle: false, next_used_tokens: 0i64, next_used_spend: 0i64
+                }
+            end
+            return CallEventOut {
+                action: "ok", finding_code: "", severity: "", category: "", fabrica_err: "",
+                rejected_fence: false, rejected_inactive: false, rejected_model_mismatch: false,
+                precall_neg: false, precall_zero_cap: false, precall_exceeded: false,
+                mutate_reserve: true, mutate_settle: false, next_used_tokens: nt.value, next_used_spend: ns.value
+            }
+        end
+        if rej_fence then
+            return CallEventOut {
+                action: "rejected", finding_code: "", severity: "", category: "", fabrica_err: "",
+                rejected_fence: true, rejected_inactive: false, rejected_model_mismatch: false,
+                precall_neg: false, precall_zero_cap: false, precall_exceeded: false,
+                mutate_reserve: false, mutate_settle: false, next_used_tokens: 0i64, next_used_spend: 0i64
+            }
+        end
+        return CallEventOut {
+            action: "ok", finding_code: "", severity: "", category: "", fabrica_err: "",
+            rejected_fence: false, rejected_inactive: false, rejected_model_mismatch: false,
+            precall_neg: false, precall_zero_cap: false, precall_exceeded: false,
+            mutate_reserve: true, mutate_settle: false, next_used_tokens: 0i64, next_used_spend: 0i64
+        }
+    end
+    # settle
+    if !in.call_exists then
+        return CallEventOut {
+            action: "finding", finding_code: "settlement_for_unknown_call", severity: "high", category: "model_gate", fabrica_err: "not_found",
+            rejected_fence: rej_fence, rejected_inactive: false, rejected_model_mismatch: false,
+            precall_neg: false, precall_zero_cap: false, precall_exceeded: false,
+            mutate_reserve: false, mutate_settle: false, next_used_tokens: 0i64, next_used_spend: 0i64
+        }
+    end
+    let bad_mod: Bool = !in.existing_model_match
+    if rej_fence || bad_mod then
+        return CallEventOut {
+            action: "rejected", finding_code: if bad_mod then "substituted_model_id" else "" end, severity: "critical", category: "model_gate", fabrica_err: if bad_mod then "model_not_granted" else "" end,
+            rejected_fence: rej_fence, rejected_inactive: false, rejected_model_mismatch: bad_mod,
+            precall_neg: false, precall_zero_cap: false, precall_exceeded: false,
+            mutate_reserve: false, mutate_settle: false, next_used_tokens: 0i64, next_used_spend: 0i64
+        }
+    end
+    if in.existing_settled then
+        if !in.existing_actual_match then
+            return ce_noop("finding", "conflicting_settlement_retry", "critical", "model_gate", "request_conflict")
+        end
+        return ce_noop("ok", "", "", "", "")
+    end
+    if in.actual_tokens < 0i64 || in.actual_spend < 0i64 || in.actual_tokens > in.existing_upper_tok || in.actual_spend > in.existing_upper_spend then
+        return ce_noop("finding", "settlement_exceeds_upper_bound", "critical", "model_gate", "invalid_request")
+    end
+    let rel_t: Int64 = in.existing_upper_tok - in.actual_tokens
+    let rel_s: Int64 = in.existing_upper_spend - in.actual_spend
+    CallEventOut {
+        action: "ok", finding_code: "", severity: "", category: "", fabrica_err: "",
+        rejected_fence: false, rejected_inactive: false, rejected_model_mismatch: false,
+        precall_neg: false, precall_zero_cap: false, precall_exceeded: false,
+        mutate_reserve: false, mutate_settle: true,
+        next_used_tokens: safe_sub_nonneg_i64(in.cur_used_tokens, rel_t),
+        next_used_spend: safe_sub_nonneg_i64(in.cur_used_spend, rel_s)
+    }
+end
+
+# ===========================================================================
+# Mount Observations & Finalize Status / Steer Selection
+# ===========================================================================
+
+export record MountObsIn
+    machine_id: Utf8<0, 256>
+    machine_id_too_long: Bool
+    machine_id_utf8: Bool
+    reservation_id: Utf8<0, 256>
+    reservation_id_too_long: Bool
+    reservation_id_utf8: Bool
+    path: Utf8<0, 1024>
+    path_empty: Bool
+    path_too_long: Bool
+    path_utf8: Bool
+    clean_path: Utf8<0, 1024>
+    clean_path_too_long: Bool
+    clean_path_utf8: Bool
+    resolved_path: Utf8<0, 1024>
+    resolved_path_too_long: Bool
+    resolved_path_utf8: Bool
+    kind: Utf8<0, 64>
+    kind_empty: Bool
+    kind_too_long: Bool
+    kind_utf8: Bool
+    access: Utf8<0, 64>
+    access_too_long: Bool
+    access_utf8: Bool
+    actual_kind: Utf8<0, 64>
+    actual_kind_empty: Bool
+    actual_kind_too_long: Bool
+    actual_kind_utf8: Bool
+    is_symlink: Bool
+    symlink_empty: Bool
+    device_id: UInt64
+    inode: UInt64
+    orig_index: Int64
+end
+
+pure fn empty_mount_obs() -> MountObsIn
+    MountObsIn {
+        machine_id: "", machine_id_too_long: false, machine_id_utf8: true,
+        reservation_id: "", reservation_id_too_long: false, reservation_id_utf8: true,
+        path: "", path_empty: true, path_too_long: false, path_utf8: true,
+        clean_path: "", clean_path_too_long: false, clean_path_utf8: true,
+        resolved_path: "", resolved_path_too_long: false, resolved_path_utf8: true,
+        kind: "", kind_empty: true, kind_too_long: false, kind_utf8: true,
+        access: "", access_too_long: false, access_utf8: true,
+        actual_kind: "", actual_kind_empty: true, actual_kind_too_long: false, actual_kind_utf8: true,
+        is_symlink: false, symlink_empty: true,
+        device_id: 0u64, inode: 0u64, orig_index: 0i64
+    }
+end
+
+pure fn mount_obs_has_string_overflow(o: MountObsIn) -> Bool
+    let id_bad: Bool = o.machine_id_too_long || !o.machine_id_utf8 || o.reservation_id_too_long || !o.reservation_id_utf8
+    let path_bad: Bool = o.path_too_long || !o.path_utf8 || o.clean_path_too_long || !o.clean_path_utf8 || o.resolved_path_too_long || !o.resolved_path_utf8
+    let meta_bad: Bool = o.kind_too_long || !o.kind_utf8 || o.actual_kind_too_long || !o.actual_kind_utf8 || o.access_too_long || !o.access_utf8
+    id_bad || path_bad || meta_bad
+end
+
+export record MountOverlapRec
+    idx_a: Int64
+    idx_b: Int64
+    inode_alias: Bool
+end
+
+export record MountAuditOut
+    ok: Bool
+    err_code: Utf8<0, 32>
+    invalid_path_idxs: Seq<Int64, 0, 512>
+    symlink_idxs: Seq<Int64, 0, 512>
+    kind_mismatch_idxs: Seq<Int64, 0, 512>
+    overlaps: Seq<MountOverlapRec, 0, 1024>
+end
+
+pure fn append_i64_512(xs: Seq<Int64, 0, 512>, v: Int64) -> (Bool, Seq<Int64, 0, 512>)
+    let r: Result<Seq<Int64, 0, 512>, Unit> = xs.append(v)
+    match r
+        Ok(nx) -> (true, nx)
+        Err(_) -> (false, [])
+    end
+end
+
+pure fn append_ov_1024(xs: Seq<MountOverlapRec, 0, 1024>, v: MountOverlapRec) -> (Bool, Seq<MountOverlapRec, 0, 1024>)
+    let r: Result<Seq<MountOverlapRec, 0, 1024>, Unit> = xs.append(v)
+    match r
+        Ok(nx) -> (true, nx)
+        Err(_) -> (false, [])
+    end
+end
+
+export pure fn audit_mount_observations(obs: Seq<MountObsIn, 0, 512>, obs_overflow: Bool) -> MountAuditOut
+    if obs_overflow then
+        return MountAuditOut { ok: false, err_code: "overflow", invalid_path_idxs: [], symlink_idxs: [], kind_mismatch_idxs: [], overlaps: [] }
+    end
+    let n: UInt64 = obs.len()
+    let init_i: Seq<Int64, 0, 512> = []
+    let p1: (Utf8<0, 32>, Seq<Int64, 0, 512>, Seq<Int64, 0, 512>, Seq<Int64, 0, 512>) = repeat max_iters 513 with i: UInt64 = 0u64, err_c: Utf8<0, 32> = "", inv: Seq<Int64, 0, 512> = init_i, sym: Seq<Int64, 0, 512> = init_i, km: Seq<Int64, 0, 512> = init_i
+        let c_inv: Seq<Int64, 0, 512> = inv
+        let c_sym: Seq<Int64, 0, 512> = sym
+        let c_km: Seq<Int64, 0, 512> = km
+        if err_c.byte_len() > 0u64 then break (err_c, [], [], []) end
+        if i >= n then break ("", c_inv, c_sym, c_km) end
+        let o: MountObsIn = obs.get(i).unwrap_or(empty_mount_obs())
+        if mount_obs_has_string_overflow(o) then
+            break ("string_overflow", [], [], [])
+        end
+        let s_inv: (Bool, Seq<Int64, 0, 512>) = if !valid_posix_mount_path(o.path, o.path_empty, o.path_too_long, o.path_utf8) then
+            let ap: (Bool, Seq<Int64, 0, 512>) = append_i64_512(c_inv, o.orig_index)
+            (!ap.0, ap.1)
+        else
+            (false, c_inv)
+        end
+        if s_inv.0 then
+            continue(i + 1u64, "overflow", [], [], [])
+        else
+            let is_sym: Bool = o.is_symlink || !o.symlink_empty || str_eq(o.actual_kind, "symlink") || !str_eq(o.resolved_path, o.clean_path)
+            if is_sym then
+                let ap: (Bool, Seq<Int64, 0, 512>) = append_i64_512(c_sym, o.orig_index)
+                continue(i + 1u64, if !ap.0 then "overflow" else "" end, s_inv.1, ap.1, c_km)
+            else
+                if !o.actual_kind_empty && !o.kind_empty && o.actual_kind.byte_len() > 0u64 && o.kind.byte_len() > 0u64 && !str_eq(o.actual_kind, o.kind) then
+                    let ap: (Bool, Seq<Int64, 0, 512>) = append_i64_512(c_km, o.orig_index)
+                    continue(i + 1u64, if !ap.0 then "overflow" else "" end, s_inv.1, c_sym, ap.1)
+                else
+                    continue(i + 1u64, "", s_inv.1, c_sym, c_km)
+                end
+            end
+        end
+    end
+    if p1.0.byte_len() > 0u64 then
+        return MountAuditOut { ok: false, err_code: p1.0, invalid_path_idxs: [], symlink_idxs: [], kind_mismatch_idxs: [], overlaps: [] }
+    end
+    let init_ov: Seq<MountOverlapRec, 0, 1024> = []
+    let p2: (Bool, Seq<MountOverlapRec, 0, 1024>) = repeat max_iters 513 with i: UInt64 = 0u64, ov: Bool = false, out: Seq<MountOverlapRec, 0, 1024> = init_ov
+        let c_out: Seq<MountOverlapRec, 0, 1024> = out
+        if ov then break (true, []) end
+        if i >= n then break (false, c_out) end
+        let ri: MountObsIn = obs.get(i).unwrap_or(empty_mount_obs())
+        let inner: (Bool, Seq<MountOverlapRec, 0, 1024>) = repeat max_iters 513 with j: UInt64 = i + 1u64, iov: Bool = false, iout: Seq<MountOverlapRec, 0, 1024> = c_out
+            let ic_out: Seq<MountOverlapRec, 0, 1024> = iout
+            if iov then break (true, []) end
+            if j >= n then break (false, ic_out) end
+            let rj: MountObsIn = obs.get(j).unwrap_or(empty_mount_obs())
+            let same_res: Bool = ri.reservation_id.byte_len() > 0u64 && str_eq(ri.reservation_id, rj.reservation_id)
+            if !str_eq(ri.machine_id, rj.machine_id) && !same_res then
+                continue(j + 1u64, false, ic_out)
+            else
+                let ino_alias: Bool = ri.inode != 0u64 && rj.inode != 0u64 && ri.device_id == rj.device_id && ri.inode == rj.inode
+                let ov_path: Bool = ri.resolved_path.byte_len() > 0u64 && rj.resolved_path.byte_len() > 0u64 && paths_overlap(ri.resolved_path, rj.resolved_path)
+                if !ino_alias && !ov_path then
+                    continue(j + 1u64, false, ic_out)
+                else
+                    if !same_res && !ino_alias && str_eq(ri.access, "read") && str_eq(rj.access, "read") then
+                        continue(j + 1u64, false, ic_out)
+                    else
+                        let ap: (Bool, Seq<MountOverlapRec, 0, 1024>) = append_ov_1024(ic_out, MountOverlapRec { idx_a: ri.orig_index, idx_b: rj.orig_index, inode_alias: ino_alias })
+                        continue(j + 1u64, !ap.0, ap.1)
+                    end
+                end
+            end
+        end
+        continue(i + 1u64, inner.0, inner.1)
+    end
+    if p2.0 then
+        return MountAuditOut { ok: false, err_code: "overflow", invalid_path_idxs: [], symlink_idxs: [], kind_mismatch_idxs: [], overlaps: [] }
+    end
+    MountAuditOut {
+        ok: true, err_code: "",
+        invalid_path_idxs: p1.1,
+        symlink_idxs: p1.2,
+        kind_mismatch_idxs: p1.3,
+        overlaps: p2.1
+    }
+end
+
+export record GuardFinalizePlan
+    status: Utf8<0, 16>
+    clean: Bool
+    critical_count: Int64
+    high_count: Int64
+    warning_count: Int64
+    findings_total: Int64
+    truncated_findings: Int64
+    priority: Utf8<0, 16>
+    bb_kind: Utf8<0, 16>
+    intent: Utf8<0, 16>
+    silent: Bool
+    emit_steer: Bool
+    steer_priority: Int64
+    guide_mounts: Bool
+    guide_models: Bool
+    guide_fences: Bool
+    guide_retries: Bool
+    guide_bounds: Bool
+    guide_holds: Bool
+end
+
+export pure fn plan_finalize_guard(
+    sevs: Seq<Utf8<0, 32>, 0, 512>,
+    codes: Seq<Utf8<0, 64>, 0, 512>,
+    max_findings: Int64
+) -> GuardFinalizePlan
+    let n: UInt64 = sevs.len()
+    let sc: (Int64, Int64, Int64) = repeat max_iters 513 with i: UInt64 = 0u64, cr: Int64 = 0i64, hi: Int64 = 0i64, wa: Int64 = 0i64
+        if i >= n then break (cr, hi, wa) end
+        let sv: Utf8<0, 32> = sevs.get(i).unwrap_or("")
+        if str_eq(sv, "critical") then
+            continue(i + 1u64, cr + 1i64, hi, wa)
+        else
+            if str_eq(sv, "high") then
+                continue(i + 1u64, cr, hi + 1i64, wa)
+            else
+                continue(i + 1u64, cr, hi, wa + 1i64)
+            end
+        end
+    end
+    let total: Int64 = n as Int64
+    let trunc: Int64 = if max_findings > 0i64 && total > max_findings then total - max_findings else 0i64 end
+    let st: Utf8<0, 16> = if sc.0 > 0i64 then
+        "block"
+    else
+        if sc.1 > 0i64 then
+            "hazard"
+        else
+            if sc.2 > 0i64 then "warn" else "ok" end
+        end
+    end
+    let prio: Utf8<0, 16> = if sc.0 > 0i64 then
+        "critical"
+    else
+        if sc.1 > 0i64 then "high" else "warning" end
+    end
+    let bbk: Utf8<0, 16> = if sc.0 > 0i64 || sc.1 > 0i64 then "hazard" else "finding" end
+    let intent_v: Utf8<0, 16> = if sc.0 > 0i64 || sc.1 > 0i64 then "critique" else "fyi" end
+    let silent_v: Bool = sc.0 == 0i64 && sc.1 == 0i64
+    let steer_p: Int64 = if sc.0 > 0i64 then
+        90i64
+    else
+        if sc.1 > 0i64 then 70i64 else 50i64 end
+    end
+    let nc_all: UInt64 = codes.len()
+    let nc: UInt64 = if max_findings > 0i64 && (max_findings as UInt64) < nc_all then max_findings as UInt64 else nc_all end
+    let gd: (Bool, Bool, Bool, Bool, Bool, Bool) = repeat max_iters 513 with i: UInt64 = 0u64, gm: Bool = false, gmod: Bool = false, gf: Bool = false, gret: Bool = false, gb: Bool = false, gho: Bool = false
+        if i >= nc then break (gm, gmod, gf, gret, gb, gho) end
+        let c: Utf8<0, 64> = codes.get(i).unwrap_or("")
+        let add_m: Bool = str_eq(c, "symlinked_workspace_mount") || str_eq(c, "overlapping_workspace_mount") || str_eq(c, "workspace_mount_outside_root") || str_eq(c, "controls_workspace_mismatch")
+        let add_mod: Bool = str_eq(c, "substituted_model_id") || str_eq(c, "controls_model_ceiling_exceeded") || str_eq(c, "controls_mismatch") || str_eq(c, "controls_enforcement_missing")
+        let add_f: Bool = str_eq(c, "fence_token_drift") || str_eq(c, "call_on_inactive_reservation") || str_eq(c, "expired_active_reservation")
+        let add_ret: Bool = str_eq(c, "duplicate_call_id_retry") || str_eq(c, "conflicting_settlement_retry")
+        let add_b: Bool = str_eq(c, "zero_upper_bound_on_capped_dimension") || str_eq(c, "negative_model_bound") || str_eq(c, "settlement_exceeds_upper_bound")
+        let add_h: Bool = str_eq(c, "unsettled_upper_bound_leak") || str_eq(c, "model_budget_exceeded") || str_eq(c, "model_budget_near_exhaustion") || str_eq(c, "credit_budget_exceeded") || str_eq(c, "credit_budget_near_exhaustion")
+        continue(i + 1u64, gm || add_m, gmod || add_mod, gf || add_f, gret || add_ret, gb || add_b, gho || add_h)
+    end
+    GuardFinalizePlan {
+        status: st, clean: total == 0i64,
+        critical_count: sc.0, high_count: sc.1, warning_count: sc.2,
+        findings_total: total, truncated_findings: trunc,
+        priority: prio, bb_kind: bbk, intent: intent_v, silent: silent_v,
+        emit_steer: sc.0 > 0i64 || sc.1 > 0i64, steer_priority: steer_p,
+        guide_mounts: gd.0, guide_models: gd.1, guide_fences: gd.2,
+        guide_retries: gd.3, guide_bounds: gd.4, guide_holds: gd.5
+    }
+end
+
+# ===========================================================================
+# Boundary Spec Helpers (driven by fabricagw5.fari.spec under eval & go)
+# ===========================================================================
+
+export pure fn spec_policy_and_math_bounds(x: Int64) -> Bool
+    let p: GuardPolicyRec = normalize_policy(GuardPolicyRec {
+        budget_warn_pct: 99.0,
+        budget_hard_pct: 90.0,
+        unsettled_hold_warn_ratio: 0.9,
+        unsettled_hold_high_ratio: 0.7,
+        max_unsettled_calls_per_reservation: -1i64,
+        max_unsettled_hold_age_seconds: 0i64,
+        report_all_unsettled_holds: false,
+        max_findings: 999i64
+    })
+    let ok_pol: Bool = p.budget_warn_pct == 90.0 && p.budget_hard_pct == 90.0 && p.unsettled_hold_warn_ratio == 0.7 && p.max_findings == 256i64
+    let mx: Int64 = 9223372036854775807i64
+    let ov: CheckedI64Out = checked_add_i64(mx, 1i64)
+    let rec_ok: Bool = counters_reconcile(x, 10i64, x + 10i64)
+    let rec_neg: Bool = !counters_reconcile(-1i64, 5i64, 4i64)
+    let sl1: (Bool, Utf8<0, 64>) = slugify("  Swarm_Key/Alpha 01! ")
+    let sl2: (Bool, Utf8<0, 64>) = slugify("!!!")
+    let sl3: (Bool, Utf8<0, 64>) = slugify("aαb")
+    let mb_huge: ModelBudgetEval = evaluate_model_budget(
+        100000000000000000i64, 0i64, 90i64, 0i64,
+        100i64, 0i64, 1i64,
+        true, false, 80.0, 95.0, 0.50, 0.80
+    )
+    let mb_third: ModelBudgetEval = evaluate_model_budget(
+        1i64, 1i64, 0i64, 0i64,
+        3i64, 10000i64, 0i64,
+        true, false, 80.0, 95.0, 0.50, 0.80
+    )
+    let ok_mb: Bool = str_eq(mb_huge.budget_kind, "exceeded") && str_eq(mb_huge.hold_kind, "leak") && mb_third.tok_util_rounded == 33.33 && mb_third.spend_util_rounded == 0.01
+    ok_pol && !ov.ok && rec_ok && rec_neg && sl1.0 && str_eq(sl1.1, "swarm-key-alpha-01") && sl2.0 && str_eq(sl2.1, "default") && sl3.0 && str_eq(sl3.1, "a-b") && ok_mb
+end
+
+export pure fn spec_call_events_and_mounts_bounds() -> Bool
+    let ev_stale: CallEventOut = evaluate_call_event_step(CallEventIn {
+        op: "settle", op_empty: false, op_too_long: false,
+        fence_token: 1u64, call_id: "c1", call_id_empty: false, call_id_too_long: false, call_id_utf8: true,
+        model_empty: false, upper_tokens: 10i64, upper_spend: 100i64, actual_tokens: 5i64, actual_spend: 50i64,
+        has_state: true, res_found: true, res_fence: 2u64, res_active: true, res_expired: false, res_has_grants: true,
+        call_exists: true, existing_settled: true, existing_model_match: false, existing_actual_match: true,
+        existing_upper_tok: 10i64, existing_upper_spend: 100i64, model_granted: true,
+        limit_tokens: 100i64, limit_spend: 1000i64, cur_used_tokens: 10i64, cur_used_spend: 100i64
+    })
+    let ev_ok_settle: CallEventOut = evaluate_call_event_step(CallEventIn {
+        op: "settle", op_empty: false, op_too_long: false,
+        fence_token: 2u64, call_id: "c1", call_id_empty: false, call_id_too_long: false, call_id_utf8: true,
+        model_empty: false, upper_tokens: 10i64, upper_spend: 100i64, actual_tokens: 4i64, actual_spend: 30i64,
+        has_state: true, res_found: true, res_fence: 2u64, res_active: true, res_expired: false, res_has_grants: true,
+        call_exists: true, existing_settled: false, existing_model_match: true, existing_actual_match: false,
+        existing_upper_tok: 10i64, existing_upper_spend: 100i64, model_granted: true,
+        limit_tokens: 100i64, limit_spend: 1000i64, cur_used_tokens: 10i64, cur_used_spend: 100i64
+    })
+    let ev_unk_zero: CallEventOut = evaluate_call_event_step(CallEventIn {
+        op: "reserve", op_empty: false, op_too_long: false,
+        fence_token: 0u64, call_id: "c2", call_id_empty: false, call_id_too_long: false, call_id_utf8: true,
+        model_empty: false, upper_tokens: 10i64, upper_spend: 100i64, actual_tokens: 0i64, actual_spend: 0i64,
+        has_state: true, res_found: false, res_fence: 0u64, res_active: false, res_expired: false, res_has_grants: false,
+        call_exists: false, existing_settled: false, existing_model_match: true, existing_actual_match: true,
+        existing_upper_tok: 0i64, existing_upper_spend: 0i64, model_granted: false,
+        limit_tokens: 0i64, limit_spend: 0i64, cur_used_tokens: 0i64, cur_used_spend: 0i64
+    })
+    let m_res: MountAuditOut = audit_mount_observations([
+        MountObsIn {
+            machine_id: "m1", machine_id_too_long: false, machine_id_utf8: true,
+            reservation_id: "r1", reservation_id_too_long: false, reservation_id_utf8: true,
+            path: "/var/ws/a", path_empty: false, path_too_long: false, path_utf8: true,
+            clean_path: "/var/ws/a", clean_path_too_long: false, clean_path_utf8: true,
+            resolved_path: "/var/ws/a", resolved_path_too_long: false, resolved_path_utf8: true,
+            kind: "directory", kind_empty: false, kind_too_long: false, kind_utf8: true,
+            access: "read", access_too_long: false, access_utf8: true,
+            actual_kind: "directory", actual_kind_empty: false, actual_kind_too_long: false, actual_kind_utf8: true,
+            is_symlink: false, symlink_empty: true, device_id: 1u64, inode: 11u64, orig_index: 0i64
+        },
+        MountObsIn {
+            machine_id: "m1", machine_id_too_long: false, machine_id_utf8: true,
+            reservation_id: "r2", reservation_id_too_long: false, reservation_id_utf8: true,
+            path: "/var/ws/b", path_empty: false, path_too_long: false, path_utf8: true,
+            clean_path: "/var/ws/b", clean_path_too_long: false, clean_path_utf8: true,
+            resolved_path: "/var/ws/b", resolved_path_too_long: false, resolved_path_utf8: true,
+            kind: "directory", kind_empty: false, kind_too_long: false, kind_utf8: true,
+            access: "read", access_too_long: false, access_utf8: true,
+            actual_kind: "directory", actual_kind_empty: false, actual_kind_too_long: false, actual_kind_utf8: true,
+            is_symlink: false, symlink_empty: true, device_id: 1u64, inode: 11u64, orig_index: 1i64
+        }
+    ], false)
+    let m_ov: MountAuditOut = audit_mount_observations([
+        MountObsIn {
+            machine_id: "", machine_id_too_long: true, machine_id_utf8: true,
+            reservation_id: "r1", reservation_id_too_long: false, reservation_id_utf8: true,
+            path: "/var/ws/shared", path_empty: false, path_too_long: false, path_utf8: true,
+            clean_path: "/var/ws/shared", clean_path_too_long: false, clean_path_utf8: true,
+            resolved_path: "/var/ws/shared", resolved_path_too_long: false, resolved_path_utf8: true,
+            kind: "directory", kind_empty: false, kind_too_long: false, kind_utf8: true,
+            access: "read_write", access_too_long: false, access_utf8: true,
+            actual_kind: "directory", actual_kind_empty: false, actual_kind_too_long: false, actual_kind_utf8: true,
+            is_symlink: false, symlink_empty: true, device_id: 0u64, inode: 0u64, orig_index: 0i64
+        }
+    ], false)
+    let ok1: Bool = ev_stale.rejected_fence && ev_stale.rejected_model_mismatch && !ev_stale.mutate_settle
+    let ok2: Bool = ev_ok_settle.mutate_settle && ev_ok_settle.next_used_tokens == 4i64 && ev_ok_settle.next_used_spend == 30i64
+    let ok3: Bool = m_res.ok && m_res.overlaps.len() == 1u64 && !m_ov.ok && str_eq(m_ov.err_code, "string_overflow")
+    let ok4: Bool = ev_unk_zero.rejected_fence && str_eq(ev_unk_zero.finding_code, "reservation_not_found")
+    ok1 && ok2 && ok3 && ok4
+end
