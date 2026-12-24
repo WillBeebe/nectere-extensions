@@ -16,6 +16,7 @@ import (
 	"time"
 
 	speculumengine "github.com/WillBeebe/nectere-extensions/cmd/nectere-speculum-witness/engine"
+	"github.com/WillBeebe/nectere-extensions/helpers/internal/gatesw5"
 	"github.com/WillBeebe/nectere/v2/exthelper"
 )
 
@@ -71,20 +72,26 @@ func (e *GateWitnessEngine) HandleTurn(ctx context.Context, client exthelper.Sid
 	}
 
 	results := make([]GateCheckResult, 0, len(payload.Checks))
-	passedAllRequired, passedCount, failedCount, mcpCalls := true, 0, 0, 0
+	evalItems := make([]gatesw5.GateCheckEvalItem, 0, len(payload.Checks))
+	mcpCalls := 0
 	for idx, chk := range payload.Checks {
 		res, calls := e.runOneCheck(ctx, client, swarmID, taskName, baseDir, firstNonEmpty(chk.Name, fmt.Sprintf("check_%d", idx+1)), chk)
 		mcpCalls += calls
 		results = append(results, res)
-		if res.Passed {
-			passedCount++
-		} else {
-			failedCount++
-			passedAllRequired = passedAllRequired && !res.Required
-		}
+		evalItems = append(evalItems, gatesw5.GateCheckEvalItem{Required: res.Required, Passed: res.Passed})
 	}
 
-	dissent, assessment := !passedAllRequired, formatGateAssessment(taskName, passedCount, len(results), results, payload.ChallengeNote)
+	overflow := len(evalItems) > 512
+	if overflow {
+		return exthelper.TurnResponse{Action: "error", Summary: "check count exceeds gatesw5 limit"}, errors.New("gate-witness: check count exceeds 512 limit")
+	}
+	evalSum, sumErr := gatesw5.TryEvaluateGateResults(evalItems, false)
+	if sumErr != nil || !evalSum.Ok {
+		return exthelper.TurnResponse{Action: "error", Summary: "gate summary evaluation failed"}, fmt.Errorf("gate-witness: evaluate results: %v", sumErr)
+	}
+	passedAllRequired, passedCount, failedCount := evalSum.PassedAllRequired, int(evalSum.PassedCount), int(evalSum.FailedCount)
+	dissent := evalSum.Dissent
+	assessment := formatGateAssessment(taskName, passedCount, len(results), results, payload.ChallengeNote)
 	out := GateWitnessResult{
 		SwarmID: swarmID, TaskName: taskName, Passed: passedAllRequired, Dissent: dissent,
 		ChecksTotal: len(results), ChecksPassed: passedCount, ChecksFailed: failedCount, Assessment: assessment, Results: results,
@@ -100,13 +107,9 @@ func (e *GateWitnessEngine) HandleTurn(ctx context.Context, client exthelper.Sid
 		out.ReviewSubmitted = true
 	}
 
-	action := "approve"
-	if dissent {
-		action = "dissent"
-	}
 	return exthelper.TurnResponse{
-		Action: action, Data: out, MCPCalls: mcpCalls,
-		Summary: fmt.Sprintf("gate-witness %s on %s (%d/%d checks passed, review_submitted=%v)", action, firstNonEmpty(taskName, "<local>"), passedCount, len(results), out.ReviewSubmitted),
+		Action: evalSum.Action, Data: out, MCPCalls: mcpCalls,
+		Summary: fmt.Sprintf("gate-witness %s on %s (%d/%d checks passed, review_submitted=%v)", evalSum.Action, firstNonEmpty(taskName, "<local>"), passedCount, len(results), out.ReviewSubmitted),
 	}, nil
 }
 
@@ -115,6 +118,22 @@ func (e *GateWitnessEngine) runOneCheck(ctx context.Context, client exthelper.Si
 	defer func() { res.DurationMs = time.Since(start).Milliseconds() }()
 	kind := strings.ToLower(strings.TrimSpace(chk.Kind))
 	res = GateCheckResult{Name: name, Kind: kind, Required: derefOr(chk.Required, true)}
+
+	kVal, kEmpty, kTooLong, kUTF8 := gatesStrMeta(kind, 64)
+	hasArgv := len(chk.Argv) > 0 && strings.TrimSpace(chk.Argv[0]) != ""
+	specOut, specErr := gatesw5.TryValidateGateCheckSpec(kVal, kEmpty, kTooLong, kUTF8, hasArgv, strings.TrimSpace(chk.Path) == "", chk.InlineContent != "", taskName == "", client != nil)
+	if specErr != nil {
+		res.Detail = specErr.Error()
+		return
+	}
+	if !specOut.Ok {
+		if specOut.ErrCode == "unsupported_kind" {
+			res.Detail = fmt.Sprintf("unsupported check kind %q", chk.Kind)
+		} else {
+			res.Detail = specOut.Message
+		}
+		return
+	}
 
 	var content, okDetail string
 	var err error
@@ -208,8 +227,12 @@ func loadArtifactContent(ctx context.Context, client exthelper.SidecarClient, sw
 		content, hasContent := item["content"].(string)
 		truncated, hasTruncation := item["truncated"].(bool)
 		digest, _ := item["digest"].(string)
-		if !hasContent || !hasTruncation || truncated || digest != fmt.Sprintf("%x", sha256.Sum256([]byte(content))) {
-			return "", 1, errors.New("artifact response lacks complete digest-verified content")
+		actual := fmt.Sprintf("%x", sha256.Sum256([]byte(content)))
+		dVal, dEmpty, dTooLong, dUTF8 := gatesStrMeta(digest, 128)
+		aVal, aEmpty, aTooLong, aUTF8 := gatesStrMeta(actual, 128)
+		out, verr := gatesw5.TryVerifyMcpArtifactResponse(hasContent, hasTruncation, truncated, dVal, dEmpty, dTooLong, dUTF8, aVal, aEmpty, aTooLong, aUTF8)
+		if err := gatesOutcomeErr(out, verr, "artifact response lacks complete digest-verified content"); err != nil {
+			return "", 1, err
 		}
 		return content, 1, nil
 	}
@@ -241,31 +264,70 @@ func readWorkspaceFile(baseDir, path string, requireNonDir bool) (string, error)
 }
 
 func evaluateContentAssertions(content string, chk GateCheckSpec) error {
-	if chk.MinBytes > 0 && len(content) < chk.MinBytes {
-		return fmt.Errorf("size %d < min_bytes %d", len(content), chk.MinBytes)
-	}
-	if chk.MaxBytes > 0 && len(content) > chk.MaxBytes {
-		return fmt.Errorf("size %d > max_bytes %d", len(content), chk.MaxBytes)
-	}
+	lines := 0
 	if chk.MaxLines > 0 {
-		if lines := countLines(content); lines > chk.MaxLines {
-			return fmt.Errorf("lines %d > max_lines %d", lines, chk.MaxLines)
-		}
+		lines = countLines(content)
 	}
-	if wantHash := strings.ToLower(strings.TrimSpace(chk.ExpectedSHA256)); wantHash != "" {
+	wantHash := strings.ToLower(strings.TrimSpace(chk.ExpectedSHA256))
+	var gotHash string
+	if wantHash != "" {
 		sum := sha256.Sum256([]byte(content))
-		if got := hex.EncodeToString(sum[:]); got != wantHash {
-			return fmt.Errorf("sha256 mismatch: got %s want %s", got, wantHash)
-		}
+		gotHash = hex.EncodeToString(sum[:])
 	}
-	for _, needle := range chk.MustContain {
+	missingIdx := -1
+	for i, needle := range chk.MustContain {
 		if needle != "" && !strings.Contains(content, needle) {
-			return fmt.Errorf("output missing required substring %q", needle)
+			missingIdx = i
+			break
 		}
 	}
-	for _, banned := range chk.MustNotContain {
+	bannedIdx := -1
+	for i, banned := range chk.MustNotContain {
 		if banned != "" && strings.Contains(content, banned) {
-			return fmt.Errorf("output contains forbidden substring %q", banned)
+			bannedIdx = i
+			break
+		}
+	}
+	wVal, wEmpty, wTooLong, wUTF8 := gatesStrMeta(wantHash, 128)
+	gVal, gEmpty, gTooLong, gUTF8 := gatesStrMeta(gotHash, 128)
+	out, err := gatesw5.TryEvalContentAssertionsPolicy(gatesw5.ContentAssertionsIn{
+		ContentLen:        int64(len(content)),
+		LineCount:         int64(lines),
+		MinBytes:          int64(chk.MinBytes),
+		MaxBytes:          int64(chk.MaxBytes),
+		MaxLines:          int64(chk.MaxLines),
+		WantHash:          wVal,
+		WantHashEmpty:     wEmpty,
+		WantHashTooLong:   wTooLong,
+		WantHashValidUtf8: wUTF8,
+		GotHash:           gVal,
+		GotHashEmpty:      gEmpty,
+		GotHashTooLong:    gTooLong,
+		GotHashValidUtf8:  gUTF8,
+		MissingFound:      missingIdx >= 0,
+		MissingIdx:        int64(missingIdx),
+		BannedFound:       bannedIdx >= 0,
+		BannedIdx:         int64(bannedIdx),
+	})
+	if err != nil {
+		return err
+	}
+	if !out.Ok {
+		switch out.ErrCode {
+		case "min_bytes":
+			return fmt.Errorf("size %d < min_bytes %d", len(content), chk.MinBytes)
+		case "max_bytes":
+			return fmt.Errorf("size %d > max_bytes %d", len(content), chk.MaxBytes)
+		case "max_lines":
+			return fmt.Errorf("lines %d > max_lines %d", lines, chk.MaxLines)
+		case "sha256_mismatch":
+			return fmt.Errorf("sha256 mismatch: got %s want %s", gotHash, wantHash)
+		case "missing_substring":
+			return fmt.Errorf("output missing required substring %q", chk.MustContain[missingIdx])
+		case "banned_substring":
+			return fmt.Errorf("output contains forbidden substring %q", chk.MustNotContain[bannedIdx])
+		default:
+			return errors.New(out.Message)
 		}
 	}
 	return nil
@@ -404,10 +466,21 @@ func (l *limitedBuffer) String() string {
 }
 
 func countLines(s string) int {
-	if s == "" {
-		return 0
+	raw := []byte(s)
+	acc := gatesw5.LineCountAcc{Ok: true}
+	for off := 0; off < len(raw); off += 4096 {
+		end := min(off+4096, len(raw))
+		next, err := gatesw5.TryCountLinesChunk(raw[off:end], acc.Newlines, acc.Bytes, acc.LastWasNl)
+		if err != nil || !next.Ok {
+			return strings.Count(strings.TrimSuffix(s, "\n"), "\n") + 1
+		}
+		acc = next
 	}
-	return strings.Count(strings.TrimSuffix(s, "\n"), "\n") + 1
+	fin, err := gatesw5.TryFinalizeLineCount(acc)
+	if err != nil || !fin.F0 {
+		return strings.Count(strings.TrimSuffix(s, "\n"), "\n") + 1
+	}
+	return int(fin.F1)
 }
 
 func setIfNonEmpty(m map[string]any, k, v string) {
@@ -434,11 +507,18 @@ func derefOr(p *bool, def bool) bool {
 }
 
 func truncateString(s string, maxLen int) string {
-	if maxLen <= 0 || len(s) <= maxLen {
-		return s
+	plan, err := gatesw5.TryPlanTruncateLen(int64(len(s)), int64(maxLen))
+	if err != nil {
+		if maxLen <= 0 || len(s) <= maxLen {
+			return s
+		}
+		if maxLen <= 3 {
+			return s[:maxLen]
+		}
+		return s[:maxLen-3] + "..."
 	}
-	if maxLen <= 3 {
-		return s[:maxLen]
+	if plan.AppendEllipsis {
+		return s[:plan.KeepLen] + "..."
 	}
-	return s[:maxLen-3] + "..."
+	return s[:plan.KeepLen]
 }

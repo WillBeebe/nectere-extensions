@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"math"
 	"os"
 	"path"
 	"path/filepath"
@@ -22,8 +21,38 @@ import (
 	"unicode/utf8"
 
 	"github.com/WillBeebe/fabrica"
+	fabricaw5 "github.com/WillBeebe/nectere-extensions/helpers/internal/gatesw5/fabrica"
 	"github.com/WillBeebe/nectere/v2/exthelper"
 )
+
+func fgStrMeta(s string, maxBytes int) (val string, empty, tooLong, validUTF8 bool) {
+	return gatesStrMeta(s, maxBytes)
+}
+
+func fgErrFromCode(code string) string {
+	switch code {
+	case "invalid_request":
+		return fabrica.ErrorCode(fabrica.ErrInvalidRequest)
+	case "no_matching_machine":
+		return fabrica.ErrorCode(fabrica.ErrNoMatchingMachine)
+	case "budget_exceeded":
+		return fabrica.ErrorCode(fabrica.ErrBudgetExceeded)
+	case "overflow":
+		return fabrica.ErrorCode(fabrica.ErrOverflow)
+	case "fenced":
+		return fabrica.ErrorCode(fabrica.ErrFenced)
+	case "not_found":
+		return fabrica.ErrorCode(fabrica.ErrNotFound)
+	case "already_expired":
+		return fabrica.ErrorCode(fabrica.ErrAlreadyExpired)
+	case "request_conflict":
+		return fabrica.ErrorCode(fabrica.ErrRequestConflict)
+	case "model_not_granted":
+		return fabrica.ErrorCode(fabrica.ErrModelNotGranted)
+	default:
+		return ""
+	}
+}
 
 const (
 	fabricaGuardAgentName            = "fabrica-budget-guard"
@@ -652,91 +681,90 @@ func (a *fabricaGuardAuditor) auditControls(machineID string, c *fabrica.Control
 }
 
 func (a *fabricaGuardAuditor) auditModelLimitSlice(resID, machineID, reqID, category string, models []fabrica.ModelLimit) {
-	seen := make(map[string]bool, len(models))
-	for _, m := range models {
-		if !fabricaGuardValidGrantID(m.Model) {
-			a.addFinding(FabricaGuardFinding{
-				Code: "invalid_model_limit", Severity: "critical", Category: category,
-				FabricaError: fabrica.ErrorCode(fabrica.ErrInvalidRequest),
-				MachineID:    machineID, ReservationID: resID, RequestID: reqID, Model: m.Model,
-				Detail: fmt.Sprintf("invalid model identifier %q (exact non-empty ID without wildcards/whitespace/control chars required)", m.Model),
-			})
+	in := make([]fabricaw5.ModelLimitIn, 0, min(len(models), 512))
+	for i := 0; i < len(models) && i < 512; i++ {
+		m := models[i]
+		val, empty, tooLong, validUTF8 := fgStrMeta(m.Model, 512)
+		in = append(in, fabricaw5.ModelLimitIn{
+			Model: val, ModelEmpty: empty, ModelTooLong: tooLong, ModelValidUtf8: validUTF8,
+			MaxTokens: m.MaxTokens, MaxSpendMicros: m.MaxSpendMicros,
+		})
+	}
+	res, err := fabricaw5.TryAuditModelLimits(in, len(models) > 512)
+	if err != nil || !res.Ok {
+		a.addFinding(FabricaGuardFinding{
+			Code: "invalid_model_limit", Severity: "critical", Category: category,
+			FabricaError: fabrica.ErrorCode(fabrica.ErrInvalidRequest),
+			MachineID:    machineID, ReservationID: resID, RequestID: reqID,
+			Detail: fmt.Sprintf("model limit audit failed (%v / %s)", err, res.ErrCode),
+		})
+		return
+	}
+	for _, t := range res.Tags {
+		m := models[t.Index]
+		var detail string
+		switch t.ExtraA {
+		case "bad_id":
+			detail = fmt.Sprintf("invalid model identifier %q (exact non-empty ID without wildcards/whitespace/control chars required)", m.Model)
+		case "bad_caps":
+			detail = fmt.Sprintf("model %q requires non-negative limits with at least one positive cap (max_tokens=%d, max_spend_micros=%d)", m.Model, m.MaxTokens, m.MaxSpendMicros)
+		case "dup_id":
+			detail = fmt.Sprintf("duplicate model limit entry for %q", m.Model)
 		}
-		if m.MaxTokens < 0 || m.MaxSpendMicros < 0 || (m.MaxTokens == 0 && m.MaxSpendMicros == 0) {
-			a.addFinding(FabricaGuardFinding{
-				Code: "invalid_model_limit", Severity: "critical", Category: category,
-				FabricaError: fabrica.ErrorCode(fabrica.ErrInvalidRequest),
-				MachineID:    machineID, ReservationID: resID, RequestID: reqID, Model: m.Model,
-				Detail: fmt.Sprintf("model %q requires non-negative limits with at least one positive cap (max_tokens=%d, max_spend_micros=%d)", m.Model, m.MaxTokens, m.MaxSpendMicros),
-			})
-		}
-		if m.Model != "" && seen[m.Model] {
-			a.addFinding(FabricaGuardFinding{
-				Code: "duplicate_model_limit", Severity: "critical", Category: category,
-				FabricaError: fabrica.ErrorCode(fabrica.ErrInvalidRequest),
-				MachineID:    machineID, ReservationID: resID, RequestID: reqID, Model: m.Model,
-				Detail: fmt.Sprintf("duplicate model limit entry for %q", m.Model),
-			})
-		}
-		seen[m.Model] = true
+		a.addFinding(FabricaGuardFinding{
+			Code: t.Code, Severity: t.Severity, Category: category,
+			FabricaError:  fgErrFromCode(t.FabricaErr),
+			MachineID:     machineID, ReservationID: resID, RequestID: reqID, Model: m.Model, Detail: detail,
+		})
 	}
 }
 
 func (a *fabricaGuardAuditor) auditWorkspaceScopeSlice(resID, machineID, reqID, category string, scopes []fabrica.WorkspaceScope) {
-	validPaths := make([]string, 0, len(scopes))
-	for _, sc := range scopes {
-		p := sc.Path
-		if !fabricaGuardValidPOSIXMountPath(p) {
-			a.addFinding(FabricaGuardFinding{
-				Code: "invalid_workspace_scope", Severity: "critical", Category: "workspace_mount",
-				FabricaError: fabrica.ErrorCode(fabrica.ErrInvalidRequest),
-				MachineID:    machineID, ReservationID: resID, RequestID: reqID, Path: p,
-				Detail: fmt.Sprintf("invalid workspace mount path %q (clean absolute non-root POSIX path required)", p),
-			})
-		} else {
-			validPaths = append(validPaths, p)
-		}
-		if sc.Kind != "file" && sc.Kind != "directory" && sc.Kind != "repo" {
-			a.addFinding(FabricaGuardFinding{
-				Code: "invalid_workspace_scope", Severity: "critical", Category: "workspace_mount",
-				FabricaError: fabrica.ErrorCode(fabrica.ErrInvalidRequest),
-				MachineID:    machineID, ReservationID: resID, RequestID: reqID, Path: p,
-				Detail: fmt.Sprintf("unsupported workspace kind %q for path %q (want file, directory, or repo)", sc.Kind, p),
-			})
-		}
-		if sc.Access != "read" && sc.Access != "read_write" {
-			a.addFinding(FabricaGuardFinding{
-				Code: "invalid_workspace_scope", Severity: "critical", Category: "workspace_mount",
-				FabricaError: fabrica.ErrorCode(fabrica.ErrInvalidRequest),
-				MachineID:    machineID, ReservationID: resID, RequestID: reqID, Path: p,
-				Detail: fmt.Sprintf("unsupported workspace access %q for path %q (want read or read_write)", sc.Access, p),
-			})
-		}
+	in := make([]fabricaw5.WorkspaceScopeIn, 0, min(len(scopes), 512))
+	for i := 0; i < len(scopes) && i < 512; i++ {
+		sc := scopes[i]
+		kVal, kEmpty, kTL, kU8 := fgStrMeta(sc.Kind, 64)
+		pVal, pEmpty, pTL, pU8 := fgStrMeta(sc.Path, 1024)
+		aVal, aEmpty, aTL, aU8 := fgStrMeta(sc.Access, 64)
+		in = append(in, fabricaw5.WorkspaceScopeIn{
+			Kind: kVal, KindEmpty: kEmpty, KindTooLong: kTL, KindUtf8: kU8,
+			Path: pVal, PathEmpty: pEmpty, PathTooLong: pTL, PathUtf8: pU8,
+			Access: aVal, AccessEmpty: aEmpty, AccessTooLong: aTL, AccessUtf8: aU8,
+		})
 	}
-	slices.Sort(validPaths)
-	seen := make(map[string]bool, len(validPaths))
-	for _, p := range validPaths {
-		if seen[p] {
-			a.addFinding(FabricaGuardFinding{
-				Code: "overlapping_workspace_mount", Severity: "critical", Category: "workspace_mount",
-				FabricaError: fabrica.ErrorCode(fabrica.ErrInvalidRequest),
-				MachineID:    machineID, ReservationID: resID, RequestID: reqID, Path: p,
-				Detail: fmt.Sprintf("duplicate workspace mount path %q in %s", p, category),
-			})
-			continue
+	res, err := fabricaw5.TryAuditWorkspaceScopes(in, len(scopes) > 512)
+	if err != nil || !res.Ok {
+		a.addFinding(FabricaGuardFinding{
+			Code: "invalid_workspace_scope", Severity: "critical", Category: "workspace_mount",
+			FabricaError: fabrica.ErrorCode(fabrica.ErrInvalidRequest),
+			MachineID:    machineID, ReservationID: resID, RequestID: reqID,
+			Detail: fmt.Sprintf("workspace scope audit failed (%v / %s)", err, res.ErrCode),
+		})
+		return
+	}
+	for _, t := range res.Tags {
+		var detail string
+		switch {
+		case t.Code == "overlapping_workspace_mount" && t.ExtraA == "dup_path":
+			detail = fmt.Sprintf("duplicate workspace mount path %q in %s", t.Path, category)
+		case t.Code == "overlapping_workspace_mount":
+			detail = fmt.Sprintf("overlapping workspace mounts %q and parent %q in %s", t.Path, t.ExtraA, category)
+		case t.ExtraA == "bad_path":
+			detail = fmt.Sprintf("invalid workspace mount path %q (clean absolute non-root POSIX path required)", scopes[t.Index].Path)
+		case t.ExtraA == "bad_kind":
+			detail = fmt.Sprintf("unsupported workspace kind %q for path %q (want file, directory, or repo)", scopes[t.Index].Kind, scopes[t.Index].Path)
+		case t.ExtraA == "bad_access":
+			detail = fmt.Sprintf("unsupported workspace access %q for path %q (want read or read_write)", scopes[t.Index].Access, scopes[t.Index].Path)
 		}
-		for parent := path.Dir(p); parent != "/" && parent != "."; parent = path.Dir(parent) {
-			if seen[parent] {
-				a.addFinding(FabricaGuardFinding{
-					Code: "overlapping_workspace_mount", Severity: "critical", Category: "workspace_mount",
-					FabricaError: fabrica.ErrorCode(fabrica.ErrInvalidRequest),
-					MachineID:    machineID, ReservationID: resID, RequestID: reqID, Path: p,
-					Detail: fmt.Sprintf("overlapping workspace mounts %q and parent %q in %s", p, parent, category),
-				})
-				break
-			}
+		pathOut := t.Path
+		if t.Code == "invalid_workspace_scope" && t.Index >= 0 && int(t.Index) < len(scopes) {
+			pathOut = scopes[t.Index].Path
 		}
-		seen[p] = true
+		a.addFinding(FabricaGuardFinding{
+			Code: t.Code, Severity: t.Severity, Category: t.Category,
+			FabricaError:  fgErrFromCode(t.FabricaErr),
+			MachineID:     machineID, ReservationID: resID, RequestID: reqID, Path: pathOut, Detail: detail,
+		})
 	}
 }
 
@@ -768,43 +796,80 @@ func (a *fabricaGuardAuditor) auditStrictGrants(r *fabrica.Reservation, machines
 	a.auditControlsMatch(r.ID, r.RequestID, m.ID, m.Controls, r.Grants, r.CPUMilli, r.MemoryMiB)
 }
 
+func toF5ModelLimits(ms []fabrica.ModelLimit) []fabricaw5.ModelLimitIn {
+	out := make([]fabricaw5.ModelLimitIn, 0, min(len(ms), 512))
+	for i := 0; i < len(ms) && i < 512; i++ {
+		val, empty, tl, u8 := fgStrMeta(ms[i].Model, 512)
+		out = append(out, fabricaw5.ModelLimitIn{
+			Model: val, ModelEmpty: empty, ModelTooLong: tl, ModelValidUtf8: u8,
+			MaxTokens: ms[i].MaxTokens, MaxSpendMicros: ms[i].MaxSpendMicros,
+		})
+	}
+	return out
+}
+
+func toF5WorkspaceScopes(ws []fabrica.WorkspaceScope) []fabricaw5.WorkspaceScopeIn {
+	out := make([]fabricaw5.WorkspaceScopeIn, 0, min(len(ws), 512))
+	for i := 0; i < len(ws) && i < 512; i++ {
+		kVal, kEmpty, kTL, kU8 := fgStrMeta(ws[i].Kind, 64)
+		pVal, pEmpty, pTL, pU8 := fgStrMeta(ws[i].Path, 1024)
+		aVal, aEmpty, aTL, aU8 := fgStrMeta(ws[i].Access, 64)
+		out = append(out, fabricaw5.WorkspaceScopeIn{
+			Kind: kVal, KindEmpty: kEmpty, KindTooLong: kTL, KindUtf8: kU8,
+			Path: pVal, PathEmpty: pEmpty, PathTooLong: pTL, PathUtf8: pU8,
+			Access: aVal, AccessEmpty: aEmpty, AccessTooLong: aTL, AccessUtf8: aU8,
+		})
+	}
+	return out
+}
+
 func (a *fabricaGuardAuditor) auditControlsMatch(resID, reqID, machineID string, c *fabrica.Controls, g *fabrica.Grants, cpuMilli, memMiB int64) {
 	if g == nil {
 		return
 	}
-	if c == nil || !c.ModelGate || !c.WorkspaceIsolation || (cpuMilli > 0 && !c.CPU) || (memMiB > 0 && !c.Memory) {
+	var cCPU, cMem, cMG, cWI bool
+	var cModels []fabricaw5.ModelLimitIn
+	var cWS []fabricaw5.WorkspaceScopeIn
+	overflow := len(g.Models) > 512 || len(g.Workspace) > 512
+	if c != nil {
+		cCPU, cMem, cMG, cWI = c.CPU, c.Memory, c.ModelGate, c.WorkspaceIsolation
+		overflow = overflow || len(c.Models) > 512 || len(c.Workspace) > 512
+		cModels = toF5ModelLimits(c.Models)
+		cWS = toF5WorkspaceScopes(c.Workspace)
+	}
+	res, err := fabricaw5.TryAuditControlsMatch(
+		c != nil, cCPU, cMem, cMG, cWI,
+		cModels, cWS, toF5ModelLimits(g.Models), toF5WorkspaceScopes(g.Workspace),
+		cpuMilli, memMiB, overflow,
+	)
+	if err != nil || !res.Ok {
 		a.addFinding(FabricaGuardFinding{
 			Code: "controls_mismatch", Severity: "critical", Category: "controls",
 			FabricaError: fabrica.ErrorCode(fabrica.ErrNoMatchingMachine),
 			MachineID:    machineID, ReservationID: resID, RequestID: reqID,
-			Detail: fmt.Sprintf("machine %q controls missing or insufficient to enforce strict grant (cpu_req=%d, mem_req=%d)", machineID, cpuMilli, memMiB),
+			Detail: fmt.Sprintf("machine %q controls audit failed (%v / %s)", machineID, err, res.ErrCode),
 		})
-		if c == nil {
-			return
-		}
+		return
 	}
-	for _, want := range g.Models {
-		if !slices.ContainsFunc(c.Models, func(have fabrica.ModelLimit) bool {
-			return have.Model == want.Model && have.MaxTokens >= want.MaxTokens && have.MaxSpendMicros >= want.MaxSpendMicros
-		}) {
+	for _, t := range res.Tags {
+		switch t.Code {
+		case "controls_mismatch":
+			a.addFinding(FabricaGuardFinding{
+				Code: "controls_mismatch", Severity: "critical", Category: "controls",
+				FabricaError: fabrica.ErrorCode(fabrica.ErrNoMatchingMachine),
+				MachineID:    machineID, ReservationID: resID, RequestID: reqID,
+				Detail: fmt.Sprintf("machine %q controls missing or insufficient to enforce strict grant (cpu_req=%d, mem_req=%d)", machineID, cpuMilli, memMiB),
+			})
+		case "controls_model_ceiling_exceeded":
+			want := g.Models[t.Index]
 			a.addFinding(FabricaGuardFinding{
 				Code: "controls_model_ceiling_exceeded", Severity: "critical", Category: "controls",
 				FabricaError: fabrica.ErrorCode(fabrica.ErrNoMatchingMachine),
 				MachineID:    machineID, ReservationID: resID, RequestID: reqID, Model: want.Model,
 				Detail: fmt.Sprintf("machine %q controls do not cover model %q ceiling (max_tokens=%d, max_spend_micros=%d)", machineID, want.Model, want.MaxTokens, want.MaxSpendMicros),
 			})
-		}
-	}
-	for _, want := range g.Workspace {
-		if !slices.ContainsFunc(c.Workspace, func(have fabrica.WorkspaceScope) bool {
-			if have.Access != "read_write" && want.Access == "read_write" {
-				return false
-			}
-			if have.Path == want.Path {
-				return have.Kind == want.Kind
-			}
-			return want.Kind != "repo" && have.Kind != "file" && strings.HasPrefix(want.Path, have.Path+"/")
-		}) {
+		case "controls_workspace_mismatch":
+			want := g.Workspace[t.Index]
 			a.addFinding(FabricaGuardFinding{
 				Code: "controls_workspace_mismatch", Severity: "critical", Category: "controls",
 				FabricaError: fabrica.ErrorCode(fabrica.ErrNoMatchingMachine),
@@ -816,9 +881,16 @@ func (a *fabricaGuardAuditor) auditControlsMatch(resID, reqID, machineID string,
 }
 
 func (a *fabricaGuardAuditor) checkPreCallBounds(resID, callID, model string, upper fabrica.ModelUsage, limit fabrica.ModelLimit) bool {
-	ok := true
-	if upper.Tokens < 0 || upper.SpendMicros < 0 {
-		ok = false
+	res, err := fabricaw5.TryCheckPreCallBounds(upper.Tokens, upper.SpendMicros, limit.MaxTokens, limit.MaxSpendMicros)
+	if err != nil {
+		a.addFinding(FabricaGuardFinding{
+			Code: "negative_model_bound", Severity: "critical", Category: "model_gate",
+			FabricaError:  fabrica.ErrorCode(fabrica.ErrInvalidRequest),
+			ReservationID: resID, CallID: callID, Model: model, Detail: err.Error(),
+		})
+		return false
+	}
+	if res.NegBound {
 		a.addFinding(FabricaGuardFinding{
 			Code: "negative_model_bound", Severity: "critical", Category: "model_gate",
 			FabricaError:  fabrica.ErrorCode(fabrica.ErrInvalidRequest),
@@ -826,8 +898,7 @@ func (a *fabricaGuardAuditor) checkPreCallBounds(resID, callID, model string, up
 			Detail: fmt.Sprintf("call %q has negative pre-call bound (tokens=%d, spend_micros=%d)", callID, upper.Tokens, upper.SpendMicros),
 		})
 	}
-	if (limit.MaxTokens > 0 && upper.Tokens == 0) || (limit.MaxSpendMicros > 0 && upper.SpendMicros == 0) {
-		ok = false
+	if res.ZeroCappedDim {
 		a.addFinding(FabricaGuardFinding{
 			Code: "zero_upper_bound_on_capped_dimension", Severity: "critical", Category: "model_gate",
 			FabricaError:  fabrica.ErrorCode(fabrica.ErrInvalidRequest),
@@ -836,8 +907,7 @@ func (a *fabricaGuardAuditor) checkPreCallBounds(resID, callID, model string, up
 				callID, model, upper, limit.MaxTokens, limit.MaxSpendMicros),
 		})
 	}
-	if (limit.MaxTokens > 0 && upper.Tokens > limit.MaxTokens) || (limit.MaxSpendMicros > 0 && upper.SpendMicros > limit.MaxSpendMicros) {
-		ok = false
+	if res.BudgetExceeded {
 		a.addFinding(FabricaGuardFinding{
 			Code: "model_budget_exceeded", Severity: "critical", Category: "budget",
 			FabricaError:  fabrica.ErrorCode(fabrica.ErrBudgetExceeded),
@@ -846,7 +916,7 @@ func (a *fabricaGuardAuditor) checkPreCallBounds(resID, callID, model string, up
 				callID, upper.Tokens, upper.SpendMicros, model, limit.MaxTokens, limit.MaxSpendMicros),
 		})
 	}
-	return ok
+	return res.OkBounds
 }
 
 func (a *fabricaGuardAuditor) auditReservationModelCalls(r *fabrica.Reservation) {
@@ -973,62 +1043,56 @@ func (a *fabricaGuardAuditor) auditReservationModelCalls(r *fabrica.Reservation)
 	for _, modelName := range grantedNames {
 		limit, used := limits[modelName], charged[modelName]
 		heldTok, heldSpend, heldCnt := unsettledTok[modelName], unsettledSpend[modelName], unsettledCnt[modelName]
-		var tokPct, spendPct float64
-		if limit.MaxTokens > 0 {
-			tokPct = (float64(used.Tokens) / float64(limit.MaxTokens)) * 100.0
-		}
-		if limit.MaxSpendMicros > 0 {
-			spendPct = (float64(used.SpendMicros) / float64(limit.MaxSpendMicros)) * 100.0
+		mb, err := fabricaw5.TryEvaluateModelBudget(
+			used.Tokens, used.SpendMicros, heldTok, heldSpend,
+			limit.MaxTokens, limit.MaxSpendMicros, int64(heldCnt),
+			r.Status == fabrica.StatusActive, isClosed,
+			a.policy.BudgetWarnPct, a.policy.BudgetHardPct,
+			a.policy.UnsettledHoldWarnRatio, a.policy.UnsettledHoldHighRatio,
+		)
+		if err != nil {
+			continue
 		}
 		if len(a.modelBudgets) < fabricaGuardMaxModelSummaries {
 			a.modelBudgets = append(a.modelBudgets, FabricaModelBudgetStatus{
 				ReservationID: r.ID, Status: string(r.Status), Model: modelName,
 				MaxTokens: limit.MaxTokens, ChargedTokens: used.Tokens, UnsettledTokens: heldTok,
-				TokenUtilizationPct: math.Round(tokPct*100) / 100,
+				TokenUtilizationPct: mb.TokUtilRounded,
 				MaxSpendMicros:      limit.MaxSpendMicros, ChargedSpendMicros: used.SpendMicros, UnsettledSpendMicros: heldSpend,
-				SpendUtilizationPct: math.Round(spendPct*100) / 100,
+				SpendUtilizationPct: mb.SpendUtilRounded,
 				TotalCalls:          totalCalls[modelName], UnsettledCalls: heldCnt,
 			})
 		}
-		if (limit.MaxTokens > 0 && used.Tokens > limit.MaxTokens) || (limit.MaxSpendMicros > 0 && used.SpendMicros > limit.MaxSpendMicros) {
+		switch mb.BudgetKind {
+		case "exceeded":
 			a.addFinding(FabricaGuardFinding{
 				Code: "model_budget_exceeded", Severity: "critical", Category: "budget",
 				FabricaError: fabrica.ErrorCode(fabrica.ErrBudgetExceeded), ReservationID: r.ID, Model: modelName,
 				Detail: fmt.Sprintf("cumulative charged usage (tokens=%d/%d, spend_micros=%d/%d) exceeds grant on reservation %q",
 					used.Tokens, limit.MaxTokens, used.SpendMicros, limit.MaxSpendMicros, r.ID),
 			})
-		} else if r.Status == fabrica.StatusActive {
-			if maxPct := max(tokPct, spendPct); maxPct >= a.policy.BudgetHardPct {
-				a.addFinding(FabricaGuardFinding{
-					Code: "model_budget_near_exhaustion", Severity: "high", Category: "budget", ReservationID: r.ID, Model: modelName,
-					Detail: fmt.Sprintf("model %q budget utilization %.1f%% >= hard threshold %.1f%% on active reservation %q", modelName, maxPct, a.policy.BudgetHardPct, r.ID),
-				})
-			} else if maxPct >= a.policy.BudgetWarnPct {
-				a.addFinding(FabricaGuardFinding{
-					Code: "model_budget_pressure", Severity: "warning", Category: "budget", ReservationID: r.ID, Model: modelName,
-					Detail: fmt.Sprintf("model %q budget utilization %.1f%% >= warn threshold %.1f%% on active reservation %q", modelName, maxPct, a.policy.BudgetWarnPct, r.ID),
-				})
-			}
+		case "hard":
+			a.addFinding(FabricaGuardFinding{
+				Code: "model_budget_near_exhaustion", Severity: "high", Category: "budget", ReservationID: r.ID, Model: modelName,
+				Detail: fmt.Sprintf("model %q budget utilization %.1f%% >= hard threshold %.1f%% on active reservation %q", modelName, mb.MaxPct, a.policy.BudgetHardPct, r.ID),
+			})
+		case "warn":
+			a.addFinding(FabricaGuardFinding{
+				Code: "model_budget_pressure", Severity: "warning", Category: "budget", ReservationID: r.ID, Model: modelName,
+				Detail: fmt.Sprintf("model %q budget utilization %.1f%% >= warn threshold %.1f%% on active reservation %q", modelName, mb.MaxPct, a.policy.BudgetWarnPct, r.ID),
+			})
 		}
-		if !isClosed && heldCnt > 0 {
-			var holdRatio float64
-			if limit.MaxTokens > 0 {
-				holdRatio = max(holdRatio, float64(heldTok)/float64(limit.MaxTokens))
-			}
-			if limit.MaxSpendMicros > 0 {
-				holdRatio = max(holdRatio, float64(heldSpend)/float64(limit.MaxSpendMicros))
-			}
-			if holdRatio >= a.policy.UnsettledHoldHighRatio {
-				a.addFinding(FabricaGuardFinding{
-					Code: "unsettled_upper_bound_leak", Severity: "high", Category: "budget", ReservationID: r.ID, Model: modelName,
-					Detail: fmt.Sprintf("%d unsettled hold(s) lock %.1f%% of model %q grant cap on active reservation %q (tokens=%d, spend_micros=%d)", heldCnt, holdRatio*100, modelName, r.ID, heldTok, heldSpend),
-				})
-			} else if holdRatio >= a.policy.UnsettledHoldWarnRatio {
-				a.addFinding(FabricaGuardFinding{
-					Code: "unsettled_upper_bound_hold", Severity: "warning", Category: "budget", ReservationID: r.ID, Model: modelName,
-					Detail: fmt.Sprintf("%d unsettled hold(s) lock %.1f%% of model %q grant cap on active reservation %q (tokens=%d, spend_micros=%d)", heldCnt, holdRatio*100, modelName, r.ID, heldTok, heldSpend),
-				})
-			}
+		switch mb.HoldKind {
+		case "leak":
+			a.addFinding(FabricaGuardFinding{
+				Code: "unsettled_upper_bound_leak", Severity: "high", Category: "budget", ReservationID: r.ID, Model: modelName,
+				Detail: fmt.Sprintf("%d unsettled hold(s) lock %.1f%% of model %q grant cap on active reservation %q (tokens=%d, spend_micros=%d)", heldCnt, mb.HoldRatio*100, modelName, r.ID, heldTok, heldSpend),
+			})
+		case "hold":
+			a.addFinding(FabricaGuardFinding{
+				Code: "unsettled_upper_bound_hold", Severity: "warning", Category: "budget", ReservationID: r.ID, Model: modelName,
+				Detail: fmt.Sprintf("%d unsettled hold(s) lock %.1f%% of model %q grant cap on active reservation %q (tokens=%d, spend_micros=%d)", heldCnt, mb.HoldRatio*100, modelName, r.ID, heldTok, heldSpend),
+			})
 		}
 	}
 }
@@ -1095,150 +1159,214 @@ func (a *fabricaGuardAuditor) auditCallEvents(st *fabrica.State, events []Fabric
 	for idx, ev := range events {
 		a.summary.CallEventsAudited++
 		op := firstNonEmpty(strings.ToLower(ev.Operation), "reserve")
-		if op != "reserve" && op != "settle" && op != "check" {
-			a.addFinding(FabricaGuardFinding{
-				Code: "unsupported_call_operation", Severity: "high", Category: "model_gate",
-				ReservationID: ev.ReservationID, CallID: ev.CallID, Model: ev.Model,
-				Detail: fmt.Sprintf("unsupported call_event operation %q (want reserve, settle, or check)", ev.Operation),
-			})
-			continue
-		}
 		var startedAt time.Time
-		if ts := strings.TrimSpace(ev.StartedAtUTC); ts != "" {
+		if ts := strings.TrimSpace(ev.StartedAtUTC); ts != "" && (op == "reserve" || op == "settle" || op == "check") {
 			parsed, err := time.Parse(time.RFC3339, ts)
 			if err != nil {
 				return fmt.Errorf("fabrica-budget-guard: call_events[%d] invalid started_at_utc: %w", idx, err)
 			}
 			startedAt = parsed.UTC()
 		}
-		// rejected mirrors fabrica/model_gate.go: ErrFenced / inactive-status refusals occur
-		// BEFORE any hold is charged, recorded or settled, so rejected events must never
-		// mutate the simulated overlay (a refused settlement leaves the hold intact).
-		rejected := false
-		if ev.FenceToken == 0 {
-			rejected = true
+
+		var r *fabrica.Reservation
+		var resFence uint64
+		var resActive, resExpired, resHasGrants, modelGranted, callExists bool
+		var existing fabrica.ModelCall
+		var limit fabrica.ModelLimit
+		var used fabrica.ModelUsage
+
+		calls, charged := getCalls(ev.ReservationID), getCharged(ev.ReservationID)
+		existing, callExists = calls[ev.CallID]
+		if st != nil {
+			r = a.resByID[ev.ReservationID]
+			if r != nil {
+				resFence = r.FenceToken
+				resActive = r.Status == fabrica.StatusActive
+				resExpired = !r.ExpiresAt.IsZero() && !a.now.Before(r.ExpiresAt)
+				resHasGrants = r.Grants != nil
+				limits := a.resLimits[r.ID]
+				limit, modelGranted = limits[ev.Model]
+				used = charged[ev.Model]
+			}
+		}
+		if op == "settle" && callExists {
+			used = charged[existing.Model]
+		}
+		opVal, opEmpty, opTL, _ := fgStrMeta(strings.ToLower(ev.Operation), 64)
+		cidVal, cidEmpty, cidTL, cidU8 := fgStrMeta(ev.CallID, 512)
+		stepOut, stepErr := fabricaw5.TryEvaluateCallEventStep(fabricaw5.CallEventIn{
+			Op:                  opVal,
+			OpEmpty:             opEmpty,
+			OpTooLong:           opTL,
+			FenceToken:          ev.FenceToken,
+			CallId:              cidVal,
+			CallIdEmpty:         cidEmpty,
+			CallIdTooLong:       cidTL,
+			CallIdUtf8:          cidU8,
+			ModelEmpty:          ev.Model == "",
+			UpperTokens:         ev.Upper.Tokens,
+			UpperSpend:          ev.Upper.SpendMicros,
+			ActualTokens:        ev.Actual.Tokens,
+			ActualSpend:         ev.Actual.SpendMicros,
+			HasState:            st != nil,
+			ResFound:            r != nil,
+			ResFence:            resFence,
+			ResActive:           resActive,
+			ResExpired:          resExpired,
+			ResHasGrants:        resHasGrants,
+			CallExists:          callExists,
+			ExistingSettled:     existing.Settled,
+			ExistingModelMatch:  !(ev.Model != "" && existing.Model != "" && ev.Model != existing.Model),
+			ExistingActualMatch: existing.Actual == ev.Actual,
+			ExistingUpperTok:    existing.Upper.Tokens,
+			ExistingUpperSpend:  existing.Upper.SpendMicros,
+			ModelGranted:        modelGranted,
+			LimitTokens:         limit.MaxTokens,
+			LimitSpend:          limit.MaxSpendMicros,
+			CurUsedTokens:       used.Tokens,
+			CurUsedSpend:        used.SpendMicros,
+		})
+		if stepErr != nil {
+			return fmt.Errorf("fabrica-budget-guard: call_events[%d]: %w", idx, stepErr)
+		}
+		if stepOut.RejectedFence {
+			detail := fmt.Sprintf("%s event on reservation %q has zero fence_token", op, ev.ReservationID)
+			if ev.FenceToken != 0 && r != nil {
+				detail = fmt.Sprintf("%s event on reservation %q carries stale fence_token %d (current=%d)", op, r.ID, ev.FenceToken, r.FenceToken)
+			}
 			a.addFinding(FabricaGuardFinding{
 				Code: "fence_token_drift", Severity: "critical", Category: "fence",
 				FabricaError:  fabrica.ErrorCode(fabrica.ErrFenced),
-				ReservationID: ev.ReservationID, CallID: ev.CallID, Model: ev.Model,
-				Detail: fmt.Sprintf("%s event on reservation %q has zero fence_token", op, ev.ReservationID),
+				ReservationID: ev.ReservationID, CallID: ev.CallID, Model: ev.Model, Detail: detail,
 			})
 		}
-
-		var r *fabrica.Reservation
-		if st != nil {
-			r = a.resByID[ev.ReservationID]
-			if r == nil {
-				a.addFinding(FabricaGuardFinding{
-					Code: "reservation_not_found", Severity: "critical", Category: "model_gate",
-					FabricaError:  fabrica.ErrorCode(fabrica.ErrNotFound),
-					ReservationID: ev.ReservationID, CallID: ev.CallID, Model: ev.Model,
-					Detail: fmt.Sprintf("%s event references unknown reservation %q", op, ev.ReservationID),
-				})
-				continue
+		if stepOut.RejectedInactive && r != nil {
+			sev, verb := "critical", fmt.Sprintf("ReserveModelCall %q attempted on inactive/expired reservation %q (status=%s)", ev.CallID, r.ID, r.Status)
+			if op == "check" {
+				sev, verb = "high", fmt.Sprintf("check event observes inactive/expired reservation %q (status=%s)", r.ID, r.Status)
 			}
-			if ev.FenceToken != 0 && r.FenceToken != ev.FenceToken {
-				rejected = true
-				a.addFinding(FabricaGuardFinding{
-					Code: "fence_token_drift", Severity: "critical", Category: "fence",
-					FabricaError:  fabrica.ErrorCode(fabrica.ErrFenced),
-					ReservationID: r.ID, CallID: ev.CallID, Model: ev.Model,
-					Detail: fmt.Sprintf("%s event on reservation %q carries stale fence_token %d (current=%d)", op, r.ID, ev.FenceToken, r.FenceToken),
-				})
-			}
+			a.addFinding(FabricaGuardFinding{
+				Code: "call_on_inactive_reservation", Severity: sev, Category: func() string {
+					if op == "check" {
+						return "fence"
+					}
+					return "model_gate"
+				}(),
+				FabricaError:  fabrica.ErrorCode(fabrica.ErrAlreadyExpired),
+				ReservationID: r.ID, CallID: ev.CallID, Model: ev.Model, Detail: verb,
+			})
 		}
-		if op == "check" {
-			if r != nil && (r.Status != fabrica.StatusActive || (!r.ExpiresAt.IsZero() && !a.now.Before(r.ExpiresAt))) {
-				a.addFinding(FabricaGuardFinding{
-					Code: "call_on_inactive_reservation", Severity: "high", Category: "fence",
-					FabricaError: fabrica.ErrorCode(fabrica.ErrAlreadyExpired), ReservationID: r.ID,
-					Detail: fmt.Sprintf("check event observes inactive/expired reservation %q (status=%s)", r.ID, r.Status),
-				})
-			}
-			continue
-		}
-		if !fabricaGuardValidGrantID(ev.CallID) {
+		switch stepOut.FindingCode {
+		case "unsupported_call_operation":
+			a.addFinding(FabricaGuardFinding{
+				Code: "unsupported_call_operation", Severity: "high", Category: "model_gate",
+				ReservationID: ev.ReservationID, CallID: ev.CallID, Model: ev.Model,
+				Detail: fmt.Sprintf("unsupported call_event operation %q (want reserve, settle, or check)", ev.Operation),
+			})
+		case "reservation_not_found":
+			a.addFinding(FabricaGuardFinding{
+				Code: "reservation_not_found", Severity: "critical", Category: "model_gate",
+				FabricaError:  fabrica.ErrorCode(fabrica.ErrNotFound),
+				ReservationID: ev.ReservationID, CallID: ev.CallID, Model: ev.Model,
+				Detail: fmt.Sprintf("%s event references unknown reservation %q", op, ev.ReservationID),
+			})
+		case "invalid_call_id":
 			a.addFinding(FabricaGuardFinding{
 				Code: "invalid_call_id", Severity: "critical", Category: "model_gate",
 				FabricaError:  fabrica.ErrorCode(fabrica.ErrInvalidRequest),
 				ReservationID: ev.ReservationID, CallID: ev.CallID, Model: ev.Model,
 				Detail: fmt.Sprintf("%s event has invalid call_id %q", op, ev.CallID),
 			})
-			continue
+		case "duplicate_call_id_retry":
+			a.addFinding(FabricaGuardFinding{
+				Code: "duplicate_call_id_retry", Severity: "critical", Category: "model_gate",
+				FabricaError:  fabrica.ErrorCode(fabrica.ErrRequestConflict),
+				ReservationID: ev.ReservationID, CallID: ev.CallID, Model: ev.Model,
+				Detail: fmt.Sprintf("duplicate ReserveModelCall call_id %q on reservation %q (even identical retries conflict)", ev.CallID, ev.ReservationID),
+			})
+		case "substituted_model_id":
+			detail := ""
+			if op == "settle" {
+				detail = fmt.Sprintf("SettleModelCall %q reports model %q differing from reserved model %q", ev.CallID, ev.Model, existing.Model)
+			} else if r != nil && !resHasGrants {
+				detail = fmt.Sprintf("ReserveModelCall %q (%q) denied on capacity-only reservation %q", ev.CallID, ev.Model, r.ID)
+			} else if r != nil {
+				detail = fmt.Sprintf("ReserveModelCall %q attempted ungranted/substituted model %q on reservation %q%s", ev.CallID, ev.Model, r.ID, fabricaGuardModelSubstitutionHint(ev.Model, fabricaGuardSortedKeys(a.resLimits[r.ID])))
+			}
+			a.addFinding(FabricaGuardFinding{
+				Code: "substituted_model_id", Severity: "critical", Category: "model_gate",
+				FabricaError:  fabrica.ErrorCode(fabrica.ErrModelNotGranted),
+				ReservationID: ev.ReservationID, CallID: ev.CallID, Model: ev.Model, Detail: detail,
+			})
+		case "precall_failed":
+			if stepOut.PrecallNeg {
+				a.addFinding(FabricaGuardFinding{
+					Code: "negative_model_bound", Severity: "critical", Category: "model_gate",
+					FabricaError:  fabrica.ErrorCode(fabrica.ErrInvalidRequest),
+					ReservationID: ev.ReservationID, CallID: ev.CallID, Model: ev.Model,
+					Detail: fmt.Sprintf("call %q has negative pre-call bound (tokens=%d, spend_micros=%d)", ev.CallID, ev.Upper.Tokens, ev.Upper.SpendMicros),
+				})
+			}
+			if stepOut.PrecallZeroCap {
+				a.addFinding(FabricaGuardFinding{
+					Code: "zero_upper_bound_on_capped_dimension", Severity: "critical", Category: "model_gate",
+					FabricaError:  fabrica.ErrorCode(fabrica.ErrInvalidRequest),
+					ReservationID: ev.ReservationID, CallID: ev.CallID, Model: ev.Model,
+					Detail: fmt.Sprintf("call %q on model %q has zero pre-call upper bound on capped dimension (upper=%+v, limit=max_tokens:%d/max_spend_micros:%d)",
+						ev.CallID, ev.Model, ev.Upper, limit.MaxTokens, limit.MaxSpendMicros),
+				})
+			}
+			if stepOut.PrecallExceeded {
+				a.addFinding(FabricaGuardFinding{
+					Code: "model_budget_exceeded", Severity: "critical", Category: "budget",
+					FabricaError:  fabrica.ErrorCode(fabrica.ErrBudgetExceeded),
+					ReservationID: ev.ReservationID, CallID: ev.CallID, Model: ev.Model,
+					Detail: fmt.Sprintf("call %q upper bound (tokens=%d, spend_micros=%d) exceeds model %q grant cap (max_tokens=%d, max_spend_micros=%d)",
+						ev.CallID, ev.Upper.Tokens, ev.Upper.SpendMicros, ev.Model, limit.MaxTokens, limit.MaxSpendMicros),
+				})
+			}
+		case "model_budget_overflow":
+			a.addFinding(FabricaGuardFinding{
+				Code: "model_budget_overflow", Severity: "critical", Category: "budget",
+				FabricaError:  fabrica.ErrorCode(fabrica.ErrOverflow),
+				ReservationID: ev.ReservationID, CallID: ev.CallID, Model: ev.Model,
+				Detail: fmt.Sprintf("ReserveModelCall %q overflows cumulative model %q accounting", ev.CallID, ev.Model),
+			})
+		case "model_budget_exceeded":
+			a.addFinding(FabricaGuardFinding{
+				Code: "model_budget_exceeded", Severity: "critical", Category: "budget",
+				FabricaError:  fabrica.ErrorCode(fabrica.ErrBudgetExceeded),
+				ReservationID: ev.ReservationID, CallID: ev.CallID, Model: ev.Model,
+				Detail: fmt.Sprintf("ReserveModelCall %q would exceed model %q cap (projected tokens=%d/%d, spend_micros=%d/%d)",
+					ev.CallID, ev.Model, stepOut.NextUsedTokens, limit.MaxTokens, stepOut.NextUsedSpend, limit.MaxSpendMicros),
+			})
+		case "settlement_for_unknown_call":
+			a.addFinding(FabricaGuardFinding{
+				Code: "settlement_for_unknown_call", Severity: "high", Category: "model_gate",
+				FabricaError:  fabrica.ErrorCode(fabrica.ErrNotFound),
+				ReservationID: ev.ReservationID, CallID: ev.CallID, Model: ev.Model,
+				Detail: fmt.Sprintf("SettleModelCall %q references unknown call_id on reservation %q", ev.CallID, ev.ReservationID),
+			})
+		case "conflicting_settlement_retry":
+			a.addFinding(FabricaGuardFinding{
+				Code: "conflicting_settlement_retry", Severity: "critical", Category: "model_gate",
+				FabricaError:  fabrica.ErrorCode(fabrica.ErrRequestConflict),
+				ReservationID: ev.ReservationID, CallID: ev.CallID, Model: existing.Model,
+				Detail: fmt.Sprintf("SettleModelCall %q conflicts with already-settled actual usage (have=%+v, got=%+v)", ev.CallID, existing.Actual, ev.Actual),
+			})
+		case "settlement_exceeds_upper_bound":
+			a.addFinding(FabricaGuardFinding{
+				Code: "settlement_exceeds_upper_bound", Severity: "critical", Category: "model_gate",
+				FabricaError:  fabrica.ErrorCode(fabrica.ErrInvalidRequest),
+				ReservationID: ev.ReservationID, CallID: ev.CallID, Model: existing.Model,
+				Detail: fmt.Sprintf("SettleModelCall %q actual usage (tokens=%d, spend_micros=%d) exceeds upper bound (tokens=%d, spend_micros=%d)",
+					ev.CallID, ev.Actual.Tokens, ev.Actual.SpendMicros, existing.Upper.Tokens, existing.Upper.SpendMicros),
+			})
 		}
 
-		calls, charged := getCalls(ev.ReservationID), getCharged(ev.ReservationID)
-		if op == "reserve" {
-			if _, exists := calls[ev.CallID]; exists {
-				a.addFinding(FabricaGuardFinding{
-					Code: "duplicate_call_id_retry", Severity: "critical", Category: "model_gate",
-					FabricaError:  fabrica.ErrorCode(fabrica.ErrRequestConflict),
-					ReservationID: ev.ReservationID, CallID: ev.CallID, Model: ev.Model,
-					Detail: fmt.Sprintf("duplicate ReserveModelCall call_id %q on reservation %q (even identical retries conflict)", ev.CallID, ev.ReservationID),
-				})
-				continue
-			}
+		if stepOut.MutateReserve {
 			if r != nil {
-				if r.Status != fabrica.StatusActive || (!r.ExpiresAt.IsZero() && !a.now.Before(r.ExpiresAt)) {
-					rejected = true
-					a.addFinding(FabricaGuardFinding{
-						Code: "call_on_inactive_reservation", Severity: "critical", Category: "model_gate",
-						FabricaError:  fabrica.ErrorCode(fabrica.ErrAlreadyExpired),
-						ReservationID: r.ID, CallID: ev.CallID, Model: ev.Model,
-						Detail: fmt.Sprintf("ReserveModelCall %q attempted on inactive/expired reservation %q (status=%s)", ev.CallID, r.ID, r.Status),
-					})
-				}
-				if r.Grants == nil {
-					a.addFinding(FabricaGuardFinding{
-						Code: "substituted_model_id", Severity: "critical", Category: "model_gate",
-						FabricaError:  fabrica.ErrorCode(fabrica.ErrModelNotGranted),
-						ReservationID: r.ID, CallID: ev.CallID, Model: ev.Model,
-						Detail: fmt.Sprintf("ReserveModelCall %q (%q) denied on capacity-only reservation %q", ev.CallID, ev.Model, r.ID),
-					})
-					continue
-				}
-				limits := a.resLimits[r.ID]
-				limit, ok := limits[ev.Model]
-				if !ok {
-					a.addFinding(FabricaGuardFinding{
-						Code: "substituted_model_id", Severity: "critical", Category: "model_gate",
-						FabricaError:  fabrica.ErrorCode(fabrica.ErrModelNotGranted),
-						ReservationID: r.ID, CallID: ev.CallID, Model: ev.Model,
-						Detail: fmt.Sprintf("ReserveModelCall %q attempted ungranted/substituted model %q on reservation %q%s", ev.CallID, ev.Model, r.ID, fabricaGuardModelSubstitutionHint(ev.Model, fabricaGuardSortedKeys(limits))),
-					})
-					continue
-				}
-				if !a.checkPreCallBounds(r.ID, ev.CallID, ev.Model, ev.Upper, limit) {
-					continue
-				}
-				used := charged[ev.Model]
-				nextT, okT := fabricaGuardCheckedAddInt64(used.Tokens, ev.Upper.Tokens)
-				nextS, okS := fabricaGuardCheckedAddInt64(used.SpendMicros, ev.Upper.SpendMicros)
-				if !okT || !okS {
-					a.addFinding(FabricaGuardFinding{
-						Code: "model_budget_overflow", Severity: "critical", Category: "budget",
-						FabricaError:  fabrica.ErrorCode(fabrica.ErrOverflow),
-						ReservationID: r.ID, CallID: ev.CallID, Model: ev.Model,
-						Detail: fmt.Sprintf("ReserveModelCall %q overflows cumulative model %q accounting", ev.CallID, ev.Model),
-					})
-					continue
-				}
-				if (limit.MaxTokens > 0 && nextT > limit.MaxTokens) || (limit.MaxSpendMicros > 0 && nextS > limit.MaxSpendMicros) {
-					a.addFinding(FabricaGuardFinding{
-						Code: "model_budget_exceeded", Severity: "critical", Category: "budget",
-						FabricaError:  fabrica.ErrorCode(fabrica.ErrBudgetExceeded),
-						ReservationID: r.ID, CallID: ev.CallID, Model: ev.Model,
-						Detail: fmt.Sprintf("ReserveModelCall %q would exceed model %q cap (projected tokens=%d/%d, spend_micros=%d/%d)",
-							ev.CallID, ev.Model, nextT, limit.MaxTokens, nextS, limit.MaxSpendMicros),
-					})
-					continue
-				}
-				if !rejected {
-					charged[ev.Model] = fabrica.ModelUsage{Tokens: nextT, SpendMicros: nextS}
-				}
-			}
-			if rejected {
-				continue
+				charged[ev.Model] = fabrica.ModelUsage{Tokens: stepOut.NextUsedTokens, SpendMicros: stepOut.NextUsedSpend}
 			}
 			calls[ev.CallID] = fabrica.ModelCall{Model: ev.Model, Upper: ev.Upper}
 			if !startedAt.IsZero() {
@@ -1247,61 +1375,12 @@ func (a *fabricaGuardAuditor) auditCallEvents(st *fabrica.State, events []Fabric
 				}
 				simStarted[ev.ReservationID][ev.CallID] = startedAt
 			}
-			continue
+		} else if stepOut.MutateSettle {
+			charged[existing.Model] = fabrica.ModelUsage{Tokens: stepOut.NextUsedTokens, SpendMicros: stepOut.NextUsedSpend}
+			existing.Settled, existing.Actual = true, ev.Actual
+			calls[ev.CallID] = existing
+			delete(simStarted[ev.ReservationID], ev.CallID)
 		}
-
-		// op == "settle"
-		existing, exists := calls[ev.CallID]
-		if !exists {
-			a.addFinding(FabricaGuardFinding{
-				Code: "settlement_for_unknown_call", Severity: "high", Category: "model_gate",
-				FabricaError:  fabrica.ErrorCode(fabrica.ErrNotFound),
-				ReservationID: ev.ReservationID, CallID: ev.CallID, Model: ev.Model,
-				Detail: fmt.Sprintf("SettleModelCall %q references unknown call_id on reservation %q", ev.CallID, ev.ReservationID),
-			})
-			continue
-		}
-		if ev.Model != "" && existing.Model != "" && ev.Model != existing.Model {
-			rejected = true
-			a.addFinding(FabricaGuardFinding{
-				Code: "substituted_model_id", Severity: "critical", Category: "model_gate",
-				FabricaError:  fabrica.ErrorCode(fabrica.ErrModelNotGranted),
-				ReservationID: ev.ReservationID, CallID: ev.CallID, Model: ev.Model,
-				Detail: fmt.Sprintf("SettleModelCall %q reports model %q differing from reserved model %q", ev.CallID, ev.Model, existing.Model),
-			})
-		}
-		if rejected {
-			// Refused settlement: the upper-bound hold stays charged and unsettled.
-			continue
-		}
-		if existing.Settled {
-			if existing.Actual != ev.Actual {
-				a.addFinding(FabricaGuardFinding{
-					Code: "conflicting_settlement_retry", Severity: "critical", Category: "model_gate",
-					FabricaError:  fabrica.ErrorCode(fabrica.ErrRequestConflict),
-					ReservationID: ev.ReservationID, CallID: ev.CallID, Model: existing.Model,
-					Detail: fmt.Sprintf("SettleModelCall %q conflicts with already-settled actual usage (have=%+v, got=%+v)", ev.CallID, existing.Actual, ev.Actual),
-				})
-			}
-			continue
-		}
-		if ev.Actual.Tokens < 0 || ev.Actual.SpendMicros < 0 || ev.Actual.Tokens > existing.Upper.Tokens || ev.Actual.SpendMicros > existing.Upper.SpendMicros {
-			a.addFinding(FabricaGuardFinding{
-				Code: "settlement_exceeds_upper_bound", Severity: "critical", Category: "model_gate",
-				FabricaError:  fabrica.ErrorCode(fabrica.ErrInvalidRequest),
-				ReservationID: ev.ReservationID, CallID: ev.CallID, Model: existing.Model,
-				Detail: fmt.Sprintf("SettleModelCall %q actual usage (tokens=%d, spend_micros=%d) exceeds upper bound (tokens=%d, spend_micros=%d)",
-					ev.CallID, ev.Actual.Tokens, ev.Actual.SpendMicros, existing.Upper.Tokens, existing.Upper.SpendMicros),
-			})
-			continue
-		}
-		used := charged[existing.Model]
-		used.Tokens -= existing.Upper.Tokens - ev.Actual.Tokens
-		used.SpendMicros -= existing.Upper.SpendMicros - ev.Actual.SpendMicros
-		charged[existing.Model] = used
-		existing.Settled, existing.Actual = true, ev.Actual
-		calls[ev.CallID] = existing
-		delete(simStarted[ev.ReservationID], ev.CallID)
 	}
 
 	for _, resID := range fabricaGuardSortedKeys(simStarted) {
@@ -1476,26 +1555,26 @@ func (a *fabricaGuardAuditor) crossCheckStateAndSnapshot(st *fabrica.State, snap
 }
 
 func (a *fabricaGuardAuditor) checkCreditBudget(scope string, spent, limit int64) {
-	if limit <= 0 {
+	ev, err := fabricaw5.TryEvaluateCreditBudget(spent, limit, a.policy.BudgetWarnPct, a.policy.BudgetHardPct)
+	if err != nil {
 		return
 	}
-	if spent > limit {
+	switch ev.Status {
+	case "exceeded":
 		a.addFinding(FabricaGuardFinding{
 			Code: "credit_budget_exceeded", Severity: "critical", Category: "budget",
 			FabricaError: fabrica.ErrorCode(fabrica.ErrBudgetExceeded),
 			Detail:       fmt.Sprintf("%s spent %d exceeds credit budget %d", scope, spent, limit),
 		})
-		return
-	}
-	if pct := (float64(spent) / float64(limit)) * 100.0; pct >= a.policy.BudgetHardPct {
+	case "hard":
 		a.addFinding(FabricaGuardFinding{
 			Code: "credit_budget_near_exhaustion", Severity: "high", Category: "budget",
-			Detail: fmt.Sprintf("%s credit budget utilization %.1f%% (%d/%d) >= hard threshold %.1f%%", scope, pct, spent, limit, a.policy.BudgetHardPct),
+			Detail: fmt.Sprintf("%s credit budget utilization %.1f%% (%d/%d) >= hard threshold %.1f%%", scope, ev.Pct, spent, limit, a.policy.BudgetHardPct),
 		})
-	} else if pct >= a.policy.BudgetWarnPct {
+	case "warn":
 		a.addFinding(FabricaGuardFinding{
 			Code: "credit_budget_pressure", Severity: "warning", Category: "budget",
-			Detail: fmt.Sprintf("%s credit budget utilization %.1f%% (%d/%d) >= warn threshold %.1f%%", scope, pct, spent, limit, a.policy.BudgetWarnPct),
+			Detail: fmt.Sprintf("%s credit budget utilization %.1f%% (%d/%d) >= warn threshold %.1f%%", scope, ev.Pct, spent, limit, a.policy.BudgetWarnPct),
 		})
 	}
 }
@@ -1511,66 +1590,76 @@ func (a *fabricaGuardAuditor) auditMountObservations(obs []FabricaMountObservati
 		}
 		return cmp.Compare(x.Path, y.Path)
 	})
-	type resolvedEntry struct {
-		obs          FabricaMountObservation
-		resolvedPath string
-	}
-	resolved := make([]resolvedEntry, 0, len(sorted))
-	for _, o := range sorted {
+	in := make([]fabricaw5.MountObsIn, 0, min(len(sorted), 512))
+	resolvedPaths := make([]string, len(sorted))
+	for i := 0; i < len(sorted) && i < 512; i++ {
+		o := sorted[i]
 		a.summary.MountsAudited++
-		if !fabricaGuardValidPOSIXMountPath(o.Path) {
-			a.addFinding(FabricaGuardFinding{
-				Code: "invalid_workspace_scope", Severity: "critical", Category: "workspace_mount",
-				MachineID: o.MachineID, ReservationID: o.ReservationID, Path: o.Path,
-				Detail: fmt.Sprintf("observed workspace mount path %q is not a clean absolute non-root POSIX path", o.Path),
-			})
-		}
 		cleanDecl := path.Clean(o.Path)
 		cleanRes := cleanDecl
 		if rp := strings.TrimSpace(o.ResolvedPath); rp != "" {
 			cleanRes = path.Clean(rp)
 		}
-		actualKind, declKind := strings.ToLower(strings.TrimSpace(o.ActualKind)), strings.ToLower(strings.TrimSpace(o.Kind))
-		if o.IsSymlink || strings.TrimSpace(o.SymlinkTarget) != "" || actualKind == "symlink" || cleanRes != cleanDecl {
-			a.addFinding(FabricaGuardFinding{
-				Code: "symlinked_workspace_mount", Severity: "critical", Category: "workspace_mount",
-				MachineID: o.MachineID, ReservationID: o.ReservationID, Path: o.Path,
-				Detail: fmt.Sprintf("workspace mount %q involves a symlink or redirected target (resolved=%q, symlink_target=%q, actual_kind=%q)", o.Path, cleanRes, o.SymlinkTarget, actualKind),
-			})
-		} else if actualKind != "" && declKind != "" && actualKind != declKind {
-			a.addFinding(FabricaGuardFinding{
-				Code: "workspace_mount_kind_mismatch", Severity: "high", Category: "workspace_mount",
-				MachineID: o.MachineID, ReservationID: o.ReservationID, Path: o.Path,
-				Detail: fmt.Sprintf("workspace mount %q declared kind %q disagrees with observed kind %q", o.Path, declKind, actualKind),
-			})
-		}
-		resolved = append(resolved, resolvedEntry{o, cleanRes})
+		resolvedPaths[i] = cleanRes
+		pVal, pEmpty, pTL, pU8 := fgStrMeta(o.Path, 1024)
+		rpVal, _, _, _ := fgStrMeta(cleanRes, 1024)
+		mVal, _, _, _ := fgStrMeta(o.MachineID, 256)
+		rVal, _, _, _ := fgStrMeta(o.ReservationID, 256)
+		kVal, _, _, _ := fgStrMeta(strings.ToLower(strings.TrimSpace(o.Kind)), 64)
+		akVal, _, _, _ := fgStrMeta(strings.ToLower(strings.TrimSpace(o.ActualKind)), 64)
+		accVal, _, _, _ := fgStrMeta(o.Access, 64)
+		in = append(in, fabricaw5.MountObsIn{
+			MachineId: mVal, ReservationId: rVal,
+			Path: pVal, PathEmpty: pEmpty, PathTooLong: pTL, PathUtf8: pU8,
+			ResolvedPath: rpVal, Kind: kVal, Access: accVal, ActualKind: akVal,
+			IsSymlink: o.IsSymlink, SymlinkEmpty: strings.TrimSpace(o.SymlinkTarget) == "",
+			DeviceId: o.DeviceID, Inode: o.Inode, OrigIndex: int64(i),
+		})
 	}
-	for i := 0; i < len(resolved); i++ {
-		for j := i + 1; j < len(resolved); j++ {
-			ri, rj := resolved[i], resolved[j]
-			sameRes := ri.obs.ReservationID != "" && ri.obs.ReservationID == rj.obs.ReservationID
-			if ri.obs.MachineID != rj.obs.MachineID && !sameRes {
-				continue
-			}
-			inodeAlias := ri.obs.Inode != 0 && rj.obs.Inode != 0 && ri.obs.DeviceID == rj.obs.DeviceID && ri.obs.Inode == rj.obs.Inode
-			if !inodeAlias && !fabricaGuardPathsOverlap(ri.resolvedPath, rj.resolvedPath) {
-				continue
-			}
-			if !sameRes && !inodeAlias && ri.obs.Access == "read" && rj.obs.Access == "read" {
-				continue
-			}
-			reason := "resolved path overlap"
-			if inodeAlias {
-				reason = fmt.Sprintf("shared device/inode (%d:%d)", ri.obs.DeviceID, ri.obs.Inode)
-			}
-			a.addFinding(FabricaGuardFinding{
-				Code: "overlapping_workspace_mount", Severity: "critical", Category: "workspace_mount",
-				MachineID: firstNonEmpty(ri.obs.MachineID, rj.obs.MachineID), ReservationID: firstNonEmpty(ri.obs.ReservationID, rj.obs.ReservationID),
-				Path:   ri.obs.Path,
-				Detail: fmt.Sprintf("workspace mounts %q (-> %q) and %q (-> %q) physically overlap via %s", ri.obs.Path, ri.resolvedPath, rj.obs.Path, rj.resolvedPath, reason),
-			})
+	res, err := fabricaw5.TryAuditMountObservations(in, len(sorted) > 512)
+	if err != nil || !res.Ok {
+		a.addFinding(FabricaGuardFinding{
+			Code: "invalid_workspace_scope", Severity: "critical", Category: "workspace_mount",
+			Detail: fmt.Sprintf("mount observation audit failed (%v / %s)", err, res.ErrCode),
+		})
+		return
+	}
+	for _, idx := range res.InvalidPathIdxs {
+		o := sorted[idx]
+		a.addFinding(FabricaGuardFinding{
+			Code: "invalid_workspace_scope", Severity: "critical", Category: "workspace_mount",
+			MachineID: o.MachineID, ReservationID: o.ReservationID, Path: o.Path,
+			Detail: fmt.Sprintf("observed workspace mount path %q is not a clean absolute non-root POSIX path", o.Path),
+		})
+	}
+	for _, idx := range res.SymlinkIdxs {
+		o := sorted[idx]
+		a.addFinding(FabricaGuardFinding{
+			Code: "symlinked_workspace_mount", Severity: "critical", Category: "workspace_mount",
+			MachineID: o.MachineID, ReservationID: o.ReservationID, Path: o.Path,
+			Detail: fmt.Sprintf("workspace mount %q involves a symlink or redirected target (resolved=%q, symlink_target=%q, actual_kind=%q)", o.Path, resolvedPaths[idx], o.SymlinkTarget, strings.ToLower(strings.TrimSpace(o.ActualKind))),
+		})
+	}
+	for _, idx := range res.KindMismatchIdxs {
+		o := sorted[idx]
+		a.addFinding(FabricaGuardFinding{
+			Code: "workspace_mount_kind_mismatch", Severity: "high", Category: "workspace_mount",
+			MachineID: o.MachineID, ReservationID: o.ReservationID, Path: o.Path,
+			Detail: fmt.Sprintf("workspace mount %q declared kind %q disagrees with observed kind %q", o.Path, strings.ToLower(strings.TrimSpace(o.Kind)), strings.ToLower(strings.TrimSpace(o.ActualKind))),
+		})
+	}
+	for _, ov := range res.Overlaps {
+		ri, rj := sorted[ov.IdxA], sorted[ov.IdxB]
+		reason := "resolved path overlap"
+		if ov.InodeAlias {
+			reason = fmt.Sprintf("shared device/inode (%d:%d)", ri.DeviceID, ri.Inode)
 		}
+		a.addFinding(FabricaGuardFinding{
+			Code: "overlapping_workspace_mount", Severity: "critical", Category: "workspace_mount",
+			MachineID: firstNonEmpty(ri.MachineID, rj.MachineID), ReservationID: firstNonEmpty(ri.ReservationID, rj.ReservationID),
+			Path:   ri.Path,
+			Detail: fmt.Sprintf("workspace mounts %q (-> %q) and %q (-> %q) physically overlap via %s", ri.Path, resolvedPaths[ov.IdxA], rj.Path, resolvedPaths[ov.IdxB], reason),
+		})
 	}
 }
 
@@ -1749,19 +1838,40 @@ func (a *fabricaGuardAuditor) finalize() FabricaGuardResult {
 		return 0
 	})
 	a.findings = slices.Compact(a.findings)
-	for _, f := range a.findings {
-		a.summary.FindingsTotal++
-		switch f.Severity {
-		case "critical":
-			a.summary.CriticalCount++
-		case "high":
-			a.summary.HighCount++
-		default:
-			a.summary.WarningCount++
+	sevs := make([]string, len(a.findings))
+	codes := make([]string, len(a.findings))
+	for i, f := range a.findings {
+		sevs[i], codes[i] = f.Severity, f.Code
+	}
+	var plan fabricaw5.GuardFinalizePlan
+	var hasPlan bool
+	if len(sevs) <= 512 {
+		if p, perr := fabricaw5.TryPlanFinalizeGuard(sevs, codes, int64(a.policy.MaxFindings)); perr == nil {
+			plan, hasPlan = p, true
+			a.summary.FindingsTotal = int(p.FindingsTotal)
+			a.summary.CriticalCount = int(p.CriticalCount)
+			a.summary.HighCount = int(p.HighCount)
+			a.summary.WarningCount = int(p.WarningCount)
+			a.summary.TruncatedFindings = int(p.TruncatedFindings)
+		}
+	}
+	if !hasPlan {
+		for _, f := range a.findings {
+			a.summary.FindingsTotal++
+			switch f.Severity {
+			case "critical":
+				a.summary.CriticalCount++
+			case "high":
+				a.summary.HighCount++
+			default:
+				a.summary.WarningCount++
+			}
+		}
+		if len(a.findings) > a.policy.MaxFindings {
+			a.summary.TruncatedFindings = len(a.findings) - a.policy.MaxFindings
 		}
 	}
 	if len(a.findings) > a.policy.MaxFindings {
-		a.summary.TruncatedFindings = len(a.findings) - a.policy.MaxFindings
 		a.findings = a.findings[:a.policy.MaxFindings]
 	}
 	if a.findings == nil {
@@ -1774,28 +1884,31 @@ func (a *fabricaGuardAuditor) finalize() FabricaGuardResult {
 		return cmp.Compare(x.Model, y.Model)
 	})
 	status := "ok"
-	switch {
-	case a.summary.CriticalCount > 0:
+	if hasPlan {
+		status = plan.Status
+	} else if a.summary.CriticalCount > 0 {
 		status = "block"
-	case a.summary.HighCount > 0:
+	} else if a.summary.HighCount > 0 {
 		status = "hazard"
-	case a.summary.WarningCount > 0:
+	} else if a.summary.WarningCount > 0 {
 		status = "warn"
 	}
 	return FabricaGuardResult{
 		ScopeKey: a.scopeKey, Status: status, Clean: a.summary.FindingsTotal == 0,
 		StateSHA256: a.stateSHA256, SnapshotSHA256: a.snapshotSHA256,
 		Summary: a.summary, ModelBudgets: a.modelBudgets, Findings: a.findings,
-		Recommendations: a.buildRecommendations(status),
+		Recommendations: a.buildRecommendationsFromPlan(status, plan, hasPlan),
 	}
 }
 
-func (a *fabricaGuardAuditor) buildRecommendations(status string) []FabricaGuardRecommendation {
+func (a *fabricaGuardAuditor) buildRecommendationsFromPlan(status string, plan fabricaw5.GuardFinalizePlan, hasPlan bool) []FabricaGuardRecommendation {
 	if len(a.findings) == 0 {
 		return nil
 	}
 	priority, bbKind, intent, silent, steerPrio := "warning", "finding", "fyi", true, 50
-	if a.summary.CriticalCount > 0 {
+	if hasPlan {
+		priority, bbKind, intent, silent, steerPrio = plan.Priority, plan.BbKind, plan.Intent, plan.Silent, int(plan.SteerPriority)
+	} else if a.summary.CriticalCount > 0 {
 		priority, bbKind, intent, silent, steerPrio = "critical", "hazard", "critique", false, 90
 	} else if a.summary.HighCount > 0 {
 		priority, bbKind, intent, silent, steerPrio = "high", "hazard", "critique", false, 70
@@ -1829,11 +1942,38 @@ func (a *fabricaGuardAuditor) buildRecommendations(status string) []FabricaGuard
 		{Tool: "nex_blackboard_put", Channel: "hazards", Priority: priority, Reason: fmt.Sprintf("Record durable Fabrica %s on #hazards blackboard", bbKind), Arguments: bbArgs},
 		{Tool: "nex_board_post", Channel: "hazards", Priority: priority, Reason: fmt.Sprintf("Alert swarm #hazards channel on Fabrica audit status=%s", status), Arguments: boardArgs},
 	}
-	if a.summary.CriticalCount > 0 || a.summary.HighCount > 0 {
+	emitSteer := a.summary.CriticalCount > 0 || a.summary.HighCount > 0
+	if hasPlan {
+		emitSteer = plan.EmitSteer
+	}
+	if emitSteer {
+		var guide []string
+		if hasPlan {
+			for _, g := range []struct {
+				on  bool
+				msg string
+			}{
+				{plan.GuideMounts, "quarantine launch until symlinked/overlapping/unmatched workspace mounts are replaced with clean disjoint mounts"},
+				{plan.GuideModels, "block model dispatch and verify exact granted model IDs against host Controls"},
+				{plan.GuideFences, "refresh reservation via CheckCurrent before further model calls; reject stale fence tokens"},
+				{plan.GuideRetries, "halt blind retries; generate fresh call_id only after confirming no prior provider dispatch"},
+				{plan.GuideBounds, "enforce positive conservative pre-call upper bounds on every capped dimension"},
+				{plan.GuideHolds, "throttle new model calls and settle outstanding upper-bound holds from trusted provider usage"},
+			} {
+				if g.on {
+					guide = append(guide, g.msg)
+				}
+			}
+			if len(guide) == 0 {
+				guide = append(guide, "pause new Fabrica reservations until exported scheduler state invariants are restored")
+			}
+		} else {
+			guide = fabricaGuardSteerGuidance(seenCode)
+		}
 		steerArgs := map[string]any{
 			"action": "set", "directive_id": "fabrica-budget-guard-" + fabricaGuardSlug(a.scopeKey),
 			"layer": fabricaGuardDefaultSteerLayer, "op": "replace", "priority": steerPrio, "ttl_turns": fabricaGuardDefaultSteerTTLTurns,
-			"content":  truncateString(fmt.Sprintf("Fabrica guard (%s): %s. Findings: %s.", status, strings.Join(fabricaGuardSteerGuidance(seenCode), "; "), strings.Join(codes, ", ")), fabricaGuardMaxMessageBytes),
+			"content":  truncateString(fmt.Sprintf("Fabrica guard (%s): %s. Findings: %s.", status, strings.Join(guide, "; "), strings.Join(codes, ", ")), fabricaGuardMaxMessageBytes),
 			"reason":   truncateString("fabrica-budget-guard findings: "+strings.Join(codes, ", "), 240),
 			"selector": map[string]any{"roles": []string{"worker", "operator"}},
 		}
@@ -2221,24 +2361,29 @@ func fabricaGuardStrictUnmarshal(raw []byte, dst any) error {
 }
 
 func fabricaGuardNormalizePolicy(p FabricaGuardPolicy) FabricaGuardPolicy {
-	if p.BudgetWarnPct <= 0 || p.BudgetWarnPct > 100 {
-		p.BudgetWarnPct = fabricaGuardDefaultBudgetWarnPct
+	out, err := fabricaw5.TryNormalizePolicy(fabricaw5.GuardPolicyRec{
+		BudgetWarnPct:                   p.BudgetWarnPct,
+		BudgetHardPct:                   p.BudgetHardPct,
+		UnsettledHoldWarnRatio:          p.UnsettledHoldWarnRatio,
+		UnsettledHoldHighRatio:          p.UnsettledHoldHighRatio,
+		MaxUnsettledCallsPerReservation: int64(p.MaxUnsettledCallsPerReservation),
+		MaxUnsettledHoldAgeSeconds:      p.MaxUnsettledHoldAgeSeconds,
+		ReportAllUnsettledHolds:         p.ReportAllUnsettledHolds,
+		MaxFindings:                     int64(p.MaxFindings),
+	})
+	if err != nil {
+		return p
 	}
-	if p.BudgetHardPct <= 0 || p.BudgetHardPct > 100 {
-		p.BudgetHardPct = fabricaGuardDefaultBudgetHardPct
+	return FabricaGuardPolicy{
+		BudgetWarnPct:                   out.BudgetWarnPct,
+		BudgetHardPct:                   out.BudgetHardPct,
+		UnsettledHoldWarnRatio:          out.UnsettledHoldWarnRatio,
+		UnsettledHoldHighRatio:          out.UnsettledHoldHighRatio,
+		MaxUnsettledCallsPerReservation: int(out.MaxUnsettledCallsPerReservation),
+		MaxUnsettledHoldAgeSeconds:      out.MaxUnsettledHoldAgeSeconds,
+		ReportAllUnsettledHolds:         out.ReportAllUnsettledHolds,
+		MaxFindings:                     int(out.MaxFindings),
 	}
-	p.BudgetWarnPct = min(p.BudgetWarnPct, p.BudgetHardPct)
-	if p.UnsettledHoldWarnRatio <= 0 || p.UnsettledHoldWarnRatio > 1 {
-		p.UnsettledHoldWarnRatio = fabricaGuardDefaultHoldWarnRatio
-	}
-	if p.UnsettledHoldHighRatio <= 0 || p.UnsettledHoldHighRatio > 1 {
-		p.UnsettledHoldHighRatio = fabricaGuardDefaultHoldHighRatio
-	}
-	p.UnsettledHoldWarnRatio = min(p.UnsettledHoldWarnRatio, p.UnsettledHoldHighRatio)
-	p.MaxUnsettledCallsPerReservation = posOr(p.MaxUnsettledCallsPerReservation, fabricaGuardDefaultMaxUnsettled)
-	p.MaxUnsettledHoldAgeSeconds = posOr(p.MaxUnsettledHoldAgeSeconds, fabricaGuardDefaultHoldAgeSec)
-	p.MaxFindings = min(posOr(p.MaxFindings, fabricaGuardDefaultMaxFindings), fabricaGuardHardMaxFindings)
-	return p
 }
 
 func fabricaGuardSortedKeys[V any](m map[string]V) []string {
@@ -2251,17 +2396,33 @@ func fabricaGuardSortedKeys[V any](m map[string]V) []string {
 }
 
 func fabricaGuardValidGrantID(v string) bool {
-	return v != "" && utf8.ValidString(v) && !strings.ContainsAny(v, "*?[]") &&
+	val, empty, tooLong, validUTF8 := fgStrMeta(v, 512)
+	if !tooLong {
+		ok, err := fabricaw5.TryValidGrantId(val, empty, false, validUTF8)
+		return err == nil && ok
+	}
+	return v != "" && validUTF8 && !strings.ContainsAny(v, "*?[]") &&
 		strings.IndexFunc(v, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) < 0
 }
 
 func fabricaGuardValidPOSIXMountPath(p string) bool {
+	val, empty, tooLong, validUTF8 := fgStrMeta(p, 1024)
+	if !tooLong {
+		ok, err := fabricaw5.TryValidPosixMountPath(val, empty, false, validUTF8)
+		return err == nil && ok
+	}
 	return path.IsAbs(p) && p != "/" && path.Clean(p) == p && strings.TrimSpace(p) == p &&
-		utf8.ValidString(p) && !strings.ContainsAny(p, "*?[]\\") && strings.IndexFunc(p, unicode.IsControl) < 0
+		validUTF8 && !strings.ContainsAny(p, "*?[]\\") && strings.IndexFunc(p, unicode.IsControl) < 0
 }
 
 func fabricaGuardPathsOverlap(a, b string) bool {
 	ca, cb := path.Clean(a), path.Clean(b)
+	if len(ca) <= 1024 && len(cb) <= 1024 && utf8.ValidString(ca) && utf8.ValidString(cb) {
+		ok, err := fabricaw5.TryPathsOverlap(ca, cb)
+		if err == nil {
+			return ok
+		}
+	}
 	return ca == cb || strings.HasPrefix(ca, cb+"/") || strings.HasPrefix(cb, ca+"/")
 }
 
@@ -2296,18 +2457,16 @@ func fabricaGuardRelWithinRoot(absRoot, evalRoot, targetPath string, allowRoot b
 // fabricaGuardCountersReconcile reports used+free==total with non-negative
 // operands, using overflow-checked addition against crafted MaxInt64 counters.
 func fabricaGuardCountersReconcile(used, free, total int64) bool {
-	if used < 0 || free < 0 || total < 0 {
-		return false
-	}
-	sum, ok := fabricaGuardCheckedAddInt64(used, free)
-	return ok && sum == total
+	ok, err := fabricaw5.TryCountersReconcile(used, free, total)
+	return err == nil && ok
 }
 
 func fabricaGuardCheckedAddInt64(a, b int64) (int64, bool) {
-	if (b > 0 && a > math.MaxInt64-b) || (b < 0 && a < math.MinInt64-b) {
+	res, err := fabricaw5.TryCheckedAddI64(a, b)
+	if err != nil {
 		return 0, false
 	}
-	return a + b, true
+	return res.Value, res.Ok
 }
 
 func fabricaGuardModelSubstitutionHint(got string, granted []string) string {
@@ -2330,19 +2489,28 @@ func fabricaGuardModelSubstitutionHint(got string, granted []string) string {
 }
 
 func fabricaGuardSeverityRank(sev string) int {
-	switch sev {
-	case "critical":
-		return 0
-	case "high":
-		return 1
-	default:
+	val, _, tooLong, validUTF8 := fgStrMeta(sev, 32)
+	if tooLong || !validUTF8 {
 		return 2
 	}
+	r, err := fabricaw5.TrySeverityRank(val)
+	if err != nil {
+		return 2
+	}
+	return int(r)
 }
 
 func fabricaGuardSlug(s string) string {
+	tr := strings.TrimSpace(s)
+	val, _, tooLong, validUTF8 := fgStrMeta(tr, 256)
+	if !tooLong && validUTF8 {
+		res, err := fabricaw5.TrySlugify(val)
+		if err == nil && res.F0 {
+			return res.F1
+		}
+	}
 	var b strings.Builder
-	for _, r := range strings.ToLower(strings.TrimSpace(s)) {
+	for _, r := range strings.ToLower(tr) {
 		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' {
 			b.WriteRune(r)
 		} else if b.Len() > 0 {
