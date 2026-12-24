@@ -4,10 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 	"time"
 
+	"github.com/WillBeebe/nectere-extensions/cmd/nectere-speculum-witness/engine/internal/speculumw5/speculumcore"
 	"github.com/WillBeebe/nectere/v2/exthelper"
 )
 
@@ -63,27 +63,46 @@ type ArtifactWitnessResult struct {
 // (inline or authenticated digest-verified MCP reads) and rejects command,
 // file_exists, json_valid, and ambient filesystem path reads fail-closed.
 func (e *SpeculumWitnessEngine) handleArtifactChecks(ctx context.Context, client exthelper.SidecarClient, swarmID, taskName, reportHash string, payload SpeculumWitnessPayload, reqPark bool) (exthelper.TurnResponse, error) {
-	submitReview := derefOr(payload.SubmitReview, client != nil && taskName != "")
-	if submitReview && (client == nil || taskName == "" || reportHash == "") {
-		return exthelper.TurnResponse{Action: "error", Summary: "sidecar client, task_name, and expected_report_hash required for nex_witness_review"}, errors.New("speculum-witness: sidecar client, task_name, and expected_report_hash are required to submit nex_witness_review")
+	return runArtifactChecksTurn(ctx, client, swarmID, taskName, reportHash, payload.Checks, payload.SubmitReview, payload.Park, payload.ChallengeNote, reqPark, AgentName, "speculum-witness")
+}
+
+func runArtifactChecksTurn(ctx context.Context, client exthelper.SidecarClient, swarmID, taskName, reportHash string, checks []ArtifactCheckSpec, submitReviewPtr, parkPtr *bool, note string, reqPark bool, agentLabel, errPrefix string) (exthelper.TurnResponse, error) {
+	pre, err := speculumcore.TryPrecheckSpeculumVerify(speculumcore.VerifyPrecheckIn{
+		HasClient: client != nil, TaskNameEmpty: taskName == "", ReportHashEmpty: reportHash == "",
+		SubmitReviewSet: submitReviewPtr != nil, SubmitReviewVal: submitReviewPtr != nil && *submitReviewPtr,
+		HasJob: false, RequireFilesSet: true, RequireFilesVal: false,
+		SharedPathEmpty: true, OwnerPathEmpty: true, WitnessPathEmpty: true,
+	})
+	if err != nil {
+		return exthelper.TurnResponse{Action: "error", Summary: "fari precheck failed"}, fariInternalError("speculumcore", "PrecheckSpeculumVerify", err)
 	}
-	results := make([]ArtifactCheckResult, 0, len(payload.Checks))
-	passedAllRequired, passedCount, failedCount, mcpCalls := true, 0, 0, 0
-	for idx, chk := range payload.Checks {
-		res, calls := runSpeculumArtifactCheck(ctx, client, swarmID, taskName, firstNonEmpty(chk.Name, fmt.Sprintf("check_%d", idx+1)), chk)
+	if pre.FatalTurn {
+		return exthelper.TurnResponse{Action: "error", Summary: pre.FatalSummary}, errors.New(strings.ReplaceAll(pre.FatalErr, "speculum-witness", errPrefix))
+	}
+	submitReview := pre.SubmitReview
+
+	results := make([]ArtifactCheckResult, 0, len(checks))
+	tallyIn := make([]speculumcore.CheckTallyItemIn, 0, len(checks))
+	mcpCalls := 0
+	for idx, chk := range checks {
+		res, calls := runArtifactCheckWithLabel(ctx, client, swarmID, taskName, firstNonEmpty(chk.Name, fmt.Sprintf("check_%d", idx+1)), chk, agentLabel)
 		mcpCalls += calls
 		results = append(results, res)
-		if res.Passed {
-			passedCount++
-		} else {
-			failedCount++
-			passedAllRequired = passedAllRequired && !res.Required
-		}
+		tallyIn = append(tallyIn, speculumcore.CheckTallyItemIn{Required: res.Required, Passed: res.Passed})
 	}
-	dissent := !passedAllRequired
-	assessment := formatArtifactGateAssessment(taskName, passedCount, len(results), results, payload.ChallengeNote)
+	tally, err := speculumcore.TryEvalChecksTally(tallyIn, len(tallyIn) > 1024)
+	if err != nil {
+		return exthelper.TurnResponse{Action: "error", Summary: "fari tally failed"}, fariInternalError("speculumcore", "EvalChecksTally", err)
+	}
+	if !tally.Ok {
+		return exthelper.TurnResponse{Action: "error", Summary: "checks count exceeds limit"}, fmt.Errorf("%s: checks count exceeds 1024", errPrefix)
+	}
+	passedCount := int(tally.Passed)
+	failedCount := int(tally.Total - tally.Passed)
+	dissent := tally.Dissent
+	assessment := formatGateAssessmentForLabel(agentLabel, taskName, passedCount, len(results), results, note, dissent)
 	out := ArtifactWitnessResult{
-		SwarmID: swarmID, TaskName: taskName, Passed: passedAllRequired, Dissent: dissent,
+		SwarmID: swarmID, TaskName: taskName, Passed: !dissent, Dissent: dissent,
 		ChecksTotal: len(results), ChecksPassed: passedCount, ChecksFailed: failedCount,
 		Assessment: assessment, Results: results,
 	}
@@ -91,33 +110,47 @@ func (e *SpeculumWitnessEngine) handleArtifactChecks(ctx context.Context, client
 		if err := ctx.Err(); err != nil {
 			return exthelper.TurnResponse{Action: "review_failed", Summary: "context cancelled before nex_witness_review", Data: out, MCPCalls: mcpCalls}, err
 		}
-		if err := postWitnessReview(ctx, client, swarmID, taskName, dissent, assessment, derefOr(payload.Park, reqPark), reportHash); err != nil {
+		if err := postWitnessReview(ctx, client, swarmID, taskName, dissent, assessment, derefOr(parkPtr, reqPark), reportHash); err != nil {
 			return exthelper.TurnResponse{Action: "review_failed", Summary: "artifact checks ran but nex_witness_review failed", Data: out, MCPCalls: mcpCalls + 1}, err
 		}
 		mcpCalls++
 		out.ReviewSubmitted = true
 	}
-	action := "approve"
-	if dissent {
-		action = "dissent"
+	action := strings.ToLower(tally.Verdict)
+	summaryLabel := agentLabel
+	if errPrefix == "conspectus-witness" {
+		summaryLabel = errPrefix
 	}
 	return exthelper.TurnResponse{
 		Action: action, Data: out, MCPCalls: mcpCalls,
-		Summary: fmt.Sprintf("speculum-repro-witness %s on %s (%d/%d checks passed, review_submitted=%v)", action, firstNonEmpty(taskName, "<local>"), passedCount, len(results), out.ReviewSubmitted),
+		Summary: fmt.Sprintf("%s %s on %s (%d/%d checks passed, review_submitted=%v)", summaryLabel, action, firstNonEmpty(taskName, "<local>"), passedCount, len(results), out.ReviewSubmitted),
 	}, nil
 }
 
 func runSpeculumArtifactCheck(ctx context.Context, client exthelper.SidecarClient, swarmID, taskName, name string, chk ArtifactCheckSpec) (res ArtifactCheckResult, mcpCalls int) {
+	return runArtifactCheckWithLabel(ctx, client, swarmID, taskName, name, chk, AgentName)
+}
+
+func runArtifactCheckWithLabel(ctx context.Context, client exthelper.SidecarClient, swarmID, taskName, name string, chk ArtifactCheckSpec, label string) (res ArtifactCheckResult, mcpCalls int) {
 	start := time.Now()
 	defer func() { res.DurationMs = time.Since(start).Milliseconds() }()
 	kind := strings.ToLower(strings.TrimSpace(chk.Kind))
 	res = ArtifactCheckResult{Name: name, Kind: kind, Required: derefOr(chk.Required, true)}
-	if kind != "artifact_check" {
-		res.Detail = fmt.Sprintf("unsupported check kind %q (speculum-repro-witness allows artifact_check only)", chk.Kind)
+	kStr, kEmpty, kTooLong, kUTF8 := prepBoundedStr(kind, 64)
+	specErr, ferr := speculumcore.TryValidateArtifactCheckSpec(kStr, kEmpty, kTooLong, kUTF8, strings.TrimSpace(chk.Path) == "")
+	if ferr != nil {
+		res.Detail = fariInternalError("speculumcore", "ValidateArtifactCheckSpec", ferr).Error()
 		return
 	}
-	if strings.TrimSpace(chk.Path) != "" {
-		res.Detail = "filesystem path reads are not permitted by speculum-repro-witness checks"
+	if !specErr.Ok {
+		switch specErr.Code {
+		case "unsupported_kind":
+			res.Detail = fmt.Sprintf("unsupported check kind %q (%s allows artifact_check only)", chk.Kind, label)
+		case "path_forbidden":
+			res.Detail = fmt.Sprintf("filesystem path reads are not permitted by %s checks", label)
+		default:
+			res.Detail = specErr.Message
+		}
 		return
 	}
 	var content string
@@ -144,33 +177,52 @@ func runSpeculumArtifactCheck(ctx context.Context, client exthelper.SidecarClien
 }
 
 func evaluateContentAssertions(content string, chk ArtifactCheckSpec) error {
-	if chk.MinBytes > 0 && len(content) < chk.MinBytes {
-		return fmt.Errorf("size %d < min_bytes %d", len(content), chk.MinBytes)
-	}
-	if chk.MaxBytes > 0 && len(content) > chk.MaxBytes {
-		return fmt.Errorf("size %d > max_bytes %d", len(content), chk.MaxBytes)
-	}
-	if chk.MaxLines > 0 {
-		if lines := countLines(content); lines > chk.MaxLines {
-			return fmt.Errorf("lines %d > max_lines %d", lines, chk.MaxLines)
-		}
-	}
-	if wantHash := strings.ToLower(strings.TrimSpace(chk.ExpectedSHA256)); wantHash != "" {
-		if got := sha256Hex([]byte(content)); got != wantHash {
-			return fmt.Errorf("sha256 mismatch: got %s want %s", got, wantHash)
-		}
-	}
+	lines := countLines(content)
+	actualSHA := sha256Hex([]byte(content))
+	wantSHA := strings.ToLower(strings.TrimSpace(chk.ExpectedSHA256))
+	wsStr, wsEmpty, wsTooLong, wsUTF8 := prepBoundedStr(wantSHA, 128)
+	var firstMissing, firstBanned string
 	for _, needle := range chk.MustContain {
 		if needle != "" && !strings.Contains(content, needle) {
-			return fmt.Errorf("output missing required substring %q", needle)
+			firstMissing = needle
+			break
 		}
 	}
 	for _, banned := range chk.MustNotContain {
 		if banned != "" && strings.Contains(content, banned) {
-			return fmt.Errorf("output contains forbidden substring %q", banned)
+			firstBanned = banned
+			break
 		}
 	}
-	return nil
+	res, err := speculumcore.TryEvaluateContentAssertions(speculumcore.ContentAssertIn{
+		ContentBytes: int64(len(content)), ContentLines: int64(lines), ActualSha256: actualSHA,
+		MinBytes: int64(chk.MinBytes), MaxBytes: int64(chk.MaxBytes), MaxLines: int64(chk.MaxLines),
+		ExpectedSha256Lower: wsStr, ExpectedShaEmpty: wsEmpty, ExpectedShaTooLong: wsTooLong, ExpectedShaUtf8Ok: wsUTF8,
+		MissingRequiredSubstr: firstMissing != "", MissingSubstrEmpty: firstMissing == "",
+		FoundBannedSubstr: firstBanned != "", BannedSubstrEmpty: firstBanned == "",
+	})
+	if err != nil {
+		return fariInternalError("speculumcore", "EvaluateContentAssertions", err)
+	}
+	if res.Ok {
+		return nil
+	}
+	switch res.Code {
+	case "min_bytes":
+		return fmt.Errorf("size %d < min_bytes %d", len(content), chk.MinBytes)
+	case "max_bytes":
+		return fmt.Errorf("size %d > max_bytes %d", len(content), chk.MaxBytes)
+	case "max_lines":
+		return fmt.Errorf("lines %d > max_lines %d", lines, chk.MaxLines)
+	case "sha256_mismatch":
+		return fmt.Errorf("sha256 mismatch: got %s want %s", actualSHA, wantSHA)
+	case "must_contain":
+		return fmt.Errorf("output missing required substring %q", firstMissing)
+	case "must_not_contain":
+		return fmt.Errorf("output contains forbidden substring %q", firstBanned)
+	default:
+		return errors.New(res.Message)
+	}
 }
 
 func readVerifiedMCPArtifact(ctx context.Context, client exthelper.SidecarClient, swarmID, taskName, slot string) ([]byte, int, error) {
@@ -208,13 +260,13 @@ func postWitnessReview(ctx context.Context, client exthelper.SidecarClient, swar
 	return err
 }
 
-func formatArtifactGateAssessment(taskName string, passed, total int, results []ArtifactCheckResult, note string) string {
+func formatGateAssessmentForLabel(label, taskName string, passed, total int, results []ArtifactCheckResult, note string, dissent bool) string {
 	var b strings.Builder
 	verdict := "APPROVE"
-	if slices.ContainsFunc(results, func(r ArtifactCheckResult) bool { return r.Required && !r.Passed }) {
+	if dissent {
 		verdict = "DISSENT"
 	}
-	fmt.Fprintf(&b, "%s (%s): %d/%d checks passed for %s.", verdict, AgentName, passed, total, firstNonEmpty(taskName, "target"))
+	fmt.Fprintf(&b, "%s (%s): %d/%d checks passed for %s.", verdict, label, passed, total, firstNonEmpty(taskName, "target"))
 	if n := strings.TrimSpace(note); n != "" {
 		b.WriteString(" " + n)
 	}

@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"unicode/utf8"
 
+	"github.com/WillBeebe/nectere-extensions/cmd/nectere-speculum-witness/engine/internal/speculumw5/filespolicy"
 	"github.com/WillBeebe/speculum"
 )
 
@@ -151,32 +152,72 @@ func openConfinedRegularFile(workspaceRoot, filePath string) (*os.File, os.FileI
 
 func normalizeRelativePath(absRoot, evalRoot, rawPath string) (string, error) {
 	cleaned := filepath.Clean(rawPath)
-	if filepath.IsAbs(cleaned) {
-		rel, err := filepath.Rel(evalRoot, cleaned)
-		if err != nil || !isStrictLocalRel(rel) {
-			if absRoot != evalRoot {
-				if altRel, altErr := filepath.Rel(absRoot, cleaned); altErr == nil && isStrictLocalRel(altRel) {
-					return altRel, nil
-				}
-			}
-			return "", fmt.Errorf("%w: %q is outside workspace root", errPathEscape, rawPath)
+	rawIsAbs := filepath.IsAbs(cleaned)
+	cStr, cEmpty, cTooLong, cUTF8 := prepBoundedStr(cleaned, 4096)
+	rawIsLocal := !rawIsAbs && filepath.IsLocal(cleaned)
+	sepPrefix := ".." + string(filepath.Separator)
+
+	var relEval, relAbs string
+	var relEvalErr, relAbsErr bool
+	if rawIsAbs {
+		var err error
+		relEval, err = filepath.Rel(evalRoot, cleaned)
+		relEvalErr = err != nil
+		if absRoot != evalRoot {
+			var altErr error
+			relAbs, altErr = filepath.Rel(absRoot, cleaned)
+			relAbsErr = altErr != nil
 		}
-		return rel, nil
 	}
-	if !isStrictLocalRel(cleaned) {
-		return "", fmt.Errorf("%w: %q escapes workspace root", errPathEscape, rawPath)
+	eStr, eEmpty, eTooLong, eUTF8 := prepBoundedStr(relEval, 4096)
+	aStr, aEmpty, aTooLong, aUTF8 := prepBoundedStr(relAbs, 4096)
+	out, ferr := filespolicy.TryEvalNormPathPolicy(filespolicy.NormPathIn{
+		RawCleaned: cStr, RawEmpty: cEmpty, RawTooLong: cTooLong, RawUtf8Ok: cUTF8,
+		RawIsAbs: rawIsAbs, RawIsLocal: rawIsLocal, RawHasParentPrefix: strings.HasPrefix(cleaned, sepPrefix),
+		RelEval: eStr, RelEvalEmpty: eEmpty, RelEvalTooLong: eTooLong, RelEvalUtf8Ok: eUTF8,
+		RelEvalErr: relEvalErr, RelEvalIsLocal: !relEvalErr && filepath.IsLocal(relEval), RelEvalHasParentPrefix: strings.HasPrefix(relEval, sepPrefix),
+		HasAltRoot: absRoot != evalRoot,
+		RelAbs:     aStr, RelAbsEmpty: aEmpty, RelAbsTooLong: aTooLong, RelAbsUtf8Ok: aUTF8,
+		RelAbsErr:  relAbsErr, RelAbsIsLocal: !relAbsErr && filepath.IsLocal(relAbs), RelAbsHasParentPrefix: strings.HasPrefix(relAbs, sepPrefix),
+	})
+	if ferr != nil {
+		return "", fmt.Errorf("%w: %v", errPathEscape, ferr)
+	}
+	if !out.Ok {
+		return "", fmt.Errorf("%w: %q %s", errPathEscape, rawPath, out.Message)
+	}
+	if out.UseAbsRoot {
+		return relAbs, nil
+	}
+	if rawIsAbs {
+		return relEval, nil
 	}
 	return cleaned, nil
 }
 
 func isStrictLocalRel(rel string) bool {
-	if rel == "" || rel == "." || rel == ".." {
-		return false
+	sepPrefix := ".." + string(filepath.Separator)
+	s, empty, tooLong, utf8OK := prepBoundedStr(rel, 4096)
+	res, err := filespolicy.TryIsStrictLocalRel(s, empty, tooLong, utf8OK, filepath.IsLocal(rel), strings.HasPrefix(rel, sepPrefix))
+	return err == nil && res
+}
+
+func boundedFileErr(filePath string, reportedSize, maxBytes int64, isReadLen bool) error {
+	dec, err := filespolicy.TryCheckBoundedFileSize(reportedSize, maxBytes, isReadLen)
+	if err != nil {
+		return fariInternalError("filespolicy", "CheckBoundedFileSize", err)
 	}
-	if !filepath.IsLocal(rel) {
-		return false
+	if dec.Ok {
+		return nil
 	}
-	return !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+	switch dec.Kind {
+	case "missing_data":
+		return fmt.Errorf("%w: file is empty: %s", speculum.ErrMissingData, filePath)
+	case "too_large":
+		return fmt.Errorf("%w: %s exceeds %d bytes", errFileTooLarge, filePath, maxBytes)
+	default:
+		return errors.New(dec.Message)
+	}
 }
 
 func readConfinedFileBounded(workspaceRoot, filePath string, maxBytes int64) ([]byte, error) {
@@ -185,11 +226,8 @@ func readConfinedFileBounded(workspaceRoot, filePath string, maxBytes int64) ([]
 		return nil, err
 	}
 	defer f.Close()
-	if info.Size() == 0 {
-		return nil, fmt.Errorf("%w: file is empty: %s", speculum.ErrMissingData, filePath)
-	}
-	if maxBytes > 0 && info.Size() > maxBytes {
-		return nil, fmt.Errorf("%w: %s exceeds %d bytes", errFileTooLarge, filePath, maxBytes)
+	if err := boundedFileErr(filePath, info.Size(), maxBytes, false); err != nil {
+		return nil, err
 	}
 	var r io.Reader = f
 	if maxBytes > 0 {
@@ -199,11 +237,8 @@ func readConfinedFileBounded(workspaceRoot, filePath string, maxBytes int64) ([]
 	if err != nil {
 		return nil, err
 	}
-	if len(data) == 0 {
-		return nil, fmt.Errorf("%w: file is empty: %s", speculum.ErrMissingData, filePath)
-	}
-	if maxBytes > 0 && int64(len(data)) > maxBytes {
-		return nil, fmt.Errorf("%w: %s exceeds %d bytes", errFileTooLarge, filePath, maxBytes)
+	if err := boundedFileErr(filePath, int64(len(data)), maxBytes, true); err != nil {
+		return nil, err
 	}
 	return data, nil
 }
@@ -238,24 +273,22 @@ func compareOpenFilesStreaming(fa, fb *os.File, labelA, labelB string) (speculum
 			hb.Write(bufB[:nB])
 			sizeB += int64(nB)
 		}
-		if firstDiff == nil {
-			minN := min(nA, nB)
-			for i := 0; i < minN; i++ {
-				if bufA[i] != bufB[i] {
-					d := offset + int64(i)
-					firstDiff = &d
-					break
-				}
-			}
-			if firstDiff == nil && nA != nB {
-				d := offset + int64(minN)
-				firstDiff = &d
-			}
+		priorOff := int64(0)
+		if firstDiff != nil {
+			priorOff = *firstDiff
+		}
+		diffOut, cerr := filespolicy.TryCompareChunkBytes(bufA[:nA], bufB[:nB], firstDiff != nil, priorOff, offset)
+		if cerr != nil {
+			return speculum.FileComparison{}, fariInternalError("filespolicy", "CompareChunkBytes", cerr)
+		}
+		if firstDiff == nil && diffOut.HasDiff {
+			d := diffOut.DiffOffset
+			firstDiff = &d
 		}
 		if nA == 0 && nB == 0 {
 			break
 		}
-		offset += int64(min(nA, nB))
+		offset = diffOut.NextOffset
 	}
 
 	return speculum.FileComparison{
@@ -284,19 +317,8 @@ func readChunk(r io.Reader, buf []byte) (int, error) {
 // peekStrictAction validates raw JSON structure (UTF-8, lowercase unique keys,
 // max nesting, no trailing tokens) and extracts a top-level string "action" if present.
 func peekStrictAction(data []byte) (string, error) {
-	if !utf8.Valid(data) {
-		return "", errors.New("invalid UTF-8")
-	}
-	dec := json.NewDecoder(bytes.NewReader(data))
-	tok, err := dec.Token()
-	if err != nil {
+	if err := validateStrictJSONBytes(data, true); err != nil {
 		return "", err
-	}
-	if err := validateJSONValue(dec, tok, 0, true); err != nil {
-		return "", err
-	}
-	if _, err := dec.Token(); err != io.EOF {
-		return "", errors.New("unexpected trailing JSON")
 	}
 	var probe struct {
 		Action any `json:"action"`
@@ -305,16 +327,34 @@ func peekStrictAction(data []byte) (string, error) {
 		return "", err
 	}
 	if s, ok := probe.Action.(string); ok {
-		return strings.ToLower(strings.TrimSpace(s)), nil
+		aStr, _, aTooLong, aUTF8 := prepBoundedStr(s, 256)
+		res, err := filespolicy.TryPeekActionNormalize(aStr, aTooLong, aUTF8)
+		if err != nil {
+			return "", fariInternalError("filespolicy", "PeekActionNormalize", err)
+		}
+		if !res.Ok {
+			if aTooLong {
+				return strings.ToLower(strings.TrimSpace(s)), nil
+			}
+			return "", errors.New(res.Err)
+		}
+		return res.Val, nil
 	}
 	return "", nil
 }
 
-// decodeStrictJSON rejects invalid UTF-8, duplicate or non-lowercase object keys,
-// unknown fields, excess nesting (>64), trailing JSON, and optionally null values.
-func decodeStrictJSON(data []byte, dst any, allowNull bool) error {
-	if !utf8.Valid(data) {
-		return errors.New("invalid UTF-8")
+func validateStrictJSONBytes(data []byte, allowNull bool) error {
+	utf8OK := utf8.Valid(data)
+	topCheck, err := filespolicy.TryCheckStrictJsonNode(filespolicy.StrictJsonCheckIn{
+		ValidUtf8: utf8OK, HasTopToken: true, HasTrailing: false,
+		Depth: 0, IsNull: false, AllowNull: allowNull,
+		HasKey: false, KeyIsString: true, KeyIsLower: true, KeyDuplicate: false,
+	})
+	if err != nil {
+		return fariInternalError("filespolicy", "CheckStrictJsonNode", err)
+	}
+	if !topCheck.Ok {
+		return errors.New(topCheck.Message)
 	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	tok, err := dec.Token()
@@ -324,26 +364,43 @@ func decodeStrictJSON(data []byte, dst any, allowNull bool) error {
 	if err := validateJSONValue(dec, tok, 0, allowNull); err != nil {
 		return err
 	}
-	if _, err := dec.Token(); err != io.EOF {
-		return errors.New("unexpected trailing JSON")
+	_, trailErr := dec.Token()
+	trailCheck, err := filespolicy.TryCheckStrictJsonNode(filespolicy.StrictJsonCheckIn{
+		ValidUtf8: true, HasTopToken: true, HasTrailing: trailErr != io.EOF,
+		Depth: 0, IsNull: false, AllowNull: allowNull,
+		HasKey: false, KeyIsString: true, KeyIsLower: true, KeyDuplicate: false,
+	})
+	if err != nil {
+		return fariInternalError("filespolicy", "CheckStrictJsonNode", err)
 	}
-	dec = json.NewDecoder(bytes.NewReader(data))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(dst); err != nil {
-		return err
+	if !trailCheck.Ok {
+		return errors.New(trailCheck.Message)
 	}
 	return nil
 }
 
-func validateJSONValue(dec *json.Decoder, tok json.Token, depth int, allowNull bool) error {
-	if depth > maxJSONDepth {
-		return fmt.Errorf("JSON nesting exceeds %d levels", maxJSONDepth)
+// decodeStrictJSON rejects invalid UTF-8, duplicate or non-lowercase object keys,
+// unknown fields, excess nesting (>64), trailing JSON, and optionally null values.
+func decodeStrictJSON(data []byte, dst any, allowNull bool) error {
+	if err := validateStrictJSONBytes(data, allowNull); err != nil {
+		return err
 	}
-	if tok == nil {
-		if allowNull {
-			return nil
-		}
-		return errors.New("null values are not allowed")
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	return dec.Decode(dst)
+}
+
+func validateJSONValue(dec *json.Decoder, tok json.Token, depth int, allowNull bool) error {
+	nodeCheck, err := filespolicy.TryCheckStrictJsonNode(filespolicy.StrictJsonCheckIn{
+		ValidUtf8: true, HasTopToken: true, HasTrailing: false,
+		Depth: int64(depth), IsNull: tok == nil, AllowNull: allowNull,
+		HasKey: false, KeyIsString: true, KeyIsLower: true, KeyDuplicate: false,
+	})
+	if err != nil {
+		return fariInternalError("filespolicy", "CheckStrictJsonNode", err)
+	}
+	if !nodeCheck.Ok {
+		return errors.New(nodeCheck.Message)
 	}
 	d, ok := tok.(json.Delim)
 	if !ok {
@@ -357,13 +414,21 @@ func validateJSONValue(dec *json.Decoder, tok json.Token, depth int, allowNull b
 			if err != nil {
 				return err
 			}
-			key, ok := kt.(string)
-			if !ok {
-				return errors.New("object key must be a string")
-			}
+			key, isStr := kt.(string)
 			lower := strings.ToLower(key)
-			if key != lower || seen[lower] {
-				return fmt.Errorf("duplicate or non-lowercase JSON key %q", key)
+			keyCheck, kerr := filespolicy.TryCheckStrictJsonNode(filespolicy.StrictJsonCheckIn{
+				ValidUtf8: true, HasTopToken: true, HasTrailing: false,
+				Depth: int64(depth), IsNull: false, AllowNull: allowNull,
+				HasKey: true, KeyIsString: isStr, KeyIsLower: key == lower, KeyDuplicate: seen[lower],
+			})
+			if kerr != nil {
+				return fariInternalError("filespolicy", "CheckStrictJsonNode", kerr)
+			}
+			if !keyCheck.Ok {
+				if isStr && (key != lower || seen[lower]) {
+					return fmt.Errorf("duplicate or non-lowercase JSON key %q", key)
+				}
+				return errors.New(keyCheck.Message)
 			}
 			seen[lower] = true
 			vt, err := dec.Token()
@@ -398,14 +463,7 @@ func sha256Hex(b []byte) string {
 }
 
 func isLowerHex64(s string) bool {
-	if len(s) != 64 {
-		return false
-	}
-	for i := 0; i < 64; i++ {
-		c := s[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
-			return false
-		}
-	}
-	return true
+	bStr, _, tooLong, utf8OK := prepBoundedStr(s, 128)
+	res, err := filespolicy.TryIsLowerHex64(bStr, s == "", tooLong, utf8OK)
+	return err == nil && res
 }

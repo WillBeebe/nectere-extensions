@@ -1,0 +1,223 @@
+fari 5
+
+export application speculum_forma_policy
+
+profile
+    name "speculum_forma_policy"
+    max_loop_steps 65536
+    max_alloc_bytes 8388608
+    max_call_depth 16
+end
+
+export record FormaPolicyErr
+    ok: Bool
+    kind: Utf8<0, 32>
+    message: Utf8<0, 512>
+end
+
+export record FormaRecipeIn
+    schema: Utf8<0, 128>
+    schema_empty: Bool
+    schema_too_long: Bool
+    schema_utf8_ok: Bool
+    source_sha256: Utf8<0, 128>
+    source_empty: Bool
+    source_too_long: Bool
+    source_utf8_ok: Bool
+    go_version: Utf8<0, 1024>
+    go_version_empty: Bool
+    go_version_too_long: Bool
+    go_version_utf8_ok: Bool
+    goos: Utf8<0, 64>
+    goos_empty: Bool
+    goos_too_long: Bool
+    goos_utf8_ok: Bool
+    goarch: Utf8<0, 64>
+    goarch_empty: Bool
+    goarch_too_long: Bool
+    goarch_utf8_ok: Bool
+    goamd64: Utf8<0, 64>
+    goamd64_empty: Bool
+    goamd64_too_long: Bool
+    goamd64_utf8_ok: Bool
+    cgo_enabled: Bool
+    build_flags: Seq<Utf8<0, 128>, 0, 16>
+    build_flags_too_many: Bool
+    build_flags_any_too_long: Bool
+end
+
+export record FormaPostIn
+    recipe: FormaRecipeIn
+    canonical_match: Bool
+    actual_digest: Utf8<0, 128>
+    actual_digest_too_long: Bool
+    actual_digest_utf8_ok: Bool
+    expected_digest: Utf8<0, 128>
+    expected_digest_empty: Bool
+    expected_digest_too_long: Bool
+    expected_digest_utf8_ok: Bool
+    expected_source: Utf8<0, 128>
+    expected_source_empty: Bool
+    expected_source_too_long: Bool
+    expected_source_utf8_ok: Bool
+end
+
+export pure fn forma_recipe_schema() -> Utf8<0, 32>
+    "forma.recipe/v1"
+end
+
+export pure fn max_forma_recipe_bytes() -> Int64
+    65536i64
+end
+
+export pure fn canonical_forma_build_flags() -> Seq<Utf8<0, 64>, 0, 8>
+    ["-trimpath", "-buildvcs=false", "-ldflags=-buildid="]
+end
+
+pure fn ok_forma() -> FormaPolicyErr
+    FormaPolicyErr { ok: true, kind: "", message: "" }
+end
+
+pure fn err_forma(kind: Utf8<0, 32>, msg: Utf8<0, 512>) -> FormaPolicyErr
+    FormaPolicyErr { ok: false, kind: kind, message: msg }
+end
+
+pure fn is_lower_hex_b(b: UInt8) -> Bool
+    (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+end
+
+pure fn is_hex64(s: Utf8<0, 128>, empty: Bool, too_long: Bool, utf8_ok: Bool) -> Bool
+    if empty || too_long || !utf8_ok || s.byte_len() != 64u64 then
+        return false
+    end
+    repeat max_iters 65 with i: UInt64 = 0u64
+        let ci: UInt64 = i
+        if ci >= 64u64 then
+            break true
+        end
+        let b: UInt8 = s.byte_at(ci).unwrap_or(0u8)
+        if !is_lower_hex_b(b) then
+            break false
+        end
+        continue(ci + 1u64)
+    end
+end
+
+export pure fn validate_forma_recipe(r: FormaRecipeIn) -> FormaPolicyErr
+    if r.schema_empty || r.schema_too_long || !r.schema_utf8_ok || !str_eq(r.schema, "forma.recipe/v1") then
+        return err_forma("schema", "forma.recipe/v1: schema mismatch")
+    end
+    if !is_hex64(r.source_sha256, r.source_empty, r.source_too_long, r.source_utf8_ok) then
+        return err_forma("source_sha256", "forma.recipe/v1: source_sha256 must be lowercase 64-hex SHA-256")
+    end
+    if r.go_version_empty || !r.go_version_utf8_ok then
+        return err_forma("go_version", "forma.recipe/v1: go_version must be non-empty without surrounding whitespace")
+    end
+    if !r.go_version_too_long then
+        let trimmed: Utf8<0, 1024> = r.go_version.trim()
+        if str_eq(r.go_version, "") || !str_eq(trimmed, r.go_version) then
+            return err_forma("go_version", "forma.recipe/v1: go_version must be non-empty without surrounding whitespace")
+        end
+    end
+    let goos_ok: Bool = !r.goos_empty && !r.goos_too_long && r.goos_utf8_ok && str_eq(r.goos, "linux")
+    let goarch_ok: Bool = !r.goarch_empty && !r.goarch_too_long && r.goarch_utf8_ok && str_eq(r.goarch, "amd64")
+    let goamd64_ok: Bool = !r.goamd64_empty && !r.goamd64_too_long && r.goamd64_utf8_ok && str_eq(r.goamd64, "v1")
+    if !goos_ok || !goarch_ok || !goamd64_ok then
+        return err_forma("target", "forma.recipe/v1: target must be linux/amd64/v1")
+    end
+    if r.cgo_enabled then
+        return err_forma("cgo_enabled", "forma.recipe/v1: cgo_enabled must be false")
+    end
+    if r.build_flags_too_many || r.build_flags_any_too_long || r.build_flags.len() != 3u64 then
+        return err_forma("build_flags", "forma.recipe/v1: noncanonical build_flags")
+    end
+    let f0: Utf8<0, 128> = r.build_flags.get(0u64).unwrap_or("")
+    let f1: Utf8<0, 128> = r.build_flags.get(1u64).unwrap_or("")
+    let f2: Utf8<0, 128> = r.build_flags.get(2u64).unwrap_or("")
+    if !str_eq(f0, "-trimpath") || !str_eq(f1, "-buildvcs=false") || !str_eq(f2, "-ldflags=-buildid=") then
+        return err_forma("build_flags", "forma.recipe/v1: noncanonical build_flags")
+    end
+    ok_forma()
+end
+
+export pure fn verify_forma_recipe_pre(raw_len: Int64, raw_utf8_ok: Bool) -> FormaPolicyErr
+    if raw_len <= 0i64 then
+        return err_forma("missing_data", "forma recipe is empty")
+    end
+    if raw_len > 65536i64 then
+        return err_forma("too_large", "forma recipe exceeds 65536 bytes")
+    end
+    if !raw_utf8_ok then
+        return err_forma("invalid_json", "invalid forma.recipe/v1 JSON")
+    end
+    ok_forma()
+end
+
+export pure fn verify_forma_recipe_post(in: FormaPostIn) -> FormaPolicyErr
+    let v_err: FormaPolicyErr = validate_forma_recipe(in.recipe)
+    if !v_err.ok then
+        return v_err
+    end
+    if !in.canonical_match then
+        return err_forma("noncanonical", "forma recipe must be canonical forma.recipe/v1 JSON")
+    end
+    if in.actual_digest_too_long || !in.actual_digest_utf8_ok || !is_hex64(in.actual_digest, false, false, true) then
+        return err_forma("digest_invalid", "invalid computed forma recipe digest")
+    end
+    if !in.expected_digest_empty then
+        if !is_hex64(in.expected_digest, in.expected_digest_empty, in.expected_digest_too_long, in.expected_digest_utf8_ok) then
+            return err_forma("expected_digest", "invalid expected recipe digest")
+        end
+        if !str_eq(in.actual_digest, in.expected_digest) then
+            return err_forma("digest_mismatch", "forma recipe digest mismatch")
+        end
+    end
+    if !in.expected_source_empty && is_hex64(in.expected_source, false, in.expected_source_too_long, in.expected_source_utf8_ok) then
+        if !str_eq(in.recipe.source_sha256, in.expected_source) then
+            return err_forma("source_mismatch", "forma recipe source_sha256 mismatch")
+        end
+    end
+    ok_forma()
+end
+
+pure fn make_sample_recipe(go_ver: Utf8<0, 128>, cgo: Bool) -> FormaRecipeIn
+    let h: Utf8<0, 128> = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    FormaRecipeIn {
+        schema: "forma.recipe/v1", schema_empty: false, schema_too_long: false, schema_utf8_ok: true,
+        source_sha256: h, source_empty: false, source_too_long: false, source_utf8_ok: true,
+        go_version: go_ver, go_version_empty: str_eq(go_ver, ""), go_version_too_long: false, go_version_utf8_ok: true,
+        goos: "linux", goos_empty: false, goos_too_long: false, goos_utf8_ok: true,
+        goarch: "amd64", goarch_empty: false, goarch_too_long: false, goarch_utf8_ok: true,
+        goamd64: "v1", goamd64_empty: false, goamd64_too_long: false, goamd64_utf8_ok: true,
+        cgo_enabled: cgo,
+        build_flags: ["-trimpath", "-buildvcs=false", "-ldflags=-buildid="],
+        build_flags_too_many: false, build_flags_any_too_long: false,
+    }
+end
+
+export pure fn spec_forma_pre_ok(raw_len: Int64) -> Bool
+    verify_forma_recipe_pre(raw_len, true).ok == (raw_len > 0i64 && raw_len <= 65536i64)
+end
+
+export pure fn spec_forma_recipe_valid(go_ver: Utf8<0, 128>, cgo: Bool) -> Bool
+    validate_forma_recipe(make_sample_recipe(go_ver, cgo)).ok
+end
+
+export pure fn spec_forma_post_ok(canon: Bool, exp_digest: Utf8<0, 128>, exp_src: Utf8<0, 128>) -> Bool
+    let h: Utf8<0, 128> = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    verify_forma_recipe_post(FormaPostIn {
+        recipe: make_sample_recipe("go1.26.0", false),
+        canonical_match: canon,
+        actual_digest: h,
+        actual_digest_too_long: false,
+        actual_digest_utf8_ok: true,
+        expected_digest: exp_digest,
+        expected_digest_empty: str_eq(exp_digest, ""),
+        expected_digest_too_long: false,
+        expected_digest_utf8_ok: true,
+        expected_source: exp_src,
+        expected_source_empty: str_eq(exp_src, ""),
+        expected_source_too_long: false,
+        expected_source_utf8_ok: true,
+    }).ok
+end

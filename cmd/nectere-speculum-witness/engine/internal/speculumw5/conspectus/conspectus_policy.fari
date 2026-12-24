@@ -1,0 +1,807 @@
+fari 5
+
+export application speculum_conspectus_policy
+
+profile
+    name "speculum_conspectus_policy"
+    max_loop_steps 4194304
+    max_alloc_bytes 134217728
+    max_call_depth 32
+end
+
+export record ConspectusErr
+    ok: Bool
+    code: Utf8<0, 32>
+    message: Utf8<0, 512>
+end
+
+export record ByteSpan
+    offset: Int64
+    length: Int64
+end
+
+export record ChangedRangeOut
+    changed: Bool
+    offset: Int64
+    length: Int64
+end
+
+export record CheckpointFileIn
+    path: Utf8<0, 4096>
+    path_empty: Bool
+    path_too_long: Bool
+    path_utf8_ok: Bool
+    path_go_valid: Bool
+    path_has_ctl: Bool
+    sha256: Utf8<0, 128>
+    sha_empty: Bool
+    sha_too_long: Bool
+    sha_utf8_ok: Bool
+    size: Int64
+    mode: UInt64
+    is_symlink: Bool
+    dirty_preexist: Bool
+    spans: Seq<ByteSpan, 0, 256>
+    spans_too_many: Bool
+end
+
+export record CheckpointStructIn
+    is_nil: Bool
+    schema: Utf8<0, 128>
+    schema_utf8_ok: Bool
+    schema_too_long: Bool
+    phase: Utf8<0, 32>
+    phase_utf8_ok: Bool
+    phase_too_long: Bool
+    lease_generation: UInt64
+    grant_digest: Utf8<0, 128>
+    grant_digest_utf8_ok: Bool
+    grant_digest_too_long: Bool
+    sequence: UInt64
+    prev_head: Utf8<0, 128>
+    prev_head_utf8_ok: Bool
+    prev_head_too_long: Bool
+    observer_pub_key: Utf8<0, 128>
+    observer_pub_key_empty: Bool
+    observer_pub_key_too_long: Bool
+    observer_pub_key_utf8_ok: Bool
+    observed_at_empty: Bool
+    observed_at_rfc3339_ok: Bool
+    files_present: Bool
+    files: Seq<CheckpointFileIn, 0, 4096>
+    files_too_many: Bool
+end
+
+export record VerifySigMetaIn
+    is_nil: Bool
+    pub_len: Int64
+    history_head: Utf8<0, 128>
+    history_head_too_long: Bool
+    history_head_utf8_ok: Bool
+    observer_pub_key: Utf8<0, 128>
+    observer_pub_key_empty: Bool
+    observer_pub_key_too_long: Bool
+    observer_pub_key_utf8_ok: Bool
+    pinned_pub_hex: Utf8<0, 128>
+    sig_verified: Bool
+    computed_digest: Utf8<0, 128>
+end
+
+export record ChainMetaIn
+    pre_phase: Utf8<0, 32>
+    post_phase: Utf8<0, 32>
+    pre_seq: UInt64
+    post_seq: UInt64
+    expected_prev_head: Utf8<0, 128>
+    pre_prev_head: Utf8<0, 128>
+    post_prev_head: Utf8<0, 128>
+    pre_digest: Utf8<0, 128>
+    post_digest: Utf8<0, 128>
+    expected_history_head: Utf8<0, 128>
+    pre_lease_gen: UInt64
+    post_lease_gen: UInt64
+    expected_lease_gen: UInt64
+    pre_grant_digest: Utf8<0, 128>
+    post_grant_digest: Utf8<0, 128>
+    expected_grant_digest: Utf8<0, 128>
+end
+
+export record BindingsIn
+    pre_session: Utf8<0, 256>
+    post_session: Utf8<0, 256>
+    pre_swarm_id: Utf8<0, 256>
+    post_swarm_id: Utf8<0, 256>
+    pre_task_name: Utf8<0, 256>
+    post_task_name: Utf8<0, 256>
+    pre_task_id: Utf8<0, 256>
+    post_task_id: Utf8<0, 256>
+    pre_protocol_id: Utf8<0, 256>
+    post_protocol_id: Utf8<0, 256>
+    pre_worker_id: Utf8<0, 256>
+    post_worker_id: Utf8<0, 256>
+    pre_reservation_id: Utf8<0, 256>
+    post_reservation_id: Utf8<0, 256>
+    pre_fence_token: UInt64
+    post_fence_token: UInt64
+    exp_session: Utf8<0, 256>
+    exp_swarm_id: Utf8<0, 256>
+    exp_task_name: Utf8<0, 256>
+    exp_task_id: Utf8<0, 256>
+    exp_protocol_id: Utf8<0, 256>
+    exp_worker_id: Utf8<0, 256>
+    exp_reservation_id: Utf8<0, 256>
+    exp_fence_token: UInt64
+    has_grant: Bool
+    grant_swarm_id: Utf8<0, 256>
+    grant_task_name: Utf8<0, 256>
+    grant_task_id: Utf8<0, 256>
+    grant_protocol_id: Utf8<0, 256>
+    grant_worker_id: Utf8<0, 256>
+    grant_reservation_id: Utf8<0, 256>
+    grant_fence_token: UInt64
+    ctx_swarm_id: Utf8<0, 256>
+    ctx_task_name: Utf8<0, 256>
+end
+
+export record PairScopeItemIn
+    path: Utf8<0, 4096>
+    in_pre: Bool
+    in_post: Bool
+    pre_sha256: Utf8<0, 128>
+    post_sha256: Utf8<0, 128>
+    pre_size: Int64
+    post_size: Int64
+    pre_mode: UInt64
+    post_mode: UInt64
+    pre_dirty: Bool
+    post_dirty: Bool
+    post_spans: Seq<ByteSpan, 0, 256>
+    post_spans_too_many: Bool
+    in_owned: Bool
+    in_read: Bool
+end
+
+export record PairScopeOut
+    ok: Bool
+    error_msg: Utf8<0, 512>
+    skip_diff: Bool
+    untouched_inc: Int64
+    untouched_peer: Bool
+    kind: Utf8<0, 16>
+    dirty_preexist: Bool
+    spans_observed: Bool
+    spans: Seq<ByteSpan, 0, 256>
+    violation_code: Utf8<0, 32>
+    violation_msg: Utf8<0, 512>
+end
+
+export record TurnRouteIn
+    payload_empty: Bool
+    checks_count: Int64
+    action_norm: Utf8<0, 64>
+    action_too_long: Bool
+    action_utf8_ok: Bool
+    submit_review_set: Bool
+    submit_review_val: Bool
+    has_client: Bool
+    task_name_empty: Bool
+    report_hash_empty: Bool
+    bundle_sha_present: Bool
+    bundle_sha_valid_hex64: Bool
+end
+
+export record TurnRouteOut
+    ok: Bool
+    turn_action: Utf8<0, 32>
+    summary: Utf8<0, 128>
+    err_msg: Utf8<0, 256>
+    submit_review: Bool
+    mode: Utf8<0, 32>
+end
+
+export record GateAssessIn
+    task_name: Utf8<0, 128>
+    passed: Int64
+    total: Int64
+    has_req_failure: Bool
+    note: Utf8<0, 512>
+end
+
+export pure fn checkpoint_schema() -> Utf8<0, 32>
+    "conspectus/checkpoint/v1"
+end
+
+export pure fn bundle_schema() -> Utf8<0, 32>
+    "conspectus/bundle/v1"
+end
+
+export pure fn method_domain() -> Utf8<0, 32>
+    "nectere/conspectus/v1"
+end
+
+export pure fn evidence_slot() -> Utf8<0, 32>
+    "checkpoint"
+end
+
+export pure fn genesis_head() -> Utf8<0, 128>
+    "0000000000000000000000000000000000000000000000000000000000000000"
+end
+
+export pure fn empty_sha256() -> Utf8<0, 128>
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+end
+
+export pure fn max_file_bytes() -> Int64
+    4194304i64
+end
+
+export pure fn max_files() -> Int64
+    4096i64
+end
+
+export pure fn max_spans_per_file() -> Int64
+    256i64
+end
+
+pure fn ok_err() -> ConspectusErr
+    ConspectusErr { ok: true, code: "", message: "" }
+end
+
+pure fn fail_err(code: Utf8<0, 32>, msg: Utf8<0, 512>) -> ConspectusErr
+    ConspectusErr { ok: false, code: code, message: msg }
+end
+
+pure fn is_lower_hex_b(b: UInt8) -> Bool
+    (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+end
+
+pure fn is_hex64(s: Utf8<0, 128>, too_long: Bool, utf8_ok: Bool) -> Bool
+    if too_long || !utf8_ok || s.byte_len() != 64u64 then
+        return false
+    end
+    repeat max_iters 65 with i: UInt64 = 0u64
+        let ci: UInt64 = i
+        if ci >= 64u64 then
+            break true
+        end
+        let b: UInt8 = s.byte_at(ci).unwrap_or(0u8)
+        if !is_lower_hex_b(b) then
+            break false
+        end
+        continue(ci + 1u64)
+    end
+end
+
+pure fn cmp_utf8_lex(a: Utf8<0, 4096>, b: Utf8<0, 4096>) -> Int8
+    let na: UInt64 = a.byte_len()
+    let nb: UInt64 = b.byte_len()
+    let lim: UInt64 = if na < nb then na else nb end
+    repeat max_iters 4097 with i: UInt64 = 0u64
+        let ci: UInt64 = i
+        if ci >= lim then
+            if na < nb then
+                break -1i8
+            else
+                if na > nb then break 1i8 else break 0i8 end
+            end
+        end
+        let ba: UInt8 = a.byte_at(ci).unwrap_or(0u8)
+        let bb: UInt8 = b.byte_at(ci).unwrap_or(0u8)
+        if ba < bb then break -1i8 end
+        if ba > bb then break 1i8 end
+        continue(ci + 1u64)
+    end
+end
+
+pure fn has_disallowed_path_byte(p: Utf8<0, 4096>) -> Bool
+    let n: UInt64 = p.byte_len()
+    repeat max_iters 4097 with i: UInt64 = 0u64
+        let ci: UInt64 = i
+        if ci >= n then
+            break false
+        end
+        let b: UInt8 = p.byte_at(ci).unwrap_or(0u8)
+        if b == 0u8 || b == 92u8 || b == 58u8 then
+            break true
+        end
+        continue(ci + 1u64)
+    end
+end
+
+export pure fn validate_file_path_lexical(p: Utf8<0, 4096>, empty: Bool, too_long: Bool, utf8_ok: Bool, go_valid_path: Bool, has_ctl: Bool) -> ConspectusErr
+    if empty || too_long || !utf8_ok || !go_valid_path || has_ctl then
+        return fail_err("invalid_path", "conspectus: invalid or escaping file path")
+    end
+    if str_eq(p, "") || str_eq(p, ".") || has_disallowed_path_byte(p) then
+        return fail_err("invalid_path", "conspectus: invalid or escaping file path")
+    end
+    ok_err()
+end
+
+export pure fn validate_spans(spans: Seq<ByteSpan, 0, 256>, too_many: Bool, max_size: Int64) -> ConspectusErr
+    if too_many || spans.len() > 256u64 then
+        return fail_err("spans_limit", "conspectus: changed_spans count exceeds limit 256")
+    end
+    if max_size < 0i64 then
+        return fail_err("spans_bound", "conspectus: invalid file size bound for changed_spans")
+    end
+    let n: UInt64 = spans.len()
+    repeat max_iters 257 with i: UInt64 = 0u64, prev_end: Int64 = 0i64
+        let ci: UInt64 = i
+        let pe: Int64 = prev_end
+        if ci >= n then
+            break ok_err()
+        end
+        let s: ByteSpan = spans.get(ci).unwrap_or(ByteSpan { offset: -1i64, length: 0i64 })
+        if s.offset < 0i64 || s.length <= 0i64 then
+            break fail_err("span_invalid", "conspectus: invalid changed_span")
+        end
+        if s.offset > max_size || s.length > (max_size - s.offset) then
+            break fail_err("span_bound", "conspectus: changed_span exceeds file bound")
+        end
+        if ci > 0u64 && s.offset < pe then
+            break fail_err("span_overlap", "conspectus: unsorted or overlapping changed_spans")
+        end
+        continue(ci + 1u64, s.offset + s.length)
+    end
+end
+
+export pure fn chunk_common_prefix(a: Bytes<0, 65536>, b: Bytes<0, 65536>) -> Int64
+    let na: UInt64 = a.len()
+    let nb: UInt64 = b.len()
+    let min_len: UInt64 = if na < nb then na else nb end
+    repeat max_iters 65537 with i: UInt64 = 0u64
+        let ci: UInt64 = i
+        if ci >= min_len then
+            break (min_len as Int64)
+        end
+        let ba: UInt8 = a.at(ci).unwrap_or(0u8)
+        let bb: UInt8 = b.at(ci).unwrap_or(0u8)
+        if ba != bb then
+            break (ci as Int64)
+        end
+        continue(ci + 1u64)
+    end
+end
+
+export pure fn chunk_common_suffix(a: Bytes<0, 65536>, b: Bytes<0, 65536>, max_check: Int64) -> Int64
+    if max_check <= 0i64 then
+        return 0i64
+    end
+    let na: UInt64 = a.len()
+    let nb: UInt64 = b.len()
+    let min_ab: UInt64 = if na < nb then na else nb end
+    let max_u: UInt64 = max_check as UInt64
+    let lim: UInt64 = if max_u < min_ab then max_u else min_ab end
+    repeat max_iters 65537 with s: UInt64 = 0u64
+        let cs: UInt64 = s
+        if cs >= lim then
+            break (lim as Int64)
+        end
+        let ba: UInt8 = a.at(na - 1u64 - cs).unwrap_or(0u8)
+        let bb: UInt8 = b.at(nb - 1u64 - cs).unwrap_or(0u8)
+        if ba != bb then
+            break (cs as Int64)
+        end
+        continue(cs + 1u64)
+    end
+end
+
+export pure fn finalize_changed_range(len_before: Int64, len_after: Int64, common_prefix: Int64, common_suffix: Int64) -> ChangedRangeOut
+    if len_before < 0i64 || len_after < 0i64 || common_prefix < 0i64 || common_suffix < 0i64 then
+        return ChangedRangeOut { changed: false, offset: 0i64, length: 0i64 }
+    end
+    let max_len: Int64 = if len_before > len_after then len_before else len_after end
+    let length: Int64 = max_len - common_suffix - common_prefix
+    if length <= 0i64 then
+        return ChangedRangeOut { changed: false, offset: 0i64, length: 0i64 }
+    end
+    ChangedRangeOut { changed: true, offset: common_prefix, length: length }
+end
+
+export pure fn compute_changed_range_bounded(before: Bytes<0, 65536>, after: Bytes<0, 65536>) -> ChangedRangeOut
+    let nb: UInt64 = before.len()
+    let na: UInt64 = after.len()
+    let lb: Int64 = nb as Int64
+    let la: Int64 = na as Int64
+    let pref: Int64 = chunk_common_prefix(before, after)
+    let min_ab: Int64 = if lb < la then lb else la end
+    let max_suf: Int64 = min_ab - pref
+    let suf: Int64 = chunk_common_suffix(before, after, max_suf)
+    finalize_changed_range(lb, la, pref, suf)
+end
+
+pure fn validate_single_file(f: CheckpointFileIn, phase: Utf8<0, 32>, has_prev: Bool, prev_path: Utf8<0, 4096>) -> ConspectusErr
+    let perr: ConspectusErr = validate_file_path_lexical(f.path, f.path_empty, f.path_too_long, f.path_utf8_ok, f.path_go_valid, f.path_has_ctl)
+    if !perr.ok then
+        return perr
+    end
+    if has_prev && cmp_utf8_lex(f.path, prev_path) <= 0i8 then
+        return fail_err("unsorted_path", "conspectus: duplicate or unsorted file path")
+    end
+    if f.is_symlink then
+        return fail_err("symlink", "conspectus: symlink entry rejected")
+    end
+    if f.mode != 0u64 && (f.mode / 512u64) != 0u64 then
+        return fail_err("bad_mode", "conspectus: non-regular file mode rejected")
+    end
+    if f.size < 0i64 then
+        return fail_err("neg_size", "conspectus: negative file size")
+    end
+    if f.sha_empty || !is_hex64(f.sha256, f.sha_too_long, f.sha_utf8_ok) then
+        return fail_err("bad_sha", "conspectus: invalid file sha256")
+    end
+    let esha: Utf8<0, 128> = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    if f.size == 0i64 && !str_eq(f.sha256, esha) then
+        return fail_err("empty_sha", "conspectus: zero-byte file has non-empty sha256")
+    end
+    if f.size > 0i64 && str_eq(f.sha256, esha) then
+        return fail_err("nonempty_sha", "conspectus: non-empty file has empty-byte sha256")
+    end
+    if f.spans_too_many || f.spans.len() > 0u64 then
+        let bound: Int64 = if str_eq(phase, "pre") then f.size else 4611686018427387904i64 end
+        return validate_spans(f.spans, f.spans_too_many, bound)
+    end
+    ok_err()
+end
+
+export pure fn validate_checkpoint_structure(c: CheckpointStructIn) -> ConspectusErr
+    if c.is_nil then
+        return fail_err("nil", "conspectus: nil checkpoint")
+    end
+    if c.schema_too_long || !c.schema_utf8_ok || !str_eq(c.schema, "conspectus/checkpoint/v1") then
+        return fail_err("schema", "conspectus: schema must be \"conspectus/checkpoint/v1\"")
+    end
+    if c.phase_too_long || !c.phase_utf8_ok || (!str_eq(c.phase, "pre") && !str_eq(c.phase, "post")) then
+        return fail_err("phase", "conspectus: phase must be \"pre\" or \"post\"")
+    end
+    if c.lease_generation == 0u64 then
+        return fail_err("lease_gen", "conspectus: lease_generation must be > 0")
+    end
+    if !is_hex64(c.grant_digest, c.grant_digest_too_long, c.grant_digest_utf8_ok) then
+        return fail_err("grant_digest", "conspectus: grant_digest must be lowercase 64-hex SHA-256")
+    end
+    if c.sequence == 0u64 then
+        return fail_err("sequence", "conspectus: sequence must be > 0")
+    end
+    if !is_hex64(c.prev_head, c.prev_head_too_long, c.prev_head_utf8_ok) then
+        return fail_err("prev_head", "conspectus: prev_head must be lowercase 64-hex SHA-256")
+    end
+    if !c.observer_pub_key_empty && !is_hex64(c.observer_pub_key, c.observer_pub_key_too_long, c.observer_pub_key_utf8_ok) then
+        return fail_err("observer_key", "conspectus: observer_pub_key must be lowercase 64-hex")
+    end
+    if !c.files_present then
+        return fail_err("missing_files", "conspectus: files array is required")
+    end
+    if c.files_too_many || c.files.len() > 4096u64 then
+        return fail_err("files_limit", "conspectus: file count exceeds limit 4096")
+    end
+    if !c.observed_at_empty && !c.observed_at_rfc3339_ok then
+        return fail_err("observed_at", "conspectus: invalid observed_at timestamp")
+    end
+    let nf: UInt64 = c.files.len()
+    let empty_f: CheckpointFileIn = CheckpointFileIn {
+        path: "", path_empty: true, path_too_long: false, path_utf8_ok: true, path_go_valid: false, path_has_ctl: false,
+        sha256: "", sha_empty: true, sha_too_long: false, sha_utf8_ok: true, size: 0i64, mode: 0u64, is_symlink: false,
+        dirty_preexist: false, spans: [], spans_too_many: false,
+    }
+    repeat max_iters 4097 with i: UInt64 = 0u64, prev_p: Utf8<0, 4096> = ""
+        let ci: UInt64 = i
+        let pp: Utf8<0, 4096> = prev_p
+        if ci >= nf then
+            break ok_err()
+        end
+        let f: CheckpointFileIn = c.files.get(ci).unwrap_or(empty_f)
+        let ferr: ConspectusErr = validate_single_file(f, c.phase, ci > 0u64, pp)
+        if !ferr.ok then
+            break ferr
+        end
+        continue(ci + 1u64, f.path)
+    end
+end
+
+export pure fn verify_checkpoint_sig_and_head(in: VerifySigMetaIn) -> ConspectusErr
+    if in.is_nil || in.pub_len != 32i64 then
+        return fail_err("nil_or_pub", "conspectus: checkpoint and valid pinned Ed25519 observer public key are required")
+    end
+    if !is_hex64(in.history_head, in.history_head_too_long, in.history_head_utf8_ok) then
+        return fail_err("history_head", "conspectus: checkpoint history_head must be lowercase 64-hex SHA-256")
+    end
+    if !in.observer_pub_key_empty && (in.observer_pub_key_too_long || !in.observer_pub_key_utf8_ok || !str_eq(in.observer_pub_key, in.pinned_pub_hex)) then
+        return fail_err("observer_pin", "conspectus: checkpoint observer_pub_key does not match pinned observer key")
+    end
+    if !in.sig_verified then
+        return fail_err("sig_invalid", "conspectus: invalid Ed25519 checkpoint signature")
+    end
+    if !str_eq(in.history_head, in.computed_digest) then
+        return fail_err("digest_mismatch", "conspectus: checkpoint history_head mismatch")
+    end
+    ok_err()
+end
+
+export pure fn verify_chain_invariants(in: ChainMetaIn) -> ConspectusErr
+    if !str_eq(in.pre_phase, "pre") then
+        return fail_err("pre_phase", "conspectus: pre checkpoint phase mismatch, want \"pre\"")
+    end
+    if !str_eq(in.post_phase, "post") then
+        return fail_err("post_phase", "conspectus: post checkpoint phase mismatch, want \"post\"")
+    end
+    if in.post_seq <= in.pre_seq then
+        return fail_err("seq_order", "conspectus: post sequence must exceed pre sequence")
+    end
+    if !str_eq(in.expected_prev_head, "") && !str_eq(in.pre_prev_head, in.expected_prev_head) then
+        return fail_err("prev_head", "conspectus: pre prev_head mismatch")
+    end
+    if !str_eq(in.post_prev_head, in.pre_digest) then
+        return fail_err("broken_chain", "conspectus: broken history chain: post.prev_head != pre.digest")
+    end
+    if !str_eq(in.post_digest, in.expected_history_head) then
+        return fail_err("stale_head", "conspectus: stale or mismatched history_head")
+    end
+    if in.pre_lease_gen != in.expected_lease_gen || in.post_lease_gen != in.expected_lease_gen then
+        return fail_err("lease_gen", "conspectus: lease_generation mismatch")
+    end
+    if !str_eq(in.pre_grant_digest, in.expected_grant_digest) || !str_eq(in.post_grant_digest, in.expected_grant_digest) then
+        return fail_err("grant_digest", "conspectus: substituted or mismatched grant_digest")
+    end
+    ok_err()
+end
+
+pure fn check_pin_str(field_err: Utf8<0, 64>, expected: Utf8<0, 256>, actual: Utf8<0, 256>) -> ConspectusErr
+    if !str_eq(expected, "") && !str_eq(actual, expected) then
+        return fail_err("binding_mismatch", field_err)
+    end
+    ok_err()
+end
+
+export pure fn verify_metadata_bindings(b: BindingsIn) -> ConspectusErr
+    let e0: Bool = str_eq(b.pre_session, b.post_session) && str_eq(b.pre_swarm_id, b.post_swarm_id)
+    let e1: Bool = str_eq(b.pre_task_name, b.post_task_name) && str_eq(b.pre_task_id, b.post_task_id)
+    let e2: Bool = str_eq(b.pre_protocol_id, b.post_protocol_id) && str_eq(b.pre_worker_id, b.post_worker_id)
+    let e3: Bool = str_eq(b.pre_reservation_id, b.post_reservation_id) && (b.pre_fence_token == b.post_fence_token)
+    if !e0 || !e1 || !e2 || !e3 then
+        return fail_err("meta_differ", "conspectus: pre and post checkpoint metadata bindings differ")
+    end
+    let c0: ConspectusErr = check_pin_str("conspectus: session mismatch", b.exp_session, b.pre_session)
+    if !c0.ok then
+        return c0
+    end
+    let c1: ConspectusErr = check_pin_str("conspectus: swarm_id mismatch", b.exp_swarm_id, b.pre_swarm_id)
+    if !c1.ok then
+        return c1
+    end
+    let c2: ConspectusErr = check_pin_str("conspectus: task_name mismatch", b.exp_task_name, b.pre_task_name)
+    if !c2.ok then
+        return c2
+    end
+    let c3: ConspectusErr = check_pin_str("conspectus: task_id mismatch", b.exp_task_id, b.pre_task_id)
+    if !c3.ok then
+        return c3
+    end
+    let c4: ConspectusErr = check_pin_str("conspectus: protocol_id mismatch", b.exp_protocol_id, b.pre_protocol_id)
+    if !c4.ok then
+        return c4
+    end
+    let c5: ConspectusErr = check_pin_str("conspectus: worker_id mismatch", b.exp_worker_id, b.pre_worker_id)
+    if !c5.ok then
+        return c5
+    end
+    let c6: ConspectusErr = check_pin_str("conspectus: reservation_id mismatch", b.exp_reservation_id, b.pre_reservation_id)
+    if !c6.ok then
+        return c6
+    end
+    if b.has_grant then
+        let g0: ConspectusErr = check_pin_str("conspectus: grant.swarm_id mismatch", b.grant_swarm_id, b.pre_swarm_id)
+        if !g0.ok then
+            return g0
+        end
+        let g1: ConspectusErr = check_pin_str("conspectus: grant.task_name mismatch", b.grant_task_name, b.pre_task_name)
+        if !g1.ok then
+            return g1
+        end
+        let g2: ConspectusErr = check_pin_str("conspectus: grant.task_id mismatch", b.grant_task_id, b.pre_task_id)
+        if !g2.ok then
+            return g2
+        end
+        let g3: ConspectusErr = check_pin_str("conspectus: grant.protocol_id mismatch", b.grant_protocol_id, b.pre_protocol_id)
+        if !g3.ok then
+            return g3
+        end
+        let g4: ConspectusErr = check_pin_str("conspectus: grant.worker_id mismatch", b.grant_worker_id, b.pre_worker_id)
+        if !g4.ok then
+            return g4
+        end
+        let g5: ConspectusErr = check_pin_str("conspectus: grant.reservation_id mismatch", b.grant_reservation_id, b.pre_reservation_id)
+        if !g5.ok then
+            return g5
+        end
+    end
+    if !str_eq(b.ctx_swarm_id, "") && !str_eq(b.pre_swarm_id, "") && !str_eq(b.pre_swarm_id, b.ctx_swarm_id) then
+        return fail_err("ctx_swarm", "conspectus: swarm_id mismatch with turn context")
+    end
+    if !str_eq(b.ctx_task_name, "") && !str_eq(b.pre_task_name, "") && !str_eq(b.pre_task_name, b.ctx_task_name) then
+        return fail_err("ctx_task", "conspectus: task_name mismatch with turn context")
+    end
+    if b.exp_fence_token != 0u64 && b.pre_fence_token != b.exp_fence_token then
+        return fail_err("fence_token", "conspectus: fence_token mismatch")
+    end
+    if b.has_grant && b.grant_fence_token != 0u64 && b.pre_fence_token != b.grant_fence_token then
+        return fail_err("grant_fence", "conspectus: grant.fence_token mismatch")
+    end
+    ok_err()
+end
+
+pure fn empty_pair_scope_out(err_msg: Utf8<0, 512>) -> PairScopeOut
+    PairScopeOut {
+        ok: false, error_msg: err_msg, skip_diff: false, untouched_inc: 0i64, untouched_peer: false,
+        kind: "", dirty_preexist: false, spans_observed: false, spans: [], violation_code: "", violation_msg: "",
+    }
+end
+
+pure fn resolve_spans(observed: Seq<ByteSpan, 0, 256>, too_many: Bool, max_size: Int64) -> (Bool, Utf8<0, 512>, Seq<ByteSpan, 0, 256>, Bool)
+    if too_many || observed.len() > 0u64 then
+        let verr: ConspectusErr = validate_spans(observed, too_many, max_size)
+        if !verr.ok then
+            return (false, verr.message, [], false)
+        end
+        return (true, "", observed, true)
+    end
+    if max_size > 0i64 then
+        return (true, "", [ByteSpan { offset: 0i64, length: max_size }], false)
+    end
+    (true, "", [], false)
+end
+
+export pure fn eval_pair_scope_item(item: PairScopeItemIn) -> PairScopeOut
+    if !item.in_pre && item.in_post then
+        let sp: (Bool, Utf8<0, 512>, Seq<ByteSpan, 0, 256>, Bool) = resolve_spans(item.post_spans, item.post_spans_too_many, item.post_size)
+        if !sp.0 then
+            return empty_pair_scope_out(sp.1)
+        end
+        let vcode: Utf8<0, 32> = if item.in_read then "read_path_mutated" else if !item.in_owned then "out_of_scope_add" else "" end end
+        return PairScopeOut {
+            ok: true, error_msg: "", skip_diff: false, untouched_inc: 0i64, untouched_peer: false,
+            kind: "added", dirty_preexist: item.post_dirty, spans_observed: sp.3, spans: sp.2,
+            violation_code: vcode, violation_msg: vcode,
+        }
+    end
+    if item.in_pre && !item.in_post then
+        let sp_del: (Bool, Utf8<0, 512>, Seq<ByteSpan, 0, 256>, Bool) = resolve_spans([], false, item.pre_size)
+        let vcode: Utf8<0, 32> = if item.in_read then "read_path_mutated" else if !item.in_owned then "out_of_scope_delete" else "" end end
+        return PairScopeOut {
+            ok: true, error_msg: "", skip_diff: false, untouched_inc: 0i64, untouched_peer: false,
+            kind: "deleted", dirty_preexist: item.pre_dirty, spans_observed: false, spans: sp_del.2,
+            violation_code: vcode, violation_msg: vcode,
+        }
+    end
+    let same_sha: Bool = str_eq(item.pre_sha256, item.post_sha256)
+    if same_sha && item.pre_size != item.post_size then
+        return empty_pair_scope_out("conspectus: inconsistent sha256/size")
+    end
+    if same_sha && item.pre_size == item.post_size && item.pre_mode == item.post_mode then
+        if item.post_spans_too_many || item.post_spans.len() > 0u64 then
+            return empty_pair_scope_out("conspectus: non-empty changed_spans on unchanged file")
+        end
+        let is_peer: Bool = !item.in_owned || item.in_read || item.pre_dirty || item.post_dirty
+        return PairScopeOut {
+            ok: true, error_msg: "", skip_diff: true, untouched_inc: 1i64, untouched_peer: is_peer,
+            kind: "unchanged", dirty_preexist: false, spans_observed: false, spans: [],
+            violation_code: "", violation_msg: "",
+        }
+    end
+    let max_sz: Int64 = if item.pre_size > item.post_size then item.pre_size else item.post_size end
+    let sp_mod: (Bool, Utf8<0, 512>, Seq<ByteSpan, 0, 256>, Bool) = resolve_spans(item.post_spans, item.post_spans_too_many, max_sz)
+    if !sp_mod.0 then
+        return empty_pair_scope_out(sp_mod.1)
+    end
+    let dirty: Bool = item.pre_dirty || item.post_dirty
+    let vcode: Utf8<0, 32> = if item.in_read then "read_path_mutated" else if !item.in_owned then "out_of_scope_modify" else "" end end
+    PairScopeOut {
+        ok: true, error_msg: "", skip_diff: false, untouched_inc: 0i64, untouched_peer: false,
+        kind: "modified", dirty_preexist: dirty, spans_observed: sp_mod.3, spans: sp_mod.2,
+        violation_code: vcode, violation_msg: vcode,
+    }
+end
+
+export pure fn route_conspectus_turn(in: TurnRouteIn) -> TurnRouteOut
+    if in.payload_empty then
+        return TurnRouteOut { ok: false, turn_action: "fail_closed", summary: "conspectus-witness payload is required", err_msg: "conspectus-witness: payload is required (fail closed)", submit_review: false, mode: "" }
+    end
+    if in.action_too_long || !in.action_utf8_ok then
+        return TurnRouteOut { ok: false, turn_action: "error", summary: "unsupported conspectus-witness action", err_msg: "conspectus-witness: unsupported action", submit_review: false, mode: "" }
+    end
+    let empty_act: Bool = str_eq(in.action_norm, "")
+    if !empty_act && in.checks_count > 0i64 then
+        return TurnRouteOut { ok: false, turn_action: "fail_closed", summary: "cannot combine action and checks", err_msg: "conspectus-witness: cannot combine action and checks in one turn", submit_review: false, mode: "" }
+    end
+    if empty_act && in.checks_count <= 0i64 then
+        return TurnRouteOut { ok: false, turn_action: "fail_closed", summary: "action or checks is required", err_msg: "conspectus-witness: action or checks is required (fail closed)", submit_review: false, mode: "" }
+    end
+    if empty_act then
+        let sr: Bool = if in.submit_review_set then in.submit_review_val else in.has_client && !in.task_name_empty end
+        if sr && (!in.has_client || in.task_name_empty || in.report_hash_empty) then
+            return TurnRouteOut { ok: false, turn_action: "error", summary: "sidecar client, task_name, and expected_report_hash required for nex_witness_review", err_msg: "conspectus-witness: sidecar client, task_name, and expected_report_hash are required to submit nex_witness_review", submit_review: false, mode: "artifact_checks" }
+        end
+        return TurnRouteOut { ok: true, turn_action: "", summary: "", err_msg: "", submit_review: sr, mode: "artifact_checks" }
+    end
+    let is_inspect: Bool = str_eq(in.action_norm, "inspect") || str_eq(in.action_norm, "inspect_checkpoint")
+    let is_verify: Bool = str_eq(in.action_norm, "verify") || str_eq(in.action_norm, "verify_checkpoint")
+    if !is_inspect && !is_verify then
+        return TurnRouteOut { ok: false, turn_action: "error", summary: "unsupported conspectus-witness action", err_msg: "conspectus-witness: unsupported action", submit_review: false, mode: "" }
+    end
+    if is_inspect then
+        if in.submit_review_set && in.submit_review_val then
+            return TurnRouteOut { ok: false, turn_action: "fail_closed", summary: "inspect cannot submit witness review", err_msg: "conspectus-witness: inspect cannot submit nex_witness_review (use verify or verify_checkpoint)", submit_review: false, mode: "inspect" }
+        end
+        if in.bundle_sha_present && !in.bundle_sha_valid_hex64 then
+            return TurnRouteOut { ok: false, turn_action: "fail_closed", summary: "invalid expected_bundle_sha256 format", err_msg: "conspectus-witness: expected_bundle_sha256 must be lowercase 64-hex SHA-256", submit_review: false, mode: "inspect" }
+        end
+        return TurnRouteOut { ok: true, turn_action: "", summary: "", err_msg: "", submit_review: false, mode: "inspect" }
+    end
+    let sr_ver: Bool = if in.submit_review_set then in.submit_review_val else in.has_client && !in.task_name_empty end
+    if sr_ver && (!in.has_client || in.task_name_empty || in.report_hash_empty) then
+        return TurnRouteOut { ok: false, turn_action: "error", summary: "sidecar client, task_name, and expected_report_hash required for nex_witness_review", err_msg: "conspectus-witness: sidecar client, task_name, and expected_report_hash are required to submit nex_witness_review", submit_review: false, mode: "verify" }
+    end
+    if in.bundle_sha_present && !in.bundle_sha_valid_hex64 then
+        return TurnRouteOut { ok: false, turn_action: "fail_closed", summary: "invalid expected_bundle_sha256 format", err_msg: "conspectus-witness: expected_bundle_sha256 must be lowercase 64-hex SHA-256", submit_review: false, mode: "verify" }
+    end
+    TurnRouteOut { ok: true, turn_action: "", summary: "", err_msg: "", submit_review: sr_ver, mode: "verify" }
+end
+
+export pure fn spec_changed_range_case(kind: Int64) -> Int64
+    let sa: Utf8<0, 32> = if kind == 0i64 then "abcdef" else if kind == 1i64 then "abcXef" else "abc" end end
+    let sb: Utf8<0, 32> = if kind == 0i64 then "abcdef" else if kind == 1i64 then "abcYef" else "abZdef" end end
+    let r: ChangedRangeOut = compute_changed_range_bounded(str_to_bytes(sa), str_to_bytes(sb))
+    if !r.changed then -1i64 else (r.offset * 1000i64) + r.length end
+end
+
+export pure fn spec_span_valid(off: Int64, length: Int64, max_sz: Int64) -> Bool
+    validate_spans([ByteSpan { offset: off, length: length }], false, max_sz).ok
+end
+
+export pure fn spec_span_invariant(off: Int64) -> Bool
+    spec_span_valid(off, 5i64, 100i64) == (off >= 0i64 && off <= 95i64)
+end
+
+export pure fn spec_chain_ok(pre_seq: Int64, post_seq: Int64, broken: Bool) -> Bool
+    if pre_seq < 0i64 || post_seq < 0i64 then
+        return false
+    end
+    let h0: Utf8<0, 128> = genesis_head()
+    let h1: Utf8<0, 128> = "1111111111111111111111111111111111111111111111111111111111111111"
+    let h2: Utf8<0, 128> = "2222222222222222222222222222222222222222222222222222222222222222"
+    let gd: Utf8<0, 128> = "3333333333333333333333333333333333333333333333333333333333333333"
+    verify_chain_invariants(ChainMetaIn {
+        pre_phase: "pre", post_phase: "post", pre_seq: pre_seq as UInt64, post_seq: post_seq as UInt64,
+        expected_prev_head: h0, pre_prev_head: h0,
+        post_prev_head: if broken then h0 else h1 end,
+        pre_digest: h1, post_digest: h2, expected_history_head: h2,
+        pre_lease_gen: 1u64, post_lease_gen: 1u64, expected_lease_gen: 1u64,
+        pre_grant_digest: gd, post_grant_digest: gd, expected_grant_digest: gd,
+    }).ok
+end
+
+export pure fn spec_pair_scope_violation(in_owned: Bool, in_read: Bool) -> Utf8<0, 32>
+    let h1: Utf8<0, 128> = "1111111111111111111111111111111111111111111111111111111111111111"
+    let h2: Utf8<0, 128> = "2222222222222222222222222222222222222222222222222222222222222222"
+    eval_pair_scope_item(PairScopeItemIn {
+        path: "owned/a.go", in_pre: true, in_post: true, pre_sha256: h1, post_sha256: h2,
+        pre_size: 10i64, post_size: 12i64, pre_mode: 420u64, post_mode: 420u64,
+        pre_dirty: false, post_dirty: false, post_spans: [], post_spans_too_many: false,
+        in_owned: in_owned, in_read: in_read,
+    }).violation_code
+end
+
+export pure fn spec_pair_scope_is(in_owned: Bool, in_read: Bool, want: Utf8<0, 32>) -> Bool
+    str_eq(spec_pair_scope_violation(in_owned, in_read), want)
+end
+
+export pure fn spec_route_inspect_submit(sub: Bool) -> Bool
+    route_conspectus_turn(TurnRouteIn {
+        payload_empty: false, checks_count: 0i64, action_norm: "inspect_checkpoint",
+        action_too_long: false, action_utf8_ok: true,
+        submit_review_set: true, submit_review_val: sub,
+        has_client: true, task_name_empty: false, report_hash_empty: false,
+        bundle_sha_present: false, bundle_sha_valid_hex64: true,
+    }).ok
+end

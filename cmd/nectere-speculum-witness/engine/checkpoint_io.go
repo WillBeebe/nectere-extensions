@@ -22,6 +22,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/WillBeebe/nectere-extensions/cmd/nectere-speculum-witness/engine/internal/speculumw5/conspectus"
 	"github.com/WillBeebe/nectere/v2/exthelper"
 )
 
@@ -327,48 +328,71 @@ func conspectusDecodeBundleBytes(raw []byte, wantSHA string, calls int) (*Conspe
 }
 
 func conspectusVerifyBindings(pre, post *ConspectusCheckpoint, params ConspectusVerifyParams) error {
-	if pre.Session != post.Session || pre.SwarmID != post.SwarmID || pre.TaskName != post.TaskName ||
-		pre.TaskID != post.TaskID || pre.ProtocolID != post.ProtocolID || pre.WorkerID != post.WorkerID ||
-		pre.ReservationID != post.ReservationID || pre.FenceToken != post.FenceToken {
-		return errors.New("conspectus: pre and post checkpoint metadata bindings differ")
-	}
-	checks := [][3]string{
-		{"session", params.ExpectedSession, pre.Session},
-		{"swarm_id", params.ExpectedSwarmID, pre.SwarmID},
-		{"task_name", params.ExpectedTaskName, pre.TaskName},
-		{"task_id", params.ExpectedTaskID, pre.TaskID},
-		{"protocol_id", params.ExpectedProtocolID, pre.ProtocolID},
-		{"worker_id", params.ExpectedWorkerID, pre.WorkerID},
-		{"reservation_id", params.ExpectedReservationID, pre.ReservationID},
-	}
+	var in conspectus.BindingsIn
+	in.PreSession, in.PostSession = pre.Session, post.Session
+	in.PreSwarmId, in.PostSwarmId = pre.SwarmID, post.SwarmID
+	in.PreTaskName, in.PostTaskName = pre.TaskName, post.TaskName
+	in.PreTaskId, in.PostTaskId = pre.TaskID, post.TaskID
+	in.PreProtocolId, in.PostProtocolId = pre.ProtocolID, post.ProtocolID
+	in.PreWorkerId, in.PostWorkerId = pre.WorkerID, post.WorkerID
+	in.PreReservationId, in.PostReservationId = pre.ReservationID, post.ReservationID
+	in.PreFenceToken, in.PostFenceToken = pre.FenceToken, post.FenceToken
+	in.ExpSession, in.ExpSwarmId = params.ExpectedSession, params.ExpectedSwarmID
+	in.ExpTaskName, in.ExpTaskId = params.ExpectedTaskName, params.ExpectedTaskID
+	in.ExpProtocolId, in.ExpWorkerId = params.ExpectedProtocolID, params.ExpectedWorkerID
+	in.ExpReservationId, in.ExpFenceToken = params.ExpectedReservationID, params.ExpectedFenceToken
+	in.CtxSwarmId, in.CtxTaskName = params.ContextSwarmID, params.ContextTaskName
 	if params.Grant != nil {
-		checks = append(checks,
-			[3]string{"grant.swarm_id", strings.TrimSpace(params.Grant.SwarmID), pre.SwarmID},
-			[3]string{"grant.task_name", strings.TrimSpace(params.Grant.TaskName), pre.TaskName},
-			[3]string{"grant.task_id", strings.TrimSpace(params.Grant.TaskID), pre.TaskID},
-			[3]string{"grant.protocol_id", strings.TrimSpace(params.Grant.ProtocolID), pre.ProtocolID},
-			[3]string{"grant.worker_id", strings.TrimSpace(params.Grant.WorkerID), pre.WorkerID},
-			[3]string{"grant.reservation_id", strings.TrimSpace(params.Grant.ReservationID), pre.ReservationID},
-		)
+		in.HasGrant = true
+		in.GrantSwarmId = strings.TrimSpace(params.Grant.SwarmID)
+		in.GrantTaskName = strings.TrimSpace(params.Grant.TaskName)
+		in.GrantTaskId = strings.TrimSpace(params.Grant.TaskID)
+		in.GrantProtocolId = strings.TrimSpace(params.Grant.ProtocolID)
+		in.GrantWorkerId = strings.TrimSpace(params.Grant.WorkerID)
+		in.GrantReservationId = strings.TrimSpace(params.Grant.ReservationID)
+		in.GrantFenceToken = params.Grant.FenceToken
 	}
-	for _, c := range checks {
-		if c[1] != "" && c[2] != c[1] {
-			return fmt.Errorf("conspectus: %s mismatch: got %q want %q", c[0], c[2], c[1])
+	for _, s := range []string{
+		in.PreSession, in.PostSession, in.PreSwarmId, in.PostSwarmId, in.PreTaskName, in.PostTaskName,
+		in.PreTaskId, in.PostTaskId, in.PreProtocolId, in.PostProtocolId, in.PreWorkerId, in.PostWorkerId,
+		in.PreReservationId, in.PostReservationId, in.ExpSession, in.ExpSwarmId, in.ExpTaskName, in.ExpTaskId,
+		in.ExpProtocolId, in.ExpWorkerId, in.ExpReservationId, in.GrantSwarmId, in.GrantTaskName,
+		in.GrantTaskId, in.GrantProtocolId, in.GrantWorkerId, in.GrantReservationId, in.CtxSwarmId, in.CtxTaskName,
+	} {
+		if !utf8.ValidString(s) || len(s) > 256 {
+			return errors.New("conspectus: invalid or oversized checkpoint metadata binding")
 		}
 	}
-	if params.ContextSwarmID != "" && pre.SwarmID != "" && pre.SwarmID != params.ContextSwarmID {
-		return fmt.Errorf("conspectus: swarm_id mismatch: got %q want %q", pre.SwarmID, params.ContextSwarmID)
+	res, err := conspectus.TryVerifyMetadataBindings(in)
+	if err != nil {
+		return fariInternalError("conspectus", "VerifyMetadataBindings", err)
 	}
-	if params.ContextTaskName != "" && pre.TaskName != "" && pre.TaskName != params.ContextTaskName {
-		return fmt.Errorf("conspectus: task_name mismatch: got %q want %q", pre.TaskName, params.ContextTaskName)
-	}
-	if params.ExpectedFenceToken != 0 && pre.FenceToken != params.ExpectedFenceToken {
-		return fmt.Errorf("conspectus: fence_token mismatch: got %d want %d", pre.FenceToken, params.ExpectedFenceToken)
-	}
-	if params.Grant != nil && params.Grant.FenceToken != 0 && pre.FenceToken != params.Grant.FenceToken {
-		return fmt.Errorf("conspectus: grant.fence_token mismatch: got %d want %d", pre.FenceToken, params.Grant.FenceToken)
+	if !res.Ok {
+		return errors.New(res.Message)
 	}
 	return nil
+}
+
+func conspectusToFariSpans(spans []ConspectusByteRange) ([]conspectus.ByteSpan, bool) {
+	if len(spans) > conspectusMaxSpansPerFile {
+		return nil, true
+	}
+	out := make([]conspectus.ByteSpan, len(spans))
+	for i, s := range spans {
+		out[i] = conspectus.ByteSpan{Offset: s.Offset, Length: s.Length}
+	}
+	return out, false
+}
+
+func conspectusFromFariSpans(spans []conspectus.ByteSpan) []ConspectusByteRange {
+	if len(spans) == 0 {
+		return nil
+	}
+	out := make([]ConspectusByteRange, len(spans))
+	for i, s := range spans {
+		out[i] = ConspectusByteRange{Offset: s.Offset, Length: s.Length}
+	}
+	return out
 }
 
 func conspectusDiffAndCheckScope(pre, post *ConspectusCheckpoint, ownedPaths, readPaths []string, out *ConspectusVerifyResult) error {
@@ -391,85 +415,63 @@ func conspectusDiffAndCheckScope(pre, post *ConspectusCheckpoint, ownedPaths, re
 		preF, inPre := preMap[p]
 		postF, inPost := postMap[p]
 		inOwned, inRead := conspectusPathInScopes(p, ownedPaths), conspectusPathInScopes(p, readPaths)
-
-		var diff ConspectusFileDiff
-		switch {
-		case !inPre && inPost:
-			spans, observed, err := conspectusResolveSpans(postF.ChangedSpans, postF.Size, p)
-			if err != nil {
-				return err
-			}
-			diff = ConspectusFileDiff{
-				Path: p, Kind: "added", PostSHA256: postF.SHA256, PostSize: postF.Size,
-				ChangedSpans: spans, SpansObserved: observed, InOwnedPaths: inOwned, InReadPaths: inRead, DirtyPreexist: postF.DirtyPreexist,
-			}
+		fSpans, fSpansTooMany := conspectusToFariSpans(postF.ChangedSpans)
+		itemOut, ierr := conspectus.TryEvalPairScopeItem(conspectus.PairScopeItemIn{
+			Path: p, InPre: inPre, InPost: inPost,
+			PreSha256: preF.SHA256, PostSha256: postF.SHA256,
+			PreSize: preF.Size, PostSize: postF.Size,
+			PreMode: uint64(preF.Mode), PostMode: uint64(postF.Mode),
+			PreDirty: preF.DirtyPreexist, PostDirty: postF.DirtyPreexist,
+			PostSpans: fSpans, PostSpansTooMany: fSpansTooMany,
+			InOwned: inOwned, InRead: inRead,
+		})
+		if ierr != nil {
+			return fariInternalError("conspectus", "EvalPairScopeItem", ierr)
+		}
+		if !itemOut.Ok {
+			return fmt.Errorf("%s (%q)", itemOut.ErrorMsg, p)
+		}
+		if itemOut.UntouchedInc > 0 {
+			out.UntouchedFilesCount += int(itemOut.UntouchedInc)
+		}
+		if itemOut.UntouchedPeer {
+			out.UntouchedPeerPaths = append(out.UntouchedPeerPaths, p)
+		}
+		if itemOut.SkipDiff {
+			continue
+		}
+		spans := conspectusFromFariSpans(itemOut.Spans)
+		diff := ConspectusFileDiff{
+			Path: p, Kind: itemOut.Kind,
+			PreSHA256: preF.SHA256, PostSHA256: postF.SHA256,
+			PreSize: preF.Size, PostSize: postF.Size,
+			ChangedSpans: spans, SpansObserved: itemOut.SpansObserved,
+			InOwnedPaths: inOwned, InReadPaths: inRead,
+			DirtyPreexist: itemOut.DirtyPreexist,
+			Violation:     itemOut.ViolationCode,
+		}
+		switch itemOut.Kind {
+		case "added":
 			out.AddedPaths = append(out.AddedPaths, p)
-		case inPre && !inPost:
-			spans, _, _ := conspectusResolveSpans(nil, preF.Size, p)
-			diff = ConspectusFileDiff{
-				Path: p, Kind: "deleted", PreSHA256: preF.SHA256, PreSize: preF.Size,
-				ChangedSpans: spans, InOwnedPaths: inOwned, InReadPaths: inRead, DirtyPreexist: preF.DirtyPreexist,
-			}
+		case "deleted":
 			out.DeletedPaths = append(out.DeletedPaths, p)
-		default:
-			if preF.SHA256 == postF.SHA256 && preF.Size != postF.Size {
-				return fmt.Errorf("conspectus: inconsistent sha256/size on %q (%d vs %d)", p, preF.Size, postF.Size)
-			}
-			if preF.SHA256 == postF.SHA256 && preF.Size == postF.Size && preF.Mode == postF.Mode {
-				if len(postF.ChangedSpans) > 0 {
-					return fmt.Errorf("conspectus: non-empty changed_spans on unchanged file %q", p)
-				}
-				out.UntouchedFilesCount++
-				if !inOwned || inRead || preF.DirtyPreexist || postF.DirtyPreexist {
-					out.UntouchedPeerPaths = append(out.UntouchedPeerPaths, p)
-				}
-				continue
-			}
-			spans, observed, err := conspectusResolveSpans(postF.ChangedSpans, max(preF.Size, postF.Size), p)
-			if err != nil {
-				return err
-			}
-			diff = ConspectusFileDiff{
-				Path: p, Kind: "modified", PreSHA256: preF.SHA256, PostSHA256: postF.SHA256,
-				PreSize: preF.Size, PostSize: postF.Size, ChangedSpans: spans, SpansObserved: observed,
-				InOwnedPaths: inOwned, InReadPaths: inRead, DirtyPreexist: preF.DirtyPreexist || postF.DirtyPreexist,
-			}
+		case "modified":
 			out.ModifiedPaths = append(out.ModifiedPaths, p)
 		}
-		conspectusRecordScopeViolation(&diff, out)
+		if itemOut.ViolationCode != "" {
+			if itemOut.ViolationCode == "read_path_mutated" {
+				out.Violations = append(out.Violations, fmt.Sprintf("read_path_mutated: %s %s", itemOut.Kind, p))
+			} else {
+				suffix := ""
+				if itemOut.DirtyPreexist {
+					suffix = " (pre-existing dirty peer file)"
+				}
+				out.Violations = append(out.Violations, fmt.Sprintf("%s: %s%s", itemOut.ViolationCode, p, suffix))
+			}
+		}
 		out.Diffs = append(out.Diffs, diff)
 	}
 	return nil
-}
-
-func conspectusResolveSpans(observed []ConspectusByteRange, maxSize int64, filePath string) ([]ConspectusByteRange, bool, error) {
-	if len(observed) > 0 {
-		if err := conspectusValidateSpans(observed, maxSize, filePath); err != nil {
-			return nil, false, err
-		}
-		return slices.Clone(observed), true, nil
-	}
-	if maxSize > 0 {
-		return []ConspectusByteRange{{Offset: 0, Length: maxSize}}, false, nil
-	}
-	return nil, false, nil
-}
-
-func conspectusRecordScopeViolation(diff *ConspectusFileDiff, out *ConspectusVerifyResult) {
-	if diff.InReadPaths {
-		diff.Violation = "read_path_mutated"
-		out.Violations = append(out.Violations, fmt.Sprintf("read_path_mutated: %s %s", diff.Kind, diff.Path))
-		return
-	}
-	if !diff.InOwnedPaths {
-		verb := map[string]string{"added": "out_of_scope_add", "modified": "out_of_scope_modify", "deleted": "out_of_scope_delete"}[diff.Kind]
-		diff.Violation = verb
-		suffix := ""
-		if diff.DirtyPreexist {
-			suffix = " (pre-existing dirty peer file)"
-		}
-		out.Violations = append(out.Violations, fmt.Sprintf("%s: %s%s", verb, diff.Path, suffix))
-	}
 }
 
 func conspectusVerifyDiskState(workspaceRoot string, post *ConspectusCheckpoint, deletedPaths []string) error {
@@ -520,92 +522,68 @@ func conspectusVerifyDiskState(workspaceRoot string, post *ConspectusCheckpoint,
 	return nil
 }
 
+func conspectusHasCtlRune(p string) bool {
+	return strings.IndexFunc(p, func(r rune) bool { return unicode.IsControl(r) || unicode.Is(unicode.Cf, r) }) >= 0
+}
+
 func conspectusValidateCheckpointStructure(c *ConspectusCheckpoint) error {
-	switch {
-	case c.Schema != ConspectusCheckpointSchema:
-		return fmt.Errorf("conspectus: schema must be %q", ConspectusCheckpointSchema)
-	case c.Phase != "pre" && c.Phase != "post":
-		return fmt.Errorf("conspectus: phase must be \"pre\" or \"post\", got %q", c.Phase)
-	case c.LeaseGeneration == 0:
-		return errors.New("conspectus: lease_generation must be > 0")
-	case !isLowerHex64(c.GrantDigest):
-		return errors.New("conspectus: grant_digest must be lowercase 64-hex SHA-256")
-	case c.Sequence == 0:
-		return errors.New("conspectus: sequence must be > 0")
-	case !isLowerHex64(c.PrevHead):
-		return errors.New("conspectus: prev_head must be lowercase 64-hex SHA-256")
-	case c.ObserverPubKey != "" && !isLowerHex64(c.ObserverPubKey):
-		return errors.New("conspectus: observer_pub_key must be lowercase 64-hex")
-	case c.Files == nil:
-		return errors.New("conspectus: files array is required")
-	case len(c.Files) > conspectusMaxFiles:
-		return fmt.Errorf("conspectus: file count %d exceeds limit %d", len(c.Files), conspectusMaxFiles)
+	if c == nil {
+		return errors.New("conspectus: nil checkpoint")
 	}
+	scStr, _, scTooLong, scUTF8 := prepBoundedStr(c.Schema, 128)
+	phStr, _, phTooLong, phUTF8 := prepBoundedStr(c.Phase, 32)
+	gdStr, _, gdTooLong, gdUTF8 := prepBoundedStr(c.GrantDigest, 128)
+	hdStr, _, hdTooLong, hdUTF8 := prepBoundedStr(c.PrevHead, 128)
+	pkStr, pkEmpty, pkTooLong, pkUTF8 := prepBoundedStr(c.ObserverPubKey, 128)
+	obsOK := true
 	if c.ObservedAt != "" {
 		if _, err := time.Parse(time.RFC3339Nano, c.ObservedAt); err != nil {
 			return fmt.Errorf("conspectus: invalid observed_at timestamp: %w", err)
 		}
 	}
-	prevPath := ""
-	for i, f := range c.Files {
-		if err := conspectusValidateFilePath(f.Path); err != nil {
-			return err
-		}
-		if i > 0 && f.Path <= prevPath {
-			return fmt.Errorf("conspectus: duplicate or unsorted file path %q after %q", f.Path, prevPath)
-		}
-		prevPath = f.Path
-		switch {
-		case f.IsSymlink:
-			return fmt.Errorf("conspectus: symlink entry rejected at %q", f.Path)
-		case f.Mode != 0 && (os.FileMode(f.Mode)&^os.ModePerm) != 0:
-			return fmt.Errorf("conspectus: non-regular file mode %#o rejected at %q", f.Mode, f.Path)
-		case f.Size < 0:
-			return fmt.Errorf("conspectus: negative file size %d at %q", f.Size, f.Path)
-		case !isLowerHex64(f.SHA256):
-			return fmt.Errorf("conspectus: invalid sha256 at %q", f.Path)
-		case f.Size == 0 && f.SHA256 != conspectusEmptySHA256:
-			return fmt.Errorf("conspectus: zero-byte file %q has non-empty sha256", f.Path)
-		case f.Size > 0 && f.SHA256 == conspectusEmptySHA256:
-			return fmt.Errorf("conspectus: non-empty file %q has empty-byte sha256", f.Path)
-		}
-		if len(f.ChangedSpans) > 0 {
-			bound := int64(1 << 62)
-			if c.Phase == "pre" {
-				bound = f.Size
-			}
-			if err := conspectusValidateSpans(f.ChangedSpans, bound, f.Path); err != nil {
-				return err
+	filesTooMany := len(c.Files) > conspectusMaxFiles
+	var filesIn []conspectus.CheckpointFileIn
+	if !filesTooMany {
+		filesIn = make([]conspectus.CheckpointFileIn, len(c.Files))
+		for i, f := range c.Files {
+			pStr, pEmpty, pTooLong, pUTF8 := prepBoundedStr(f.Path, 4096)
+			sStr, sEmpty, sTooLong, sUTF8 := prepBoundedStr(f.SHA256, 128)
+			spIn, spTooMany := conspectusToFariSpans(f.ChangedSpans)
+			filesIn[i] = conspectus.CheckpointFileIn{
+				Path: pStr, PathEmpty: pEmpty, PathTooLong: pTooLong, PathUtf8Ok: pUTF8,
+				PathGoValid: fs.ValidPath(f.Path), PathHasCtl: conspectusHasCtlRune(f.Path),
+				Sha256: sStr, ShaEmpty: sEmpty, ShaTooLong: sTooLong, ShaUtf8Ok: sUTF8,
+				Size: f.Size, Mode: uint64(f.Mode), IsSymlink: f.IsSymlink, DirtyPreexist: f.DirtyPreexist,
+				Spans: spIn, SpansTooMany: spTooMany,
 			}
 		}
 	}
-	return nil
-}
-
-func conspectusValidateSpans(spans []ConspectusByteRange, maxSize int64, filePath string) error {
-	if len(spans) > conspectusMaxSpansPerFile {
-		return fmt.Errorf("conspectus: changed_spans count %d exceeds limit %d at %q", len(spans), conspectusMaxSpansPerFile, filePath)
+	res, err := conspectus.TryValidateCheckpointStructure(conspectus.CheckpointStructIn{
+		IsNil: false, Schema: scStr, SchemaUtf8Ok: scUTF8, SchemaTooLong: scTooLong,
+		Phase: phStr, PhaseUtf8Ok: phUTF8, PhaseTooLong: phTooLong,
+		LeaseGeneration: c.LeaseGeneration,
+		GrantDigest:     gdStr, GrantDigestUtf8Ok: gdUTF8, GrantDigestTooLong: gdTooLong,
+		Sequence: c.Sequence, PrevHead: hdStr, PrevHeadUtf8Ok: hdUTF8, PrevHeadTooLong: hdTooLong,
+		ObserverPubKey: pkStr, ObserverPubKeyEmpty: pkEmpty, ObserverPubKeyTooLong: pkTooLong, ObserverPubKeyUtf8Ok: pkUTF8,
+		ObservedAtEmpty: c.ObservedAt == "", ObservedAtRfc3339Ok: obsOK,
+		FilesPresent: c.Files != nil, Files: filesIn, FilesTooMany: filesTooMany,
+	})
+	if err != nil {
+		return fariInternalError("conspectus", "ValidateCheckpointStructure", err)
 	}
-	var prevEnd int64
-	for i, s := range spans {
-		if s.Offset < 0 || s.Length <= 0 {
-			return fmt.Errorf("conspectus: invalid changed_span (%d,+%d) at %q", s.Offset, s.Length, filePath)
-		}
-		if s.Offset > maxSize || s.Length > maxSize-s.Offset {
-			return fmt.Errorf("conspectus: changed_span (%d,+%d) exceeds file bound %d at %q", s.Offset, s.Length, maxSize, filePath)
-		}
-		if i > 0 && s.Offset < prevEnd {
-			return fmt.Errorf("conspectus: unsorted or overlapping changed_spans at %q", filePath)
-		}
-		prevEnd = s.Offset + s.Length
+	if !res.Ok {
+		return errors.New(res.Message)
 	}
 	return nil
 }
 
 func conspectusValidateFilePath(p string) error {
-	if p == "" || p == "." || !fs.ValidPath(p) || !utf8.ValidString(p) ||
-		strings.ContainsAny(p, "\\:") || strings.IndexByte(p, 0) >= 0 ||
-		strings.IndexFunc(p, func(r rune) bool { return unicode.IsControl(r) || unicode.Is(unicode.Cf, r) }) >= 0 {
+	pStr, pEmpty, pTooLong, pUTF8 := prepBoundedStr(p, 4096)
+	res, err := conspectus.TryValidateFilePathLexical(pStr, pEmpty, pTooLong, pUTF8, fs.ValidPath(p), conspectusHasCtlRune(p))
+	if err != nil {
+		return fariInternalError("conspectus", "ValidateFilePathLexical", err)
+	}
+	if !res.Ok {
 		return fmt.Errorf("conspectus: invalid or escaping file path %q", p)
 	}
 	return nil
@@ -859,21 +837,6 @@ func conspectusFormatSpans(spans []ConspectusByteRange) string {
 }
 
 func formatConspectusGateAssessment(taskName string, passed, total int, results []ArtifactCheckResult, note string) string {
-	var b strings.Builder
-	verdict := "APPROVE"
-	if slices.ContainsFunc(results, func(r ArtifactCheckResult) bool { return r.Required && !r.Passed }) {
-		verdict = "DISSENT"
-	}
-	fmt.Fprintf(&b, "%s (%s): %d/%d checks passed for %s.", verdict, conspectusAgentName, passed, total, firstNonEmpty(taskName, "target"))
-	if n := strings.TrimSpace(note); n != "" {
-		b.WriteString(" " + n)
-	}
-	for _, r := range results {
-		st := "FAIL"
-		if r.Passed {
-			st = "PASS"
-		}
-		fmt.Fprintf(&b, "\n- [%s] %s (%s, %dms): %s", st, r.Name, r.Kind, r.DurationMs, r.Detail)
-	}
-	return truncateString(b.String(), MaxAssessmentBytes)
+	dissent := slices.ContainsFunc(results, func(r ArtifactCheckResult) bool { return r.Required && !r.Passed })
+	return formatGateAssessmentForLabel(conspectusAgentName, taskName, passed, total, results, note, dissent)
 }

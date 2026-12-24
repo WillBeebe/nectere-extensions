@@ -1,0 +1,512 @@
+fari 5
+
+export application speculum_files_policy
+
+profile
+    name "speculum_files_policy"
+    max_loop_steps 2097152
+    max_alloc_bytes 33554432
+    max_call_depth 24
+end
+
+export record FilePolicyErr
+    ok: Bool
+    kind: Utf8<0, 32>
+    message: Utf8<0, 512>
+end
+
+export record ChunkDiffOut
+    equal: Bool
+    has_diff: Bool
+    diff_offset: Int64
+    next_offset: Int64
+end
+
+export record NormPathIn
+    raw_cleaned: Utf8<0, 4096>
+    raw_empty: Bool
+    raw_too_long: Bool
+    raw_utf8_ok: Bool
+    raw_is_abs: Bool
+    raw_is_local: Bool
+    raw_has_parent_prefix: Bool
+    rel_eval: Utf8<0, 4096>
+    rel_eval_empty: Bool
+    rel_eval_too_long: Bool
+    rel_eval_utf8_ok: Bool
+    rel_eval_err: Bool
+    rel_eval_is_local: Bool
+    rel_eval_has_parent_prefix: Bool
+    has_alt_root: Bool
+    rel_abs: Utf8<0, 4096>
+    rel_abs_empty: Bool
+    rel_abs_too_long: Bool
+    rel_abs_utf8_ok: Bool
+    rel_abs_err: Bool
+    rel_abs_is_local: Bool
+    rel_abs_has_parent_prefix: Bool
+end
+
+export record NormPathOut
+    ok: Bool
+    path: Utf8<0, 4096>
+    use_abs_root: Bool
+    kind: Utf8<0, 32>
+    message: Utf8<0, 512>
+end
+
+export record StrictJsonCheckIn
+    valid_utf8: Bool
+    has_top_token: Bool
+    has_trailing: Bool
+    depth: Int64
+    is_null: Bool
+    allow_null: Bool
+    has_key: Bool
+    key_is_string: Bool
+    key_is_lower: Bool
+    key_duplicate: Bool
+end
+
+export pure fn max_json_depth() -> Int64
+    64i64
+end
+
+export pure fn stream_chunk_size() -> Int64
+    65536i64
+end
+
+pure fn ok_err() -> FilePolicyErr
+    FilePolicyErr { ok: true, kind: "", message: "" }
+end
+
+pure fn fail_err(kind: Utf8<0, 32>, msg: Utf8<0, 512>) -> FilePolicyErr
+    FilePolicyErr { ok: false, kind: kind, message: msg }
+end
+
+pure fn is_lower_hex_byte(b: UInt8) -> Bool
+    (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+end
+
+pure fn has_byte(s: Utf8<0, 4096>, target: UInt8) -> Bool
+    let n: UInt64 = s.byte_len()
+    repeat max_iters 4097 with i: UInt64 = 0u64
+        let ci: UInt64 = i
+        if ci >= n then
+            break false
+        end
+        if s.byte_at(ci).unwrap_or(0u8) == target then
+            break true
+        end
+        continue(ci + 1u64)
+    end
+end
+
+export pure fn is_lower_hex_n(s: Utf8<0, 512>, want_len: Int64, s_empty: Bool, s_too_long: Bool, utf8_ok: Bool) -> Bool
+    if s_empty || s_too_long || !utf8_ok || want_len <= 0i64 || want_len > 512i64 then
+        return false
+    end
+    let want_u: UInt64 = want_len as UInt64
+    if s.byte_len() != want_u then
+        return false
+    end
+    repeat max_iters 513 with i: UInt64 = 0u64
+        let ci: UInt64 = i
+        if ci >= want_u then
+            break true
+        end
+        let b: UInt8 = s.byte_at(ci).unwrap_or(0u8)
+        if !is_lower_hex_byte(b) then
+            break false
+        end
+        continue(ci + 1u64)
+    end
+end
+
+export pure fn is_lower_hex64(s: Utf8<0, 128>, s_empty: Bool, s_too_long: Bool, utf8_ok: Bool) -> Bool
+    if s_empty || s_too_long || !utf8_ok || s.byte_len() != 64u64 then
+        return false
+    end
+    repeat max_iters 65 with i: UInt64 = 0u64
+        let ci: UInt64 = i
+        if ci >= 64u64 then
+            break true
+        end
+        let b: UInt8 = s.byte_at(ci).unwrap_or(0u8)
+        if !is_lower_hex_byte(b) then
+            break false
+        end
+        continue(ci + 1u64)
+    end
+end
+
+export pure fn is_strict_local_rel(rel: Utf8<0, 4096>, empty: Bool, too_long: Bool, utf8_ok: Bool, go_is_local: Bool, has_parent_prefix: Bool) -> Bool
+    if empty || too_long || !utf8_ok || !go_is_local || has_parent_prefix then
+        return false
+    end
+    if str_eq(rel, "") || str_eq(rel, ".") || str_eq(rel, "..") then
+        return false
+    end
+    if has_byte(rel, 0u8) then
+        return false
+    end
+    true
+end
+
+export pure fn eval_norm_path_policy(in: NormPathIn) -> NormPathOut
+    if in.raw_is_abs then
+        let eval_ok: Bool = !in.rel_eval_err && is_strict_local_rel(
+            in.rel_eval,
+            in.rel_eval_empty,
+            in.rel_eval_too_long,
+            in.rel_eval_utf8_ok,
+            in.rel_eval_is_local,
+            in.rel_eval_has_parent_prefix
+        )
+        if eval_ok then
+            return NormPathOut {
+                ok: true,
+                path: in.rel_eval,
+                use_abs_root: false,
+                kind: "",
+                message: "",
+            }
+        end
+        if in.has_alt_root then
+            let abs_ok: Bool = !in.rel_abs_err && is_strict_local_rel(
+                in.rel_abs,
+                in.rel_abs_empty,
+                in.rel_abs_too_long,
+                in.rel_abs_utf8_ok,
+                in.rel_abs_is_local,
+                in.rel_abs_has_parent_prefix
+            )
+            if abs_ok then
+                return NormPathOut {
+                    ok: true,
+                    path: in.rel_abs,
+                    use_abs_root: true,
+                    kind: "",
+                    message: "",
+                }
+            end
+        end
+        return NormPathOut {
+            ok: false,
+            path: "",
+            use_abs_root: false,
+            kind: "path_escape",
+            message: "is outside workspace root",
+        }
+    end
+    let rel_ok: Bool = is_strict_local_rel(
+        in.raw_cleaned,
+        in.raw_empty,
+        in.raw_too_long,
+        in.raw_utf8_ok,
+        in.raw_is_local,
+        in.raw_has_parent_prefix
+    )
+    if !rel_ok then
+        return NormPathOut {
+            ok: false,
+            path: "",
+            use_abs_root: false,
+            kind: "path_escape",
+            message: "escapes workspace root",
+        }
+    end
+    NormPathOut {
+        ok: true,
+        path: in.raw_cleaned,
+        use_abs_root: false,
+        kind: "",
+        message: "",
+    }
+end
+
+export pure fn compare_chunk_bytes(a: Bytes<0, 65536>, b: Bytes<0, 65536>, prior_diff: Bool, prior_offset: Int64, offset: Int64) -> ChunkDiffOut
+    let n_a: UInt64 = a.len()
+    let n_b: UInt64 = b.len()
+    let min_n: UInt64 = if n_a < n_b then n_a else n_b end
+    if offset < 0i64 then
+        return ChunkDiffOut { equal: false, has_diff: true, diff_offset: 0i64, next_offset: 0i64 }
+    end
+    let next_off: Int64 = offset + (min_n as Int64)
+    if prior_diff then
+        return ChunkDiffOut { equal: false, has_diff: true, diff_offset: prior_offset, next_offset: next_off }
+    end
+    let found_idx: Int64 = repeat max_iters 65537 with i: UInt64 = 0u64
+        let ci: UInt64 = i
+        if ci >= min_n then
+            break -1i64
+        end
+        let ba: UInt8 = a.at(ci).unwrap_or(0u8)
+        let bb: UInt8 = b.at(ci).unwrap_or(0u8)
+        if ba != bb then
+            break (ci as Int64)
+        end
+        continue(ci + 1u64)
+    end
+    if found_idx >= 0i64 then
+        return ChunkDiffOut {
+            equal: false,
+            has_diff: true,
+            diff_offset: offset + found_idx,
+            next_offset: next_off,
+        }
+    end
+    if n_a != n_b then
+        return ChunkDiffOut {
+            equal: false,
+            has_diff: true,
+            diff_offset: offset + (min_n as Int64),
+            next_offset: next_off,
+        }
+    end
+    ChunkDiffOut {
+        equal: true,
+        has_diff: false,
+        diff_offset: 0i64,
+        next_offset: next_off,
+    }
+end
+
+export pure fn check_bounded_file_size(reported_size: Int64, max_bytes: Int64, is_read_len: Bool) -> FilePolicyErr
+    if reported_size < 0i64 then
+        return fail_err("invalid", "negative file size")
+    end
+    if reported_size == 0i64 then
+        return fail_err("missing_data", "file is empty")
+    end
+    if max_bytes > 0i64 && reported_size > max_bytes then
+        if is_read_len then
+            return fail_err("too_large", "file read exceeds max bytes")
+        end
+        return fail_err("too_large", "file exceeds max bytes")
+    end
+    ok_err()
+end
+
+export pure fn check_strict_json_node(in: StrictJsonCheckIn) -> FilePolicyErr
+    if !in.valid_utf8 then
+        return fail_err("invalid_utf8", "invalid UTF-8")
+    end
+    if !in.has_top_token then
+        return fail_err("eof", "missing JSON token")
+    end
+    if in.depth < 0i64 || in.depth > 64i64 then
+        return fail_err("max_depth", "JSON nesting exceeds 64 levels")
+    end
+    if in.is_null && !in.allow_null then
+        return fail_err("null_forbidden", "null values are not allowed")
+    end
+    if in.has_key then
+        if !in.key_is_string then
+            return fail_err("key_type", "object key must be a string")
+        end
+        if !in.key_is_lower || in.key_duplicate then
+            return fail_err("key_invalid", "duplicate or non-lowercase JSON key")
+        end
+    end
+    if in.has_trailing then
+        return fail_err("trailing", "unexpected trailing JSON")
+    end
+    ok_err()
+end
+
+pure fn try_concat_256(a: Utf8<0, 256>, b: Utf8<0, 256>) -> Result<Utf8<0, 256>, Utf8<0, 64>>
+    let r: Result<Utf8<0, 256>, Unit> = a.concat(b)
+    match r
+        Ok(v) -> Ok(v)
+        Err(_) -> Err("utf8 concat overflow")
+    end
+end
+
+pure fn try_slice_256(s: Utf8<0, 256>, lo: UInt64, hi: UInt64) -> Result<Utf8<0, 256>, Utf8<0, 64>>
+    let r: Result<Utf8<0, 256>, Unit> = s.byte_slice(lo, hi)
+    match r
+        Ok(v) -> Ok(v)
+        Err(_) -> Err("utf8 slice failed")
+    end
+end
+
+pure fn unwrap_err_str_256(r: Result<Utf8<0, 256>, Utf8<0, 64>>) -> Utf8<0, 64>
+    match r
+        Ok(_) -> ""
+        Err(e) -> e
+    end
+end
+
+pure fn unwrap_ok_str_256(r: Result<Utf8<0, 256>, Utf8<0, 64>>) -> Utf8<0, 256>
+    match r
+        Ok(v) -> v
+        Err(_) -> ""
+    end
+end
+
+pure fn result_is_ok_256(r: Result<Utf8<0, 256>, Utf8<0, 64>>) -> Bool
+    match r
+        Ok(_) -> true
+        Err(_) -> false
+    end
+end
+
+pure fn append_lower_ascii_step(trimmed: Utf8<0, 256>, cur_out: Utf8<0, 256>, cur_rs: UInt64, ci: UInt64, b: UInt8) -> Result<Utf8<0, 256>, Utf8<0, 64>>
+    let alpha: Utf8<0, 32> = "abcdefghijklmnopqrstuvwxyz"
+    let seg_res: Result<Utf8<0, 256>, Utf8<0, 64>> = if ci > cur_rs then
+        try_slice_256(trimmed, cur_rs, ci)
+    else
+        Ok("")
+    end
+    if !result_is_ok_256(seg_res) then
+        return Err(unwrap_err_str_256(seg_res))
+    end
+    let seg: Utf8<0, 256> = unwrap_ok_str_256(seg_res)
+    let idx: UInt64 = (b - 65u8) as UInt64
+    let ch_raw: Result<Utf8<0, 256>, Unit> = alpha.byte_slice(idx, idx + 1u64)
+    let ch_ok: Bool = match ch_raw
+        Ok(_) -> true
+        Err(_) -> false
+    end
+    if !ch_ok then
+        return Err("lower_ascii slice failed")
+    end
+    let ch: Utf8<0, 256> = match ch_raw
+        Ok(v) -> v
+        Err(_) -> ""
+    end
+    let o1_res: Result<Utf8<0, 256>, Utf8<0, 64>> = try_concat_256(cur_out, seg)
+    if !result_is_ok_256(o1_res) then
+        return Err(unwrap_err_str_256(o1_res))
+    end
+    try_concat_256(unwrap_ok_str_256(o1_res), ch)
+end
+
+export pure fn peek_action_normalize(raw_action: Utf8<0, 256>, too_long: Bool, utf8_ok: Bool) -> Result<Utf8<0, 256>, Utf8<0, 64>>
+    if too_long || !utf8_ok then
+        return Err("invalid action encoding or length")
+    end
+    let trimmed: Utf8<0, 256> = raw_action.trim()
+    let n: UInt64 = trimmed.byte_len()
+    let acc_res: Result<(Utf8<0, 256>, UInt64), Utf8<0, 64>> = repeat max_iters 257 with i: UInt64 = 0u64, rs: UInt64 = 0u64, out: Utf8<0, 256> = ""
+        let ci: UInt64 = i
+        let cur_rs: UInt64 = rs
+        let cur_out: Utf8<0, 256> = out
+        if ci >= n then
+            break Ok((cur_out, cur_rs))
+        end
+        let b: UInt8 = trimmed.byte_at(ci).unwrap_or(0u8)
+        if b >= 65u8 && b <= 90u8 then
+            let step: Result<Utf8<0, 256>, Utf8<0, 64>> = append_lower_ascii_step(trimmed, cur_out, cur_rs, ci, b)
+            if !result_is_ok_256(step) then
+                break Err(unwrap_err_str_256(step))
+            end
+            continue(ci + 1u64, ci + 1u64, unwrap_ok_str_256(step))
+        else
+            continue(ci + 1u64, cur_rs, cur_out)
+        end
+    end
+    let pair_ok: Bool = match acc_res
+        Ok(_) -> true
+        Err(_) -> false
+    end
+    if !pair_ok then
+        let emsg: Utf8<0, 64> = match acc_res
+            Ok(_) -> ""
+            Err(e) -> e
+        end
+        return Err(emsg)
+    end
+    let pair: (Utf8<0, 256>, UInt64) = match acc_res
+        Ok(p) -> p
+        Err(_) -> ("", 0u64)
+    end
+    if n > pair.1 then
+        let tail_res: Result<Utf8<0, 256>, Utf8<0, 64>> = try_slice_256(trimmed, pair.1, n)
+        if !result_is_ok_256(tail_res) then
+            return Err(unwrap_err_str_256(tail_res))
+        end
+        return try_concat_256(pair.0, unwrap_ok_str_256(tail_res))
+    end
+    Ok(pair.0)
+end
+
+export pure fn spec_peek_action_val(raw_action: Utf8<0, 256>, too_long: Bool, utf8_ok: Bool) -> Utf8<0, 256>
+    match peek_action_normalize(raw_action, too_long, utf8_ok)
+        Ok(v) -> v
+        Err(_) -> "__ERR__"
+    end
+end
+
+export pure fn count_lines_bounded(s: Utf8<0, 65536>, utf8_ok: Bool) -> Result<Int64, Utf8<0, 64>>
+    if !utf8_ok then
+        return Err("invalid UTF-8")
+    end
+    let n: UInt64 = s.byte_len()
+    if n == 0u64 then
+        return Ok(0i64)
+    end
+    let eff_len: UInt64 = if s.byte_at(n - 1u64).unwrap_or(0u8) == 10u8 then n - 1u64 else n end
+    let nl_count: Int64 = repeat max_iters 65537 with i: UInt64 = 0u64, cnt: Int64 = 0i64
+        let ci: UInt64 = i
+        if ci >= eff_len then
+            break cnt
+        end
+        let b: UInt8 = s.byte_at(ci).unwrap_or(0u8)
+        let next_cnt: Int64 = if b == 10u8 then cnt + 1i64 else cnt end
+        continue(ci + 1u64, next_cnt)
+    end
+    Ok(nl_count + 1i64)
+end
+
+export pure fn spec_count_lines_val(s: Utf8<0, 65536>, utf8_ok: Bool) -> Int64
+    match count_lines_bounded(s, utf8_ok)
+        Ok(v) -> v
+        Err(_) -> -1i64
+    end
+end
+
+export pure fn spec_strict_json_depth_ok(d: Int64, allow_null: Bool, is_null: Bool, dup_key: Bool) -> Bool
+    check_strict_json_node(StrictJsonCheckIn {
+        valid_utf8: true,
+        has_top_token: true,
+        has_trailing: false,
+        depth: d,
+        is_null: is_null,
+        allow_null: allow_null,
+        has_key: dup_key,
+        key_is_string: true,
+        key_is_lower: !dup_key,
+        key_duplicate: dup_key,
+    }).ok
+end
+
+export pure fn spec_depth_invariant(d: Int64) -> Bool
+    spec_strict_json_depth_ok(d, true, false, false) == (d >= 0i64 && d <= 64i64)
+end
+
+export pure fn spec_hex_len_invariant(n: Int64) -> Bool
+    is_lower_hex_n("0123", n, false, false, true) == (n == 4i64)
+end
+
+export pure fn spec_is_hex64_valid(s: Utf8<0, 128>) -> Bool
+    is_lower_hex64(s, false, false, true)
+end
+
+export pure fn spec_size_ok(reported: Int64, max_bytes: Int64) -> Bool
+    check_bounded_file_size(reported, max_bytes, false).ok
+end
+
+export pure fn spec_peek_action_is(raw_action: Utf8<0, 256>, too_long: Bool, utf8_ok: Bool, want: Utf8<0, 256>) -> Bool
+    str_eq(spec_peek_action_val(raw_action, too_long, utf8_ok), want)
+end
+
+export pure fn spec_chunk_diff_case(kind: Int64) -> Int64
+    let sa: Utf8<0, 64> = if kind == 1i64 then "abx" else "abc" end
+    let sb: Utf8<0, 64> = if kind == 0i64 then "abc" else if kind == 1i64 then "aby" else "ab" end end
+    let a: Bytes<0, 65536> = str_to_bytes(sa)
+    let b: Bytes<0, 65536> = str_to_bytes(sb)
+    let res: ChunkDiffOut = compare_chunk_bytes(a, b, false, 0i64, 10i64)
+    if res.has_diff then res.diff_offset else -1i64 end
+end
