@@ -19,6 +19,8 @@ scenario forma_policy_boundary_checks
     assert valid_recipe spec_forma_recipe_valid("go1.26.0", false) == true
     assert empty_go spec_forma_recipe_valid("", false) == false
     assert ws_go spec_forma_recipe_valid(" go1.26.0 ", false) == false
+    assert oversized_ws_go spec_forma_go_version_oversized(true) == false
+    assert oversized_trimmed_go spec_forma_go_version_oversized(false) == true
     assert cgo_on spec_forma_recipe_valid("go1.26.0", true) == false
     assert size_zero spec_forma_pre_ok(0) == true
     assert size_cap spec_forma_pre_ok(65536) == true

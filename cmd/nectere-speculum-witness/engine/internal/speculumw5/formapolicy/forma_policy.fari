@@ -28,6 +28,7 @@ export record FormaRecipeIn
     go_version_empty: Bool
     go_version_too_long: Bool
     go_version_utf8_ok: Bool
+    go_version_has_trim_ws: Bool
     goos: Utf8<0, 64>
     goos_empty: Bool
     goos_too_long: Bool
@@ -110,7 +111,7 @@ export pure fn validate_forma_recipe(r: FormaRecipeIn) -> FormaPolicyErr
     if !is_hex64(r.source_sha256, r.source_empty, r.source_too_long, r.source_utf8_ok) then
         return err_forma("source_sha256", "forma.recipe/v1: source_sha256 must be lowercase 64-hex SHA-256")
     end
-    if r.go_version_empty || !r.go_version_utf8_ok then
+    if r.go_version_empty || !r.go_version_utf8_ok || r.go_version_has_trim_ws then
         return err_forma("go_version", "forma.recipe/v1: go_version must be non-empty without surrounding whitespace")
     end
     if !r.go_version_too_long then
@@ -185,7 +186,7 @@ pure fn make_sample_recipe(go_ver: Utf8<0, 128>, cgo: Bool) -> FormaRecipeIn
     FormaRecipeIn {
         schema: "forma.recipe/v1", schema_empty: false, schema_too_long: false, schema_utf8_ok: true,
         source_sha256: h, source_empty: false, source_too_long: false, source_utf8_ok: true,
-        go_version: go_ver, go_version_empty: str_eq(go_ver, ""), go_version_too_long: false, go_version_utf8_ok: true,
+        go_version: go_ver, go_version_empty: str_eq(go_ver, ""), go_version_too_long: false, go_version_utf8_ok: true, go_version_has_trim_ws: !str_eq(go_ver.trim(), go_ver),
         goos: "linux", goos_empty: false, goos_too_long: false, goos_utf8_ok: true,
         goarch: "amd64", goarch_empty: false, goarch_too_long: false, goarch_utf8_ok: true,
         goamd64: "v1", goamd64_empty: false, goamd64_too_long: false, goamd64_utf8_ok: true,
@@ -201,6 +202,21 @@ end
 
 export pure fn spec_forma_recipe_valid(go_ver: Utf8<0, 128>, cgo: Bool) -> Bool
     validate_forma_recipe(make_sample_recipe(go_ver, cgo)).ok
+end
+
+export pure fn spec_forma_go_version_oversized(has_ws: Bool) -> Bool
+    let h: Utf8<0, 128> = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    validate_forma_recipe(FormaRecipeIn {
+        schema: "forma.recipe/v1", schema_empty: false, schema_too_long: false, schema_utf8_ok: true,
+        source_sha256: h, source_empty: false, source_too_long: false, source_utf8_ok: true,
+        go_version: "", go_version_empty: false, go_version_too_long: true, go_version_utf8_ok: true, go_version_has_trim_ws: has_ws,
+        goos: "linux", goos_empty: false, goos_too_long: false, goos_utf8_ok: true,
+        goarch: "amd64", goarch_empty: false, goarch_too_long: false, goarch_utf8_ok: true,
+        goamd64: "v1", goamd64_empty: false, goamd64_too_long: false, goamd64_utf8_ok: true,
+        cgo_enabled: false,
+        build_flags: ["-trimpath", "-buildvcs=false", "-ldflags=-buildid="],
+        build_flags_too_many: false, build_flags_any_too_long: false,
+    }).ok
 end
 
 export pure fn spec_forma_post_ok(canon: Bool, exp_digest: Utf8<0, 128>, exp_src: Utf8<0, 128>) -> Bool

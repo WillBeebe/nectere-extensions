@@ -90,12 +90,26 @@ func runArtifactChecksTurn(ctx context.Context, client exthelper.SidecarClient, 
 		results = append(results, res)
 		tallyIn = append(tallyIn, speculumcore.CheckTallyItemIn{Required: res.Required, Passed: res.Passed})
 	}
-	tally, err := speculumcore.TryEvalChecksTally(tallyIn, len(tallyIn) > 1024)
-	if err != nil {
-		return exthelper.TurnResponse{Action: "error", Summary: "fari tally failed"}, fariInternalError("speculumcore", "EvalChecksTally", err)
+	var tally speculumcore.CheckTallyOut
+	if len(tallyIn) == 0 {
+		var err error
+		tally, err = speculumcore.TryEvalChecksTally(nil, false)
+		if err != nil {
+			return exthelper.TurnResponse{Action: "error", Summary: "fari tally failed"}, fariInternalError("speculumcore", "EvalChecksTally", err)
+		}
+	} else {
+		tally = speculumcore.CheckTallyOut{Ok: true, Verdict: "APPROVE"}
+		for start := 0; start < len(tallyIn); start += 1024 {
+			end := min(start+1024, len(tallyIn))
+			var err error
+			tally, err = speculumcore.TryEvalChecksTallyChunk(tally, tallyIn[start:end])
+			if err != nil {
+				return exthelper.TurnResponse{Action: "error", Summary: "fari tally failed"}, fariInternalError("speculumcore", "EvalChecksTallyChunk", err)
+			}
+		}
 	}
 	if !tally.Ok {
-		return exthelper.TurnResponse{Action: "error", Summary: "checks count exceeds limit"}, fmt.Errorf("%s: checks count exceeds 1024", errPrefix)
+		return exthelper.TurnResponse{Action: "error", Summary: "fari tally failed"}, fmt.Errorf("%s: checks tally failed", errPrefix)
 	}
 	passedCount := int(tally.Passed)
 	failedCount := int(tally.Total - tally.Passed)

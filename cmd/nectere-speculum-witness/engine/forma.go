@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/WillBeebe/nectere-extensions/cmd/nectere-speculum-witness/engine/internal/speculumw5/formapolicy"
@@ -42,7 +43,7 @@ func toFariFormaRecipe(r FormaRecipe) formapolicy.FormaRecipeIn {
 	return formapolicy.FormaRecipeIn{
 		Schema: schema, SchemaEmpty: schemaEmpty, SchemaTooLong: schemaTooLong, SchemaUtf8Ok: schemaUTF8,
 		SourceSha256: src, SourceEmpty: srcEmpty, SourceTooLong: srcTooLong, SourceUtf8Ok: srcUTF8,
-		GoVersion: gv, GoVersionEmpty: gvEmpty, GoVersionTooLong: gvTooLong, GoVersionUtf8Ok: gvUTF8,
+		GoVersion: gv, GoVersionEmpty: gvEmpty, GoVersionTooLong: gvTooLong, GoVersionUtf8Ok: gvUTF8, GoVersionHasTrimWs: strings.TrimSpace(r.GoVersion) != r.GoVersion,
 		Goos: goos, GoosEmpty: goosEmpty, GoosTooLong: goosTooLong, GoosUtf8Ok: goosUTF8,
 		Goarch: goarch, GoarchEmpty: goarchEmpty, GoarchTooLong: goarchTooLong, GoarchUtf8Ok: goarchUTF8,
 		Goamd64: goamd64, Goamd64Empty: goamd64Empty, Goamd64TooLong: goamd64TooLong, Goamd64Utf8Ok: goamd64UTF8,

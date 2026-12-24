@@ -28,5 +28,6 @@ scenario speculum_core_boundary_checks
     assert pre_shared_combo spec_precheck_ok(false, true, false, false, true) == false
     assert tally_req_fail spec_tally_dissent(true, false) == true
     assert tally_opt_fail spec_tally_dissent(false, false) == false
+    assert tally_chunk_merge spec_tally_chunk_merge() == true
     assert dedup_three spec_dedup_count() == 3
 end

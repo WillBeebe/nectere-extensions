@@ -343,6 +343,15 @@ export pure fn eval_checks_tally(items: Seq<CheckTallyItemIn, 0, 1024>, too_many
     CheckTallyOut { ok: true, passed: res.0, total: total, dissent: dissent, verdict: verdict }
 end
 
+export pure fn eval_checks_tally_chunk(acc: CheckTallyOut, items: Seq<CheckTallyItemIn, 0, 1024>) -> CheckTallyOut
+    let part: CheckTallyOut = eval_checks_tally(items, false)
+    let passed: Int64 = acc.passed + part.passed
+    let total: Int64 = acc.total + part.total
+    let dissent: Bool = acc.dissent || part.dissent
+    let verdict: Utf8<0, 16> = if dissent then "DISSENT" else "APPROVE" end
+    CheckTallyOut { ok: acc.ok && part.ok, passed: passed, total: total, dissent: dissent, verdict: verdict }
+end
+
 export pure fn evaluate_role_attestation_pins(in: RoleAttPinsIn) -> RoleAttPinsOut
     if !in.verify_ok then
         return RoleAttPinsOut { ok: false, source_mismatch: false, recipe_mismatch: false, challenge_failed: false, challenge_code: "" }
@@ -494,6 +503,12 @@ end
 
 export pure fn spec_tally_dissent(req: Bool, passed: Bool) -> Bool
     eval_checks_tally([CheckTallyItemIn { required: req, passed: passed }], false).dissent
+end
+
+export pure fn spec_tally_chunk_merge() -> Bool
+    let c1: CheckTallyOut = eval_checks_tally([CheckTallyItemIn { required: false, passed: true }], false)
+    let c2: CheckTallyOut = eval_checks_tally_chunk(c1, [CheckTallyItemIn { required: true, passed: false }])
+    c2.ok && c2.passed == 1i64 && c2.total == 2i64 && c2.dissent && str_eq(c2.verdict, "DISSENT")
 end
 
 export pure fn spec_dedup_count() -> Int64

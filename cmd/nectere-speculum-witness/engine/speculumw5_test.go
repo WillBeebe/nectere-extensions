@@ -130,9 +130,117 @@ func TestSpeculumW5BoundaryGuardsAndTryAdapters(t *testing.T) {
 	if err != nil || resp.Action != "approve" {
 		t.Fatalf("inline artifact_check failed: action=%s err=%v", resp.Action, err)
 	}
-	codesRes, err := speculumcore.TryDedupReasonCodes([]string{"a", "b", "a", "c"}, false)
+	codesRes, err := speculumcore.TryDedupReasonCodes([]string{"a", "b", "a", "", "c"}, false)
 	if err != nil || !codesRes.Ok || len(codesRes.Val) != 3 {
 		t.Fatalf("TryDedupReasonCodes unexpected: res=%+v err=%v", codesRes, err)
+	}
+}
+
+func TestSpeculumW5ReworkRegressions(t *testing.T) {
+	// 1. 1025 inline ArtifactCheckSpec items must tally cleanly without F5-BOUND trap or 1024 cap.
+	eng := NewSpeculumWitnessEngine()
+	checks := make([]ArtifactCheckSpec, 1025)
+	for i := range checks {
+		checks[i] = ArtifactCheckSpec{
+			Name:          "inline",
+			Kind:          "artifact_check",
+			InlineContent: "ok",
+		}
+	}
+	resp, err := eng.HandleTurn(context.Background(), nil, exthelper.ExecAuthEnvelope{}, exthelper.TurnRequest{
+		Payload: mustMarshalTestJSON(t, SpeculumWitnessPayload{Checks: checks}),
+	})
+	if err != nil || resp.Action != "approve" {
+		t.Fatalf("1025 passing checks failed: action=%s err=%v", resp.Action, err)
+	}
+	out, ok := resp.Data.(ArtifactWitnessResult)
+	if !ok || out.ChecksTotal != 1025 || out.ChecksPassed != 1025 || out.ChecksFailed != 0 || out.Dissent {
+		t.Fatalf("unexpected 1025-check result: %+v", resp.Data)
+	}
+
+	checks[1024].MustContain = []string{"missing"}
+	respFail, err := eng.HandleTurn(context.Background(), nil, exthelper.ExecAuthEnvelope{}, exthelper.TurnRequest{
+		Payload: mustMarshalTestJSON(t, SpeculumWitnessPayload{Checks: checks}),
+	})
+	if err != nil || respFail.Action != "dissent" {
+		t.Fatalf("1025 checks with 1 required failure failed: action=%s err=%v", respFail.Action, err)
+	}
+	outFail, ok := respFail.Data.(ArtifactWitnessResult)
+	if !ok || outFail.ChecksTotal != 1025 || outFail.ChecksPassed != 1024 || outFail.ChecksFailed != 1 || !outFail.Dissent {
+		t.Fatalf("unexpected 1025-check failure result: %+v", respFail.Data)
+	}
+
+	zeroResp, err := runArtifactChecksTurn(context.Background(), nil, "", "", "", nil, nil, nil, "", false, AgentName, "speculum-witness")
+	if err != nil || zeroResp.Action != "approve" {
+		t.Fatalf("0 checks tally failed: action=%s err=%v", zeroResp.Action, err)
+	}
+
+	// 2. Oversized go_version (>1024 bytes) must still reject surrounding/all whitespace.
+	h := strings.Repeat("a", 64)
+	wsRecipe := FormaRecipe{
+		Schema: FormaRecipeSchema, SourceSHA256: h, GoVersion: strings.Repeat(" ", 1025),
+		GOOS: "linux", GOARCH: "amd64", GOAMD64: "v1", CGOEnabled: false,
+		BuildFlags: []string{"-trimpath", "-buildvcs=false", "-ldflags=-buildid="},
+	}
+	if err := wsRecipe.Validate(); err == nil {
+		t.Fatalf("1025-space go_version must fail Validate()")
+	}
+	rawWS, err := json.Marshal(wsRecipe)
+	if err != nil {
+		t.Fatalf("json.Marshal(wsRecipe): %v", err)
+	}
+	rawWS = append(rawWS, '\n')
+	if _, _, err := VerifyFormaRecipe(rawWS, sha256Hex(rawWS), h); err == nil {
+		t.Fatalf("1025-space go_version must fail VerifyFormaRecipe()")
+	}
+	leadWSRecipe := wsRecipe
+	leadWSRecipe.GoVersion = " " + strings.Repeat("a", 1025)
+	if err := leadWSRecipe.Validate(); err == nil {
+		t.Fatalf("oversized go_version with leading whitespace must fail Validate()")
+	}
+	longTrimmedRecipe := wsRecipe
+	longTrimmedRecipe.GoVersion = strings.Repeat("a", 1025)
+	if rawLong, longDigest, err := longTrimmedRecipe.Marshal(); err != nil {
+		t.Fatalf("oversized trimmed go_version must succeed: %v", err)
+	} else if _, _, err := VerifyFormaRecipe(rawLong, longDigest, h); err != nil {
+		t.Fatalf("oversized trimmed go_version VerifyFormaRecipe failed: %v", err)
+	}
+
+	// 3. conspectusDiffAndCheckScope must preserve postF.DirtyPreexist for added, unchanged, and modified files.
+	h1 := strings.Repeat("1", 64)
+	h2 := strings.Repeat("2", 64)
+	pre := &ConspectusCheckpoint{
+		Files: []ConspectusFileEntry{
+			{Path: "owned/unchanged.txt", SHA256: h1, Size: 10},
+			{Path: "other/modified.txt", SHA256: h1, Size: 10},
+		},
+	}
+	post := &ConspectusCheckpoint{
+		Files: []ConspectusFileEntry{
+			{Path: "other/added.txt", SHA256: h2, Size: 12, DirtyPreexist: true},
+			{Path: "owned/unchanged.txt", SHA256: h1, Size: 10, DirtyPreexist: true},
+			{Path: "other/modified.txt", SHA256: h2, Size: 12, DirtyPreexist: true},
+		},
+	}
+	var diffOut ConspectusVerifyResult
+	if err := conspectusDiffAndCheckScope(pre, post, []string{"owned"}, nil, &diffOut); err != nil {
+		t.Fatalf("conspectusDiffAndCheckScope failed: %v", err)
+	}
+	if len(diffOut.UntouchedPeerPaths) != 1 || diffOut.UntouchedPeerPaths[0] != "owned/unchanged.txt" {
+		t.Fatalf("expected postF.DirtyPreexist on unchanged file in UntouchedPeerPaths, got %v", diffOut.UntouchedPeerPaths)
+	}
+	if len(diffOut.Diffs) != 2 {
+		t.Fatalf("expected 2 diffs, got %d: %+v", len(diffOut.Diffs), diffOut.Diffs)
+	}
+	for _, d := range diffOut.Diffs {
+		if !d.DirtyPreexist {
+			t.Fatalf("expected DirtyPreexist=true on %+v", d)
+		}
+	}
+	if len(diffOut.Violations) != 2 ||
+		!strings.HasSuffix(diffOut.Violations[0], " (pre-existing dirty peer file)") ||
+		!strings.HasSuffix(diffOut.Violations[1], " (pre-existing dirty peer file)") {
+		t.Fatalf("expected pre-existing dirty peer file suffix in violations, got %v", diffOut.Violations)
 	}
 }
 
