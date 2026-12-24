@@ -7,9 +7,11 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"fmt"
+	"errors"
 	"strings"
+	"unicode/utf8"
 
+	"github.com/WillBeebe/nectere-extensions/concordia/internal/concordiaw5"
 	"github.com/WillBeebe/nectere/v2/exthelper"
 )
 
@@ -82,21 +84,66 @@ func setIfNonEmpty(m map[string]any, k, v string) {
 	}
 }
 
-func truncateString(s string, maxLen int) string {
-	if maxLen <= 0 || len(s) <= maxLen {
+func boundedField(s string, maxBytes int) (val string, empty bool, tooLong bool) {
+	empty = s == ""
+	tooLong = len(s) > maxBytes || !utf8.ValidString(s)
+	if !tooLong {
+		val = s
+	}
+	return val, empty, tooLong
+}
+
+func clampUTF8(s string, maxBytes int) string {
+	if !utf8.ValidString(s) {
+		s = strings.ToValidUTF8(s, "?")
+	}
+	if len(s) <= maxBytes {
 		return s
 	}
-	if maxLen <= 3 {
-		return s[:maxLen]
+	n := maxBytes
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
 	}
-	return s[:maxLen-3] + "..."
+	return s[:n]
+}
+
+func truncateString(s string, maxLen int) string {
+	plan, err := concordiaw5.TryComputeTruncatePlan(int64(len(s)), int64(maxLen))
+	if err != nil {
+		if maxLen > 0 && len(s) > maxLen {
+			return s[:maxLen]
+		}
+		return s
+	}
+	if !plan.NeedsTruncate {
+		return s
+	}
+	keep := int(plan.KeepBytes)
+	if keep < 0 {
+		keep = 0
+	}
+	if keep > len(s) {
+		keep = len(s)
+	}
+	if plan.AppendEllipsis {
+		return s[:keep] + "..."
+	}
+	return s[:keep]
 }
 
 func countLines(s string) int {
-	if s == "" {
-		return 0
+	trimmedNewlines := 0
+	if s != "" {
+		trimmedNewlines = strings.Count(strings.TrimSuffix(s, "\n"), "\n")
 	}
-	return strings.Count(strings.TrimSuffix(s, "\n"), "\n") + 1
+	n, err := concordiaw5.TryComputeLineCount(s == "", int64(trimmedNewlines))
+	if err != nil {
+		if s == "" {
+			return 0
+		}
+		return trimmedNewlines + 1
+	}
+	return int(n)
 }
 
 func postWitnessReview(ctx context.Context, client exthelper.SidecarClient, swarmID, taskName string, dissent bool, assessment string, park bool, reportHash string) error {
@@ -111,32 +158,63 @@ func postWitnessReview(ctx context.Context, client exthelper.SidecarClient, swar
 }
 
 func evaluateContentAssertions(content string, chk GateCheckSpec) error {
-	if chk.MinBytes > 0 && len(content) < chk.MinBytes {
-		return fmt.Errorf("size %d < min_bytes %d", len(content), chk.MinBytes)
-	}
-	if chk.MaxBytes > 0 && len(content) > chk.MaxBytes {
-		return fmt.Errorf("size %d > max_bytes %d", len(content), chk.MaxBytes)
-	}
-	if chk.MaxLines > 0 {
-		if lines := countLines(content); lines > chk.MaxLines {
-			return fmt.Errorf("lines %d > max_lines %d", lines, chk.MaxLines)
-		}
-	}
-	if wantHash := strings.ToLower(strings.TrimSpace(chk.ExpectedSHA256)); wantHash != "" {
+	wantHash := strings.ToLower(strings.TrimSpace(chk.ExpectedSHA256))
+	wantHashVal, wantHashEmpty, wantHashTooLong := boundedField(wantHash, 128)
+	var actualSHA string
+	if !wantHashEmpty {
 		sum := sha256.Sum256([]byte(content))
-		if got := hex.EncodeToString(sum[:]); got != wantHash {
-			return fmt.Errorf("sha256 mismatch: got %s want %s", got, wantHash)
-		}
+		actualSHA = hex.EncodeToString(sum[:])
 	}
+
+	var hasMissing bool
+	var missingNeedle string
+	var missingTooLong bool
 	for _, needle := range chk.MustContain {
 		if needle != "" && !strings.Contains(content, needle) {
-			return fmt.Errorf("output missing required substring %q", needle)
+			hasMissing = true
+			missingNeedle, _, missingTooLong = boundedField(needle, 256)
+			break
 		}
 	}
+
+	var hasForbidden bool
+	var forbiddenNeedle string
+	var forbiddenTooLong bool
 	for _, banned := range chk.MustNotContain {
 		if banned != "" && strings.Contains(content, banned) {
-			return fmt.Errorf("output contains forbidden substring %q", banned)
+			hasForbidden = true
+			forbiddenNeedle, _, forbiddenTooLong = boundedField(banned, 256)
+			break
 		}
+	}
+
+	var lines int64
+	if chk.MaxLines > 0 {
+		lines = int64(countLines(content))
+	}
+
+	dec, err := concordiaw5.TryEvaluateContentAssertionsPolicy(concordiaw5.ContentAssertionIn{
+		ContentBytes:           int64(len(content)),
+		ContentLines:           lines,
+		MinBytes:               int64(chk.MinBytes),
+		MaxBytes:               int64(chk.MaxBytes),
+		MaxLines:               int64(chk.MaxLines),
+		ExpectedSha256:         wantHashVal,
+		ExpectedSha256Empty:    wantHashEmpty,
+		ExpectedSha256TooLong:  wantHashTooLong,
+		ActualSha256:           actualSHA,
+		HasMissingNeedle:       hasMissing,
+		MissingNeedle:          missingNeedle,
+		MissingNeedleTooLong:   missingTooLong,
+		HasForbiddenNeedle:     hasForbidden,
+		ForbiddenNeedle:        forbiddenNeedle,
+		ForbiddenNeedleTooLong: forbiddenTooLong,
+	})
+	if err != nil {
+		return err
+	}
+	if !dec.Ok {
+		return errors.New(dec.Message)
 	}
 	return nil
 }

@@ -1,0 +1,836 @@
+fari 5
+
+export application extbuildw5
+
+profile
+    name "extbuildw5"
+    max_loop_steps 4194304
+    max_alloc_bytes 67108864
+    max_call_depth 24
+end
+
+export record VersionRangeRec
+    min: Utf8<0, 32>
+    max_exclusive: Utf8<0, 32>
+end
+
+export record HelperTargetRec
+    found: Bool
+    cmd_name: Utf8<0, 128>
+    module_dir: Utf8<0, 128>
+    pkg_path: Utf8<0, 256>
+end
+
+export record PlatformRec
+    goos: Utf8<0, 16>
+    goarch: Utf8<0, 16>
+end
+
+export record BuildErrorRec
+    ok: Bool
+    exit_code: Int64
+    message: Utf8<0, 1024>
+end
+
+export record CliModeResult
+    ok: Bool
+    exit_code: Int64
+    mode: Utf8<0, 64>
+    message: Utf8<0, 1024>
+end
+
+export record PreBuildCheckIn
+    mode: Utf8<0, 64>
+    mode_too_long: Bool
+    mode_valid_utf8: Bool
+    out_is_abs: Bool
+    path_resolve_err: Bool
+    path_resolve_msg: Utf8<0, 512>
+    repo_real: Utf8<0, 4096>
+    out_real: Utf8<0, 4096>
+    path_sep: Utf8<0, 8>
+    paths_over_limit: Bool
+    skip_git: Bool
+    git_dirty: Bool
+end
+
+export record PackagePlanResult
+    ok: Bool
+    message: Utf8<0, 512>
+    packages: Seq<Utf8<0, 256>, 0, 256>
+end
+
+export record PackageStepPlan
+    ok: Bool
+    skip: Bool
+    message: Utf8<0, 512>
+    expected_cmd: Utf8<0, 128>
+    module_dir: Utf8<0, 128>
+    pkg_path: Utf8<0, 256>
+    should_compile: Bool
+    platforms: Seq<PlatformRec, 0, 8>
+end
+
+export record ManifestFileRec
+    path: Utf8<0, 512>
+    target: Utf8<0, 64>
+end
+
+export record ManifestPlanIn
+    name: Utf8<0, 256>
+    name_empty: Bool
+    expected_cmd: Utf8<0, 128>
+    expected_cmd_empty: Bool
+    has_agent_md: Bool
+    has_agent_json: Bool
+    has_skill_md: Bool
+    has_pipeline_yaml: Bool
+    agent_cfg_command: Utf8<0, 256>
+    agent_cfg_cmd_empty: Bool
+    actual_files: Seq<Utf8<0, 512>, 0, 256>
+    actual_files_overflow: Bool
+    support_files: Seq<Utf8<0, 512>, 0, 256>
+    support_files_overflow: Bool
+end
+
+export record ManifestPlanOut
+    ok: Bool
+    message: Utf8<0, 2048>
+    schema: Int64
+    name: Utf8<0, 256>
+    version: Utf8<0, 32>
+    nectere_min: Utf8<0, 32>
+    nectere_max_exclusive: Utf8<0, 32>
+    nexum_min: Utf8<0, 32>
+    nexum_max_exclusive: Utf8<0, 32>
+    capabilities: Seq<Utf8<0, 64>, 0, 8>
+    entry: Utf8<0, 512>
+    protocol: Int64
+    files: Seq<ManifestFileRec, 0, 256>
+end
+
+record ManifestStepState
+    ok: Bool
+    err_msg: Utf8<0, 2048>
+    protocol: Int64
+    files: Seq<ManifestFileRec, 0, 256>
+    declared: Seq<Utf8<0, 512>, 0, 256>
+end
+
+export pure fn max_manifest_files() -> Int64
+    128i64
+end
+
+export pure fn manifest_schema_version() -> Int64
+    1i64
+end
+
+export pure fn default_package_version() -> Utf8<0, 32>
+    "2.0.0"
+end
+
+export pure fn nectere_version_range() -> VersionRangeRec
+    VersionRangeRec { min: "2.0.0", max_exclusive: "3.0.0" }
+end
+
+export pure fn nexum_version_range() -> VersionRangeRec
+    VersionRangeRec { min: "3.9.0", max_exclusive: "4.0.0" }
+end
+
+pure fn err_ok() -> BuildErrorRec
+    BuildErrorRec { ok: true, exit_code: 0i64, message: "" }
+end
+
+pure fn err_fail(code: Int64, msg: Utf8<0, 1024>) -> BuildErrorRec
+    BuildErrorRec { ok: false, exit_code: code, message: msg }
+end
+
+pure fn dec_digit(d: UInt64) -> Utf8<1, 1>
+    match d
+        0u64 -> "0"
+        1u64 -> "1"
+        2u64 -> "2"
+        3u64 -> "3"
+        4u64 -> "4"
+        5u64 -> "5"
+        6u64 -> "6"
+        7u64 -> "7"
+        8u64 -> "8"
+        _ -> "9"
+    end
+end
+
+pure fn cat_32(a: Utf8<0, 32>, b: Utf8<0, 32>) -> (Bool, Utf8<0, 32>)
+    let r: Result<Utf8<0, 32>, Unit> = a.concat(b)
+    match r
+        Ok(v) -> (true, v)
+        Err(_) -> (false, "")
+    end
+end
+
+pure fn i64_to_dec(v: Int64) -> Utf8<0, 32>
+    if v == 0i64 then
+        "0"
+    else
+        let mag: UInt64 = if v < 0i64 then
+            if v == (-9223372036854775807i64 - 1i64) then 9223372036854775808u64 else ((-v) as UInt64) end
+        else
+            (v as UInt64)
+        end
+        let step_r: (Bool, Utf8<0, 32>) = repeat max_iters 24 with cur: UInt64 = mag, acc: Utf8<0, 32> = ""
+            if cur == 0u64 then
+                break (true, acc)
+            end
+            let d: Utf8<1, 1> = dec_digit(cur % 10u64)
+            let jr: (Bool, Utf8<0, 32>) = cat_32(d, acc)
+            if !jr.0 then
+                break (false, "")
+            end
+            continue(cur / 10u64, jr.1)
+        end
+        if !step_r.0 then
+            "overflow"
+        else if v < 0i64 then
+            let nr: (Bool, Utf8<0, 32>) = cat_32("-", step_r.1)
+            if nr.0 then nr.1 else "overflow" end
+        else
+            step_r.1
+        end end
+    end
+end
+
+pure fn cmp_s256(a: Utf8<0, 256>, b: Utf8<0, 256>) -> Int8
+    let na: UInt64 = a.byte_len()
+    let nb: UInt64 = b.byte_len()
+    let lim: UInt64 = if na < nb then na else nb end
+    repeat max_iters 257 with i: UInt64 = 0u64
+        if i >= lim then
+            if na < nb then break -1i8 else if na > nb then break 1i8 else break 0i8 end end
+        end
+        let ba: UInt8 = a.byte_at(i).unwrap_or(0u8)
+        let bb: UInt8 = b.byte_at(i).unwrap_or(0u8)
+        if ba < bb then break -1i8 end
+        if ba > bb then break 1i8 end
+        continue(i + 1u64)
+    end
+end
+
+pure fn cmp_s512(a: Utf8<0, 512>, b: Utf8<0, 512>) -> Int8
+    let na: UInt64 = a.byte_len()
+    let nb: UInt64 = b.byte_len()
+    let lim: UInt64 = if na < nb then na else nb end
+    repeat max_iters 513 with i: UInt64 = 0u64
+        if i >= lim then
+            if na < nb then break -1i8 else if na > nb then break 1i8 else break 0i8 end end
+        end
+        let ba: UInt8 = a.byte_at(i).unwrap_or(0u8)
+        let bb: UInt8 = b.byte_at(i).unwrap_or(0u8)
+        if ba < bb then break -1i8 end
+        if ba > bb then break 1i8 end
+        continue(i + 1u64)
+    end
+end
+
+pure fn append_s256(xs: Seq<Utf8<0, 256>, 0, 256>, v: Utf8<0, 256>) -> (Bool, Seq<Utf8<0, 256>, 0, 256>)
+    let r: Result<Seq<Utf8<0, 256>, 0, 256>, Unit> = xs.append(v)
+    match r
+        Ok(nx) -> (true, nx)
+        Err(_) -> (false, [])
+    end
+end
+
+pure fn append_s512(xs: Seq<Utf8<0, 512>, 0, 256>, v: Utf8<0, 512>) -> (Bool, Seq<Utf8<0, 512>, 0, 256>)
+    let r: Result<Seq<Utf8<0, 512>, 0, 256>, Unit> = xs.append(v)
+    match r
+        Ok(nx) -> (true, nx)
+        Err(_) -> (false, [])
+    end
+end
+
+pure fn append_mfile(xs: Seq<ManifestFileRec, 0, 256>, v: ManifestFileRec) -> (Bool, Seq<ManifestFileRec, 0, 256>)
+    let r: Result<Seq<ManifestFileRec, 0, 256>, Unit> = xs.append(v)
+    match r
+        Ok(nx) -> (true, nx)
+        Err(_) -> (false, [])
+    end
+end
+
+pure fn append_cap(xs: Seq<Utf8<0, 64>, 0, 8>, v: Utf8<0, 64>) -> (Bool, Seq<Utf8<0, 64>, 0, 8>)
+    let r: Result<Seq<Utf8<0, 64>, 0, 8>, Unit> = xs.append(v)
+    match r
+        Ok(nx) -> (true, nx)
+        Err(_) -> (false, [])
+    end
+end
+
+pure fn cat_1700(a: Utf8<0, 1700>, b: Utf8<0, 1700>) -> (Bool, Utf8<0, 1700>)
+    let r: Result<Utf8<0, 1700>, Unit> = a.concat(b)
+    match r
+        Ok(v) -> (true, v)
+        Err(_) -> (false, "")
+    end
+end
+
+export pure fn lookup_helper_target(pkg_name: Utf8<0, 256>) -> HelperTargetRec
+    if str_eq(pkg_name, "concordia-aggregation-verifier") then
+        HelperTargetRec { found: true, cmd_name: "nectere-concordia", module_dir: "concordia", pkg_path: "./cmd/nectere-concordia" }
+    else if str_eq(pkg_name, "fabrica-budget-guard") then
+        HelperTargetRec { found: true, cmd_name: "nectere-fabrica-guard", module_dir: "", pkg_path: "./cmd/nectere-fabrica-guard" }
+    else if str_eq(pkg_name, "fides-standing-gate") then
+        HelperTargetRec { found: true, cmd_name: "nectere-fides-gate", module_dir: "", pkg_path: "./cmd/nectere-fides-gate" }
+    else if str_eq(pkg_name, "instantia-refutation-witness") then
+        HelperTargetRec { found: true, cmd_name: "nectere-instantia-witness", module_dir: "", pkg_path: "./cmd/nectere-instantia-witness" }
+    else if str_eq(pkg_name, "memoria-vote-replay") then
+        HelperTargetRec { found: true, cmd_name: "nectere-memoria-replay", module_dir: "", pkg_path: "./cmd/nectere-memoria-replay" }
+    else if str_eq(pkg_name, "portus-transfer-witness") then
+        HelperTargetRec { found: true, cmd_name: "nectere-portus-witness", module_dir: "", pkg_path: "./cmd/nectere-portus-witness" }
+    else if str_eq(pkg_name, "speculum-repro-witness") then
+        HelperTargetRec { found: true, cmd_name: "nectere-speculum-witness", module_dir: "", pkg_path: "./cmd/nectere-speculum-witness" }
+    else if str_eq(pkg_name, "throughput-pacer-daemon") then
+        HelperTargetRec { found: true, cmd_name: "nectere-pacer", module_dir: "", pkg_path: "./cmd/nectere-pacer" }
+    else if str_eq(pkg_name, "zero-token-gate-witness") then
+        HelperTargetRec { found: true, cmd_name: "nectere-gate-witness", module_dir: "", pkg_path: "./cmd/nectere-gate-witness" }
+    else
+        HelperTargetRec { found: false, cmd_name: "", module_dir: "", pkg_path: "" }
+    end end end end end end end end end
+end
+
+export pure fn is_witness_package(pkg_name: Utf8<0, 256>) -> Bool
+    str_eq(pkg_name, "concordia-aggregation-verifier") || str_eq(pkg_name, "federated-verifier-guild") || str_eq(pkg_name, "fides-standing-gate") || str_eq(pkg_name, "instantia-refutation-witness") || str_eq(pkg_name, "memoria-vote-replay") || str_eq(pkg_name, "portus-transfer-witness") || str_eq(pkg_name, "speculum-repro-witness") || str_eq(pkg_name, "zero-token-gate-witness")
+end
+
+export pure fn nectere_v2_packages() -> Seq<Utf8<0, 256>, 0, 16>
+    [
+        "emergent-knowledge-crystallizer",
+        "federated-verifier-guild",
+        "fides-standing-gate",
+        "mobile-accord-concierge",
+        "portus-transfer-witness",
+        "speculum-repro-witness",
+        "throughput-pacer-daemon",
+        "zero-token-gate-witness"
+    ]
+end
+
+export pure fn build_platforms() -> Seq<PlatformRec, 0, 8>
+    [
+        PlatformRec { goos: "darwin", goarch: "amd64" },
+        PlatformRec { goos: "darwin", goarch: "arm64" },
+        PlatformRec { goos: "linux", goarch: "amd64" },
+        PlatformRec { goos: "linux", goarch: "arm64" }
+    ]
+end
+
+export pure fn decide_cli_mode(argc: Int64, arg1: Utf8<0, 64>, arg1_too_long: Bool, arg1_valid_utf8: Bool) -> CliModeResult
+    if argc < 1i64 || argc > 2i64 then
+        return CliModeResult {
+            ok: false,
+            exit_code: 2i64,
+            mode: "",
+            message: "usage: extbuild <absolute-empty-output-dir> [all|--profiles-only|--nectere-v2]"
+        }
+    end
+    let mode: Utf8<0, 64> = if argc == 2i64 then arg1 else "all" end
+    let too_long: Bool = if argc == 2i64 then arg1_too_long else false end
+    let valid_utf8: Bool = if argc == 2i64 then arg1_valid_utf8 else true end
+    let chk: BuildErrorRec = validate_mode(mode, too_long, valid_utf8)
+    if !chk.ok then
+        return CliModeResult {
+            ok: false,
+            exit_code: chk.exit_code,
+            mode: "",
+            message: chk.message
+        }
+    end
+    CliModeResult { ok: true, exit_code: 0i64, mode: mode, message: "" }
+end
+
+export pure fn validate_mode(mode: Utf8<0, 64>, mode_too_long: Bool, mode_valid_utf8: Bool) -> BuildErrorRec
+    if mode_too_long || !mode_valid_utf8 then
+        return err_fail(2i64, "unsupported mode (want all, --profiles-only, or --nectere-v2)")
+    end
+    if str_eq(mode, "all") || str_eq(mode, "--profiles-only") || str_eq(mode, "--nectere-v2") then
+        return err_ok()
+    end
+    let msg_prefix: Utf8<0, 96> = "unsupported mode \"".concat(mode)
+    let msg: Utf8<0, 256> = msg_prefix.concat("\" (want all, --profiles-only, or --nectere-v2)")
+    err_fail(2i64, msg)
+end
+
+export pure fn is_outside_repo(repo_real: Utf8<0, 4096>, out_real: Utf8<0, 4096>, path_sep: Utf8<0, 8>) -> Bool
+    let prefix: Utf8<0, 4104> = repo_real.concat(path_sep)
+    !(str_eq(out_real, repo_real) || out_real.starts_with(prefix))
+end
+
+export pure fn validate_pre_build(in: PreBuildCheckIn) -> BuildErrorRec
+    let mode_chk: BuildErrorRec = validate_mode(in.mode, in.mode_too_long, in.mode_valid_utf8)
+    if !mode_chk.ok then
+        return mode_chk
+    end
+    if !in.out_is_abs then
+        return err_fail(2i64, "output directory must be an absolute path")
+    end
+    if in.path_resolve_err then
+        let prefix: Utf8<0, 1024> = "resolve output directory: ".concat(in.path_resolve_msg)
+        return err_fail(2i64, prefix)
+    end
+    if in.paths_over_limit then
+        return err_fail(2i64, "resolve output directory: path exceeds bounded length limit")
+    end
+    if !is_outside_repo(in.repo_real, in.out_real, in.path_sep) then
+        return err_fail(2i64, "output directory must be outside the checkout")
+    end
+    if !in.skip_git && in.git_dirty then
+        return err_fail(1i64, "dirty source tree")
+    end
+    err_ok()
+end
+
+export pure fn validate_output_dir_empty(entry_count: Int64) -> BuildErrorRec
+    if entry_count > 0i64 then
+        return err_fail(2i64, "output directory must be empty")
+    end
+    err_ok()
+end
+
+export pure fn validate_post_build_git(skip_git: Bool, rev_matches: Bool, git_dirty: Bool) -> BuildErrorRec
+    if !skip_git && (!rev_matches || git_dirty) then
+        return err_fail(1i64, "source changed during build")
+    end
+    err_ok()
+end
+
+export pure fn select_packages(mode: Utf8<0, 64>, scanned_dirs: Seq<Utf8<0, 256>, 0, 256>, overflow: Bool) -> PackagePlanResult
+    if str_eq(mode, "--nectere-v2") then
+        let v2: Seq<Utf8<0, 256>, 0, 16> = nectere_v2_packages()
+        let copied: (Bool, Seq<Utf8<0, 256>, 0, 256>) = repeat max_iters 17 with i: UInt64 = 0u64, acc: Seq<Utf8<0, 256>, 0, 256> = []
+            if i >= v2.len() then
+                break (true, acc)
+            end
+            let item: Utf8<0, 256> = v2.get(i).unwrap_or("")
+            let next_step: (Bool, Seq<Utf8<0, 256>, 0, 256>) = append_s256(acc, item)
+            if !next_step.0 then
+                break (false, [])
+            end
+            continue(i + 1u64, next_step.1)
+        end
+        if !copied.0 then
+            return PackagePlanResult { ok: false, message: "package list capacity exceeded", packages: [] }
+        end
+        return PackagePlanResult { ok: true, message: "", packages: copied.1 }
+    end
+    if overflow then
+        return PackagePlanResult { ok: false, message: "packages directory exceeds maximum supported package count (256)", packages: [] }
+    end
+    PackagePlanResult { ok: true, message: "", packages: scanned_dirs.sort(cmp_s256) }
+end
+
+export pure fn plan_package_step(mode: Utf8<0, 64>, name: Utf8<0, 256>, src_is_dir: Bool, is_helper: Bool) -> PackageStepPlan
+    if !src_is_dir then
+        let msg: Utf8<0, 512> = "missing package: packages/".concat(name)
+        return PackageStepPlan { ok: false, skip: false, message: msg, expected_cmd: "", module_dir: "", pkg_path: "", should_compile: false, platforms: [] }
+    end
+    if str_eq(mode, "--profiles-only") && is_helper then
+        return PackageStepPlan { ok: true, skip: true, message: "", expected_cmd: "", module_dir: "", pkg_path: "", should_compile: false, platforms: [] }
+    end
+    let target: HelperTargetRec = lookup_helper_target(name)
+    if !target.found && is_helper then
+        let msg: Utf8<0, 512> = "unmapped helper package: ".concat(name)
+        return PackageStepPlan { ok: false, skip: false, message: msg, expected_cmd: "", module_dir: "", pkg_path: "", should_compile: false, platforms: [] }
+    end
+    let plats: Seq<PlatformRec, 0, 8> = if target.found then build_platforms() else [] end
+    PackageStepPlan {
+        ok: true,
+        skip: false,
+        message: "",
+        expected_cmd: target.cmd_name,
+        module_dir: target.module_dir,
+        pkg_path: target.pkg_path,
+        should_compile: target.found,
+        platforms: plats
+    }
+end
+
+
+pure fn manifest_err(msg: Utf8<0, 2048>) -> ManifestPlanOut
+    ManifestPlanOut {
+        ok: false,
+        message: msg,
+        schema: 0i64,
+        name: "",
+        version: "",
+        nectere_min: "",
+        nectere_max_exclusive: "",
+        nexum_min: "",
+        nexum_max_exclusive: "",
+        capabilities: [],
+        entry: "",
+        protocol: 0i64,
+        files: []
+    }
+end
+
+pure fn step_ok(proto: Int64, fs: Seq<ManifestFileRec, 0, 256>, dec: Seq<Utf8<0, 512>, 0, 256>) -> ManifestStepState
+    ManifestStepState { ok: true, err_msg: "", protocol: proto, files: fs, declared: dec }
+end
+
+pure fn step_fail(msg: Utf8<0, 2048>) -> ManifestStepState
+    ManifestStepState { ok: false, err_msg: msg, protocol: 0i64, files: [], declared: [] }
+end
+
+pure fn format_unexpected_err(name: Utf8<0, 256>, unexpected: Seq<Utf8<0, 512>, 0, 256>) -> Utf8<0, 2048>
+    let head: Utf8<0, 320> = name.concat(": unexpected undeclared files: [")
+    let n: UInt64 = unexpected.len()
+    let body: (Bool, Utf8<0, 1700>) = repeat max_iters 257 with i: UInt64 = 0u64, acc: Utf8<0, 1700> = ""
+        if i >= n then
+            break (true, acc)
+        end
+        let item: Utf8<0, 512> = unexpected.get(i).unwrap_or("")
+        let next_s: (Bool, Utf8<0, 1700>) = if i == 0u64 then
+            cat_1700(acc, item)
+        else
+            let s1: (Bool, Utf8<0, 1700>) = cat_1700(acc, " ")
+            if !s1.0 then (false, "") else cat_1700(s1.1, item) end
+        end
+        if !next_s.0 then
+            break (false, "")
+        end
+        continue(i + 1u64, next_s.1)
+    end
+    if !body.0 then
+        name.concat(": unexpected undeclared files (list exceeds error format buffer)")
+    else
+        head.concat(body.1).concat("]")
+    end
+end
+
+pure fn advance_declared_match(sorted_declared: Seq<Utf8<0, 512>, 0, 256>, rel: Utf8<0, 512>, start_j: UInt64) -> (Bool, UInt64)
+    let nd: UInt64 = sorted_declared.len()
+    repeat max_iters 257 with j: UInt64 = start_j
+        if j >= nd then
+            break (false, j)
+        end
+        let dec_rel: Utf8<0, 512> = sorted_declared.get(j).unwrap_or("")
+        let c: Int8 = cmp_s512(rel, dec_rel)
+        if c == 0i8 then
+            break (true, j)
+        end
+        if c < 0i8 then
+            break (false, j)
+        end
+        continue(j + 1u64)
+    end
+end
+
+export pure fn build_manifest_plan(in: ManifestPlanIn) -> ManifestPlanOut
+    if in.name_empty then
+        return manifest_err("package name cannot be empty")
+    end
+    let c1: Int64 = if in.has_agent_md then 1i64 else 0i64 end
+    let c2: Int64 = if in.has_agent_json then 1i64 else 0i64 end
+    let c3: Int64 = if in.has_skill_md then 1i64 else 0i64 end
+    let c4: Int64 = if in.has_pipeline_yaml then 1i64 else 0i64 end
+    let match_count: Int64 = c1 + c2 + c3 + c4
+    if match_count != 1i64 then
+        let msg: Utf8<0, 512> = in.name.concat(": expected exactly one primary entrypoint, found ").concat(i64_to_dec(match_count))
+        return manifest_err(msg)
+    end
+
+    let primary: Utf8<0, 64> = if in.has_agent_md then
+        "agent"
+    else if in.has_agent_json then
+        "zero-token-helper"
+    else if in.has_skill_md then
+        "skill"
+    else
+        "pipeline-component"
+    end end end
+
+    let entry_rel: Utf8<0, 512> = if in.has_agent_md then
+        "agents/".concat(in.name).concat("/agent.md")
+    else if in.has_agent_json then
+        "agents/".concat(in.name).concat("/agent.json")
+    else if in.has_skill_md then
+        "skills/".concat(in.name).concat("/SKILL.md")
+    else
+        "pipelines/components/".concat(in.name).concat(".yaml")
+    end end end
+
+    let caps_base: Seq<Utf8<0, 64>, 0, 8> = [primary]
+    let caps_ok: (Bool, Utf8<0, 512>, Seq<Utf8<0, 64>, 0, 8>) = if is_witness_package(in.name) then
+        if !str_eq(primary, "agent") && !str_eq(primary, "zero-token-helper") then
+            (false, in.name.concat(": verifier/witness requires agent or zero-token-helper primary capability"), [])
+        else
+            let cap_r: (Bool, Seq<Utf8<0, 64>, 0, 8>) = append_cap(caps_base, "verifier/witness")
+            if !cap_r.0 then
+                (false, "capability list overflow", [])
+            else
+                (true, "", cap_r.1)
+            end
+        end
+    else
+        (true, "", caps_base)
+    end
+    if !caps_ok.0 then
+        return manifest_err(caps_ok.1)
+    end
+    let caps: Seq<Utf8<0, 64>, 0, 8> = caps_ok.2
+
+    let init_files: Seq<ManifestFileRec, 0, 256> = [ManifestFileRec { path: entry_rel, target: "" }]
+    let init_declared: Seq<Utf8<0, 512>, 0, 256> = [entry_rel]
+
+    let mut_step: ManifestStepState = if str_eq(primary, "zero-token-helper") then
+        let want_cmd: Utf8<0, 256> = "bin/".concat(in.expected_cmd)
+        if in.expected_cmd_empty || in.agent_cfg_cmd_empty || !str_eq(in.agent_cfg_command, want_cmd) then
+            step_fail(in.name.concat(": command_spec.command \"").concat(in.agent_cfg_command).concat("\" does not match \"").concat(want_cmd).concat("\""))
+        else
+            let plats: Seq<PlatformRec, 0, 8> = build_platforms()
+            repeat max_iters 9 with i: UInt64 = 0u64, fs: Seq<ManifestFileRec, 0, 256> = init_files
+                if i >= plats.len() then
+                    break step_ok(1i64, fs, init_declared)
+                end
+                let p: PlatformRec = plats.get(i).unwrap_or(PlatformRec { goos: "", goarch: "" })
+                let target_str: Utf8<0, 64> = p.goos.concat("/").concat(p.goarch)
+                let app_r: (Bool, Seq<ManifestFileRec, 0, 256>) = append_mfile(fs, ManifestFileRec { path: in.agent_cfg_command, target: target_str })
+                if !app_r.0 then
+                    break step_fail("manifest files overflow")
+                end
+                continue(i + 1u64, app_r.1)
+            end
+        end
+    else if !in.expected_cmd_empty then
+        step_fail(in.name.concat(": non-helper package unexpectedly mapped to command \"").concat(in.expected_cmd).concat("\""))
+    else if str_eq(primary, "skill") || str_eq(primary, "pipeline-component") then
+        if in.support_files_overflow then
+            step_fail(in.name.concat(": support files exceed capacity (256)"))
+        else
+            let sorted_sup: Seq<Utf8<0, 512>, 0, 256> = in.support_files.sort(cmp_s512)
+            let ns: UInt64 = sorted_sup.len()
+            repeat max_iters 257 with i: UInt64 = 0u64, fs: Seq<ManifestFileRec, 0, 256> = init_files, dec: Seq<Utf8<0, 512>, 0, 256> = init_declared
+                if i >= ns then
+                    break step_ok(0i64, fs, dec)
+                end
+                let rel: Utf8<0, 512> = sorted_sup.get(i).unwrap_or("")
+                if str_eq(primary, "skill") && str_eq(rel, entry_rel) then
+                    continue(i + 1u64, fs, dec)
+                end
+                let f_r: (Bool, Seq<ManifestFileRec, 0, 256>) = append_mfile(fs, ManifestFileRec { path: rel, target: "" })
+                if !f_r.0 then
+                    break step_fail("manifest files overflow")
+                end
+                let d_r: (Bool, Seq<Utf8<0, 512>, 0, 256>) = append_s512(dec, rel)
+                if !d_r.0 then
+                    break step_fail("declared set overflow")
+                end
+                continue(i + 1u64, f_r.1, d_r.1)
+            end
+        end
+    else
+        step_ok(0i64, init_files, init_declared)
+    end end end
+
+    if !mut_step.ok then
+        return manifest_err(mut_step.err_msg)
+    end
+
+    if in.actual_files_overflow then
+        return manifest_err(in.name.concat(": package directory exceeds maximum tracked files (256)"))
+    end
+
+    let sorted_actual: Seq<Utf8<0, 512>, 0, 256> = in.actual_files.sort(cmp_s512)
+    let sorted_declared: Seq<Utf8<0, 512>, 0, 256> = mut_step.declared.sort(cmp_s512)
+    let na: UInt64 = sorted_actual.len()
+    let unexpected_res: (Bool, Seq<Utf8<0, 512>, 0, 256>) = repeat max_iters 257 with i: UInt64 = 0u64, j: UInt64 = 0u64, acc: Seq<Utf8<0, 512>, 0, 256> = []
+        if i >= na then
+            break (true, acc)
+        end
+        let rel: Utf8<0, 512> = sorted_actual.get(i).unwrap_or("")
+        let adv: (Bool, UInt64) = advance_declared_match(sorted_declared, rel, j)
+        let next_acc_r: (Bool, Seq<Utf8<0, 512>, 0, 256>) = if adv.0 then
+            (true, acc)
+        else
+            append_s512(acc, rel)
+        end
+        if !next_acc_r.0 then
+            break (false, [])
+        end
+        continue(i + 1u64, adv.1, next_acc_r.1)
+    end
+    if !unexpected_res.0 then
+        return manifest_err(in.name.concat(": unexpected undeclared files overflow"))
+    end
+    if unexpected_res.1.len() > 0u64 then
+        return manifest_err(format_unexpected_err(in.name, unexpected_res.1))
+    end
+
+    let total_files: Int64 = (mut_step.files.len() as Int64)
+    if total_files > max_manifest_files() then
+        let msg: Utf8<0, 512> = in.name.concat(": too many files (").concat(i64_to_dec(total_files)).concat(" > ").concat(i64_to_dec(max_manifest_files())).concat(")")
+        return manifest_err(msg)
+    end
+
+    let nr: VersionRangeRec = nectere_version_range()
+    let xr: VersionRangeRec = nexum_version_range()
+    ManifestPlanOut {
+        ok: true,
+        message: "",
+        schema: manifest_schema_version(),
+        name: in.name,
+        version: default_package_version(),
+        nectere_min: nr.min,
+        nectere_max_exclusive: nr.max_exclusive,
+        nexum_min: xr.min,
+        nexum_max_exclusive: xr.max_exclusive,
+        capabilities: caps,
+        entry: entry_rel,
+        protocol: mut_step.protocol,
+        files: mut_step.files
+    }
+end
+
+# ---------------------------------------------------------------------------
+# Verification helpers exercised by extbuildw5_spec.fari
+# ---------------------------------------------------------------------------
+
+export pure fn spec_check_catalog_and_containment() -> Bool
+    let c: HelperTargetRec = lookup_helper_target("concordia-aggregation-verifier")
+    let g: HelperTargetRec = lookup_helper_target("federated-verifier-guild")
+    let outside_sibling: Bool = is_outside_repo("/srv/repo", "/srv/repo2/out", "/")
+    let inside_child: Bool = !is_outside_repo("/srv/repo", "/srv/repo/out", "/")
+    let inside_same: Bool = !is_outside_repo("/srv/repo", "/srv/repo", "/")
+    let outside_tmp: Bool = is_outside_repo("/srv/repo", "/tmp/out", "/")
+    let v2: Seq<Utf8<0, 256>, 0, 16> = nectere_v2_packages()
+    let plats: Seq<PlatformRec, 0, 8> = build_platforms()
+    let ok1: Bool = c.found && str_eq(c.cmd_name, "nectere-concordia") && str_eq(c.module_dir, "concordia") && !g.found
+    let ok2: Bool = is_witness_package("federated-verifier-guild") && !is_witness_package("fabrica-budget-guard")
+    let ok3: Bool = v2.len() == 8u64 && plats.len() == 4u64
+    let ok4: Bool = outside_sibling && inside_child && inside_same && outside_tmp
+    let m_ok: Bool = validate_mode("--nectere-v2", false, true).ok && !validate_mode("--bogus", false, true).ok
+    let pre_rel: BuildErrorRec = validate_pre_build(PreBuildCheckIn {
+        mode: "all", mode_too_long: false, mode_valid_utf8: true,
+        out_is_abs: false, path_resolve_err: false, path_resolve_msg: "",
+        repo_real: "/repo", out_real: "rel", path_sep: "/",
+        paths_over_limit: false, skip_git: true, git_dirty: false
+    })
+    let pre_in: BuildErrorRec = validate_pre_build(PreBuildCheckIn {
+        mode: "all", mode_too_long: false, mode_valid_utf8: true,
+        out_is_abs: true, path_resolve_err: false, path_resolve_msg: "",
+        repo_real: "/repo", out_real: "/repo/sub", path_sep: "/",
+        paths_over_limit: false, skip_git: true, git_dirty: false
+    })
+    ok1 && ok2 && ok3 && ok4 && m_ok && (!pre_rel.ok && pre_rel.exit_code == 2i64) && (!pre_in.ok && pre_in.exit_code == 2i64)
+end
+
+export pure fn spec_check_manifest_boundaries() -> Bool
+    let good_helper: ManifestPlanOut = build_manifest_plan(ManifestPlanIn {
+        name: "speculum-repro-witness",
+        name_empty: false,
+        expected_cmd: "nectere-speculum-witness",
+        expected_cmd_empty: false,
+        has_agent_md: false,
+        has_agent_json: true,
+        has_skill_md: false,
+        has_pipeline_yaml: false,
+        agent_cfg_command: "bin/nectere-speculum-witness",
+        agent_cfg_cmd_empty: false,
+        actual_files: ["agents/speculum-repro-witness/agent.json"],
+        actual_files_overflow: false,
+        support_files: [],
+        support_files_overflow: false
+    })
+    let bad_witness_skill: ManifestPlanOut = build_manifest_plan(ManifestPlanIn {
+        name: "speculum-repro-witness",
+        name_empty: false,
+        expected_cmd: "",
+        expected_cmd_empty: true,
+        has_agent_md: false,
+        has_agent_json: false,
+        has_skill_md: true,
+        has_pipeline_yaml: false,
+        agent_cfg_command: "",
+        agent_cfg_cmd_empty: true,
+        actual_files: ["skills/speculum-repro-witness/SKILL.md"],
+        actual_files_overflow: false,
+        support_files: ["skills/speculum-repro-witness/SKILL.md"],
+        support_files_overflow: false
+    })
+    let bad_extra: ManifestPlanOut = build_manifest_plan(ManifestPlanIn {
+        name: "demo",
+        name_empty: false,
+        expected_cmd: "",
+        expected_cmd_empty: true,
+        has_agent_md: true,
+        has_agent_json: false,
+        has_skill_md: false,
+        has_pipeline_yaml: false,
+        agent_cfg_command: "",
+        agent_cfg_cmd_empty: true,
+        actual_files: ["agents/demo/agent.md", "stray.txt"],
+        actual_files_overflow: false,
+        support_files: [],
+        support_files_overflow: false
+    })
+    let bad_cmd: ManifestPlanOut = build_manifest_plan(ManifestPlanIn {
+        name: "fides-standing-gate",
+        name_empty: false,
+        expected_cmd: "nectere-fides-gate",
+        expected_cmd_empty: false,
+        has_agent_md: false,
+        has_agent_json: true,
+        has_skill_md: false,
+        has_pipeline_yaml: false,
+        agent_cfg_command: "bin/wrong",
+        agent_cfg_cmd_empty: false,
+        actual_files: ["agents/fides-standing-gate/agent.json"],
+        actual_files_overflow: false,
+        support_files: [],
+        support_files_overflow: false
+    })
+    let h_ok: Bool = good_helper.ok && good_helper.protocol == 1i64 && good_helper.capabilities.len() == 2u64 && good_helper.files.len() == 5u64
+    h_ok && !bad_witness_skill.ok && !bad_extra.ok && !bad_cmd.ok
+end
+
+export pure fn spec_check_manifest_max_files_bound(extra_count: Int64) -> Bool
+    let build_step: (Bool, Seq<Utf8<0, 512>, 0, 256>) = repeat max_iters 150 with i: Int64 = 0i64, acc: Seq<Utf8<0, 512>, 0, 256> = []
+        if i >= extra_count || i >= 140i64 then
+            break (true, acc)
+        end
+        let p: Utf8<0, 512> = "skills/demo/f_".concat(i64_to_dec(i))
+        let app_r: (Bool, Seq<Utf8<0, 512>, 0, 256>) = append_s512(acc, p)
+        if !app_r.0 then
+            break (false, [])
+        end
+        continue(i + 1i64, app_r.1)
+    end
+    if !build_step.0 then
+        return false
+    end
+    let build_list: Seq<Utf8<0, 512>, 0, 256> = build_step.1
+    let with_entry: (Bool, Seq<Utf8<0, 512>, 0, 256>) = append_s512(build_list, "skills/demo/SKILL.md")
+    if !with_entry.0 then
+        return false
+    end
+    let res_with_entry: ManifestPlanOut = build_manifest_plan(ManifestPlanIn {
+        name: "demo",
+        name_empty: false,
+        expected_cmd: "",
+        expected_cmd_empty: true,
+        has_agent_md: false,
+        has_agent_json: false,
+        has_skill_md: true,
+        has_pipeline_yaml: false,
+        agent_cfg_command: "",
+        agent_cfg_cmd_empty: true,
+        actual_files: with_entry.1,
+        actual_files_overflow: false,
+        support_files: build_list,
+        support_files_overflow: false
+    })
+    let clamped: Int64 = if extra_count > 140i64 then 140i64 else extra_count end
+    let eff: Int64 = if clamped < 0i64 then 0i64 else clamped end
+    if eff + 1i64 <= 128i64 then
+        res_with_entry.ok
+    else
+        !res_with_entry.ok
+    end
+end

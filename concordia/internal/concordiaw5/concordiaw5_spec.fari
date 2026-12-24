@@ -1,0 +1,26 @@
+generator json_depths
+    kind int_range
+    output Int64
+    min_int 0
+    max_int 70
+end
+
+property json_nesting_64_enforced
+    forall d: Int64 from json_depths
+    invariant spec_check_nesting_bound(d) == true
+    max_cases 24
+    shrink_max_steps 4
+end
+
+scenario concordiaw5_boundary_checks
+    entry is_lower_hex64
+    seed 42
+    event at 0ms call "73abba055da798ecea8e8a18b7b764aef324d3e17c91eb9ed99d0d7598fed12a"
+    assert hex_and_trunc spec_check_hex_and_truncate() == true
+    assert dispatch_ok spec_check_dispatch_and_preconds() == true
+    assert lab_reval_ok spec_check_lab_meta_and_reval() == true
+    assert hex_good is_lower_hex64("73abba055da798ecea8e8a18b7b764aef324d3e17c91eb9ed99d0d7598fed12a") == true
+    assert hex_bad is_lower_hex64("bad") == false
+    assert depth_64 spec_check_nesting_bound(64) == true
+    assert depth_65 spec_check_nesting_bound(65) == true
+end

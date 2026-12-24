@@ -1,0 +1,25 @@
+generator extra_counts
+    kind int_range
+    output Int64
+    min_int 120
+    max_int 135
+end
+
+property manifest_file_cap_enforced
+    forall n: Int64 from extra_counts
+    invariant spec_check_manifest_max_files_bound(n) == true
+    max_cases 16
+    shrink_max_steps 4
+end
+
+scenario extbuildw5_boundary_checks
+    entry is_witness_package
+    seed 42
+    event at 0ms call "concordia-aggregation-verifier"
+    assert catalog_ok spec_check_catalog_and_containment() == true
+    assert manifests_ok spec_check_manifest_boundaries() == true
+    assert witness_yes is_witness_package("zero-token-gate-witness") == true
+    assert witness_no is_witness_package("legatus-audit-publisher") == false
+    assert boundary_127 spec_check_manifest_max_files_bound(127) == true
+    assert boundary_128 spec_check_manifest_max_files_bound(128) == true
+end

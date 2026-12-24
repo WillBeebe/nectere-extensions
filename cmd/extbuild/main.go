@@ -1,7 +1,7 @@
 // Command extbuild packages unsigned Nectere Extensions release directories,
 // generates validated nectere-extension.json manifests, and cross-compiles
 // zero-token helper binaries (including the isolated concordia sub-module)
-// for darwin/linux on amd64/arm64 using pure stdlib Go.
+// for darwin/linux on amd64/arm64 using thin OS adapters over Fari 5 extbuildw5.
 package main
 
 import (
@@ -14,59 +14,16 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strings"
-)
+	"unicode/utf8"
 
-const maxManifestFiles = 128
+	"github.com/WillBeebe/nectere-extensions/cmd/extbuild/internal/extbuildw5"
+)
 
 type helperTarget struct {
 	cmdName   string
 	moduleDir string
 	pkgPath   string
-}
-
-var helperTargets = map[string]helperTarget{
-	"concordia-aggregation-verifier": {cmdName: "nectere-concordia", moduleDir: "concordia", pkgPath: "./cmd/nectere-concordia"},
-	"fabrica-budget-guard":           {cmdName: "nectere-fabrica-guard", pkgPath: "./cmd/nectere-fabrica-guard"},
-	"fides-standing-gate":            {cmdName: "nectere-fides-gate", pkgPath: "./cmd/nectere-fides-gate"},
-	"instantia-refutation-witness":   {cmdName: "nectere-instantia-witness", pkgPath: "./cmd/nectere-instantia-witness"},
-	"memoria-vote-replay":            {cmdName: "nectere-memoria-replay", pkgPath: "./cmd/nectere-memoria-replay"},
-	"portus-transfer-witness":        {cmdName: "nectere-portus-witness", pkgPath: "./cmd/nectere-portus-witness"},
-	"speculum-repro-witness":         {cmdName: "nectere-speculum-witness", pkgPath: "./cmd/nectere-speculum-witness"},
-	"throughput-pacer-daemon":        {cmdName: "nectere-pacer", pkgPath: "./cmd/nectere-pacer"},
-	"zero-token-gate-witness":        {cmdName: "nectere-gate-witness", pkgPath: "./cmd/nectere-gate-witness"},
-}
-
-var witnessPackages = map[string]bool{
-	"concordia-aggregation-verifier": true,
-	"federated-verifier-guild":       true,
-	"fides-standing-gate":            true,
-	"instantia-refutation-witness":   true,
-	"memoria-vote-replay":            true,
-	"portus-transfer-witness":        true,
-	"speculum-repro-witness":         true,
-	"zero-token-gate-witness":        true,
-}
-
-// nectereV2Packages lists the 8 Nectere v2 lock-seq-4 packages:
-// 5 live pinned baseline packages + 3 rebased witnesses (speculum, portus, fides).
-var nectereV2Packages = []string{
-	"emergent-knowledge-crystallizer",
-	"federated-verifier-guild",
-	"fides-standing-gate",
-	"mobile-accord-concierge",
-	"portus-transfer-witness",
-	"speculum-repro-witness",
-	"throughput-pacer-daemon",
-	"zero-token-gate-witness",
-}
-
-var buildPlatforms = [][2]string{
-	{"darwin", "amd64"},
-	{"darwin", "arm64"},
-	{"linux", "amd64"},
-	{"linux", "arm64"},
 }
 
 type versionRange struct {
@@ -120,24 +77,46 @@ func main() {
 	os.Exit(code)
 }
 
+func boundedArg(s string, maxBytes int) (val string, tooLong bool, validUTF8 bool) {
+	validUTF8 = utf8.ValidString(s)
+	tooLong = len(s) > maxBytes
+	if validUTF8 && !tooLong {
+		val = s
+	}
+	return val, tooLong, validUTF8
+}
+
+func checkBuildErr(res extbuildw5.BuildErrorRec) error {
+	if res.Ok {
+		return nil
+	}
+	return &exitError{code: int(res.ExitCode), msg: res.Message}
+}
+
 func runCLI(args []string, stderr io.Writer) int {
-	if len(args) < 1 || len(args) > 2 {
-		fmt.Fprintln(stderr, "usage: extbuild <absolute-empty-output-dir> [all|--profiles-only|--nectere-v2]")
-		return 2
+	var arg1 string
+	if len(args) >= 2 {
+		arg1 = args[1]
+	}
+	modeArg, modeTooLong, modeValid := boundedArg(arg1, 64)
+	cliRes, err := extbuildw5.TryDecideCliMode(int64(len(args)), modeArg, modeTooLong, modeValid)
+	if err != nil {
+		fmt.Fprintf(stderr, "extbuild: %v\n", err)
+		return 1
+	}
+	if !cliRes.Ok {
+		fmt.Fprintln(stderr, cliRes.Message)
+		return int(cliRes.ExitCode)
 	}
 	wd, err := os.Getwd()
 	if err != nil {
 		fmt.Fprintf(stderr, "extbuild: getwd: %v\n", err)
 		return 1
 	}
-	mode := "all"
-	if len(args) == 2 {
-		mode = args[1]
-	}
 	err = runBuild(buildOptions{
 		repoDir: wd,
 		outDir:  args[0],
-		mode:    mode,
+		mode:    cliRes.Mode,
 	})
 	if err != nil {
 		fmt.Fprintln(stderr, err.Error())
@@ -151,31 +130,63 @@ func runCLI(args []string, stderr io.Writer) int {
 }
 
 func runBuild(opts buildOptions) error {
-	switch opts.mode {
-	case "all", "--profiles-only", "--nectere-v2":
-	default:
-		return &exitError{code: 2, msg: fmt.Sprintf("unsupported mode %q (want all, --profiles-only, or --nectere-v2)", opts.mode)}
-	}
-	if !filepath.IsAbs(opts.outDir) {
-		return &exitError{code: 2, msg: "output directory must be an absolute path"}
-	}
-	outside, err := isOutsideRepo(opts.repoDir, opts.outDir)
+	modeStr, modeTooLong, modeValid := boundedArg(opts.mode, 64)
+	outAbs := filepath.IsAbs(opts.outDir)
+
+	var resolveErr bool
+	var resolveMsg string
+	var repoReal, outReal string
+	var pathsOverLimit bool
+
+	rReal, err := resolveRealPath(opts.repoDir)
 	if err != nil {
-		return &exitError{code: 2, msg: fmt.Sprintf("resolve output directory: %v", err)}
-	}
-	if !outside {
-		return &exitError{code: 2, msg: "output directory must be outside the checkout"}
+		resolveErr = true
+		resolveMsg = clampValidUTF8(err.Error(), 512)
+	} else {
+		oReal, err := resolveRealPath(opts.outDir)
+		if err != nil {
+			resolveErr = true
+			resolveMsg = clampValidUTF8(err.Error(), 512)
+		} else if len(rReal) > 4096 || len(oReal) > 4096 || !utf8.ValidString(rReal) || !utf8.ValidString(oReal) {
+			pathsOverLimit = true
+		} else {
+			repoReal = rReal
+			outReal = oReal
+		}
 	}
 
 	revision := opts.revision
+	var gitDirty bool
 	if !opts.skipGit {
 		dirty, err := gitStatusPorcelain(opts.repoDir)
 		if err != nil {
 			return fmt.Errorf("git status: %w", err)
 		}
-		if dirty != "" {
-			return &exitError{code: 1, msg: "dirty source tree"}
-		}
+		gitDirty = dirty != ""
+	}
+
+	preRes, err := extbuildw5.TryValidatePreBuild(extbuildw5.PreBuildCheckIn{
+		Mode:           modeStr,
+		ModeTooLong:    modeTooLong,
+		ModeValidUtf8:  modeValid,
+		OutIsAbs:       outAbs,
+		PathResolveErr: resolveErr,
+		PathResolveMsg: resolveMsg,
+		RepoReal:       repoReal,
+		OutReal:        outReal,
+		PathSep:        string(filepath.Separator),
+		PathsOverLimit: pathsOverLimit,
+		SkipGit:        opts.skipGit,
+		GitDirty:       gitDirty,
+	})
+	if err != nil {
+		return err
+	}
+	if err := checkBuildErr(preRes); err != nil {
+		return err
+	}
+
+	if !opts.skipGit {
 		revision, err = gitHeadRevision(opts.repoDir)
 		if err != nil {
 			return fmt.Errorf("git rev-parse HEAD: %w", err)
@@ -189,8 +200,12 @@ func runBuild(opts buildOptions) error {
 	if err != nil {
 		return fmt.Errorf("read output dir: %w", err)
 	}
-	if len(existing) > 0 {
-		return &exitError{code: 2, msg: "output directory must be empty"}
+	emptyRes, err := extbuildw5.TryValidateOutputDirEmpty(int64(len(existing)))
+	if err != nil {
+		return err
+	}
+	if err := checkBuildErr(emptyRes); err != nil {
+		return err
 	}
 
 	pkgNames, err := selectPackages(opts.repoDir, opts.mode)
@@ -204,13 +219,22 @@ func runBuild(opts buildOptions) error {
 	}
 
 	for _, name := range pkgNames {
-		srcDir := filepath.Join(opts.repoDir, "packages", name)
-		info, err := os.Lstat(srcDir)
-		if err != nil || !info.IsDir() {
-			return fmt.Errorf("missing package: packages/%s", name)
+		if len(name) > 256 || !utf8.ValidString(name) {
+			return fmt.Errorf("invalid package name length/encoding: %q", name)
 		}
-		isHelper := isRegularFile(filepath.Join(srcDir, "agents", name, "agent.json"))
-		if opts.mode == "--profiles-only" && isHelper {
+		srcDir := filepath.Join(opts.repoDir, "packages", name)
+		info, statErr := os.Lstat(srcDir)
+		srcIsDir := statErr == nil && info.IsDir()
+		isHelper := srcIsDir && isRegularFile(filepath.Join(srcDir, "agents", name, "agent.json"))
+
+		step, err := extbuildw5.TryPlanPackageStep(opts.mode, name, srcIsDir, isHelper)
+		if err != nil {
+			return err
+		}
+		if !step.Ok {
+			return errors.New(step.Message)
+		}
+		if step.Skip {
 			continue
 		}
 
@@ -219,12 +243,7 @@ func runBuild(opts buildOptions) error {
 			return fmt.Errorf("%s: copy package: %w", name, err)
 		}
 
-		target, mapped := helperTargets[name]
-		if !mapped && isHelper {
-			return fmt.Errorf("unmapped helper package: %s", name)
-		}
-
-		manifest, err := buildManifest(dstDir, name, revision, target.cmdName)
+		manifest, err := buildManifest(dstDir, name, revision, step.ExpectedCmd)
 		if err != nil {
 			return err
 		}
@@ -236,17 +255,17 @@ func runBuild(opts buildOptions) error {
 			return fmt.Errorf("%s: write manifest: %w", name, err)
 		}
 
-		if !mapped {
+		if !step.ShouldCompile {
 			continue
 		}
-		for _, plat := range buildPlatforms {
-			goos, goarch := plat[0], plat[1]
-			outBin := filepath.Join(dstDir, "targets", goos, goarch, "bin", target.cmdName)
+		target := helperTarget{cmdName: step.ExpectedCmd, moduleDir: step.ModuleDir, pkgPath: step.PkgPath}
+		for _, plat := range step.Platforms {
+			outBin := filepath.Join(dstDir, "targets", plat.Goos, plat.Goarch, "bin", target.cmdName)
 			if err := os.MkdirAll(filepath.Dir(outBin), 0o755); err != nil {
 				return fmt.Errorf("%s: mkdir target bin dir: %w", name, err)
 			}
-			if err := compile(opts.repoDir, target, goos, goarch, outBin); err != nil {
-				return fmt.Errorf("%s (%s/%s): %w", name, goos, goarch, err)
+			if err := compile(opts.repoDir, target, plat.Goos, plat.Goarch, outBin); err != nil {
+				return fmt.Errorf("%s (%s/%s): %w", name, plat.Goos, plat.Goarch, err)
 			}
 		}
 	}
@@ -260,29 +279,48 @@ func runBuild(opts buildOptions) error {
 		if err != nil {
 			return fmt.Errorf("git status (post-build): %w", err)
 		}
-		if endRev != revision || dirty != "" {
-			return &exitError{code: 1, msg: "source changed during build"}
+		postRes, err := extbuildw5.TryValidatePostBuildGit(opts.skipGit, endRev == revision, dirty != "")
+		if err != nil {
+			return err
+		}
+		if err := checkBuildErr(postRes); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
 func selectPackages(repoDir, mode string) ([]string, error) {
-	if mode == "--nectere-v2" {
-		return slices.Clone(nectereV2Packages), nil
-	}
-	entries, err := os.ReadDir(filepath.Join(repoDir, "packages"))
-	if err != nil {
-		return nil, fmt.Errorf("read packages directory: %w", err)
-	}
 	var names []string
-	for _, ent := range entries {
-		if ent.IsDir() {
-			names = append(names, ent.Name())
+	var overflow bool
+	if mode != "--nectere-v2" {
+		entries, err := os.ReadDir(filepath.Join(repoDir, "packages"))
+		if err != nil {
+			return nil, fmt.Errorf("read packages directory: %w", err)
+		}
+		for _, ent := range entries {
+			if !ent.IsDir() {
+				continue
+			}
+			if len(names) >= 256 {
+				overflow = true
+				break
+			}
+			nm := ent.Name()
+			if len(nm) > 256 || !utf8.ValidString(nm) {
+				return nil, fmt.Errorf("invalid package directory name: %q", nm)
+			}
+			names = append(names, nm)
 		}
 	}
-	slices.Sort(names)
-	return names, nil
+	plan, err := extbuildw5.TrySelectPackages(mode, names, overflow)
+	if err != nil {
+		return nil, err
+	}
+	if !plan.Ok {
+		return nil, errors.New(plan.Message)
+	}
+	return plan.Packages, nil
 }
 
 func resolveRealPath(p string) (string, error) {
@@ -295,7 +333,9 @@ func resolveRealPath(p string) (string, error) {
 	for {
 		resolved, err := filepath.EvalSymlinks(cur)
 		if err == nil {
-			slices.Reverse(missing)
+			for i, j := 0, len(missing)-1; i < j; i, j = i+1, j-1 {
+				missing[i], missing[j] = missing[j], missing[i]
+			}
 			return filepath.Join(append([]string{resolved}, missing...)...), nil
 		}
 		if !errors.Is(err, os.ErrNotExist) {
@@ -310,23 +350,8 @@ func resolveRealPath(p string) (string, error) {
 	}
 }
 
-func isOutsideRepo(repoDir, outDir string) (bool, error) {
-	repoReal, err := resolveRealPath(repoDir)
-	if err != nil {
-		return false, err
-	}
-	outReal, err := resolveRealPath(outDir)
-	if err != nil {
-		return false, err
-	}
-	if outReal == repoReal || strings.HasPrefix(outReal, repoReal+string(filepath.Separator)) {
-		return false, nil
-	}
-	return true, nil
-}
-
 func copyPackageTree(srcDir, dstDir string) error {
-	return filepath.WalkDir(srcDir, func(path string, d fs.DirEntry, walkErr error) error {
+	return filepath.WalkDir(srcDir, func(path string, _ fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
@@ -357,8 +382,15 @@ func copyPackageTree(srcDir, dstDir string) error {
 }
 
 func buildManifest(dir, name, revision, expectedCmd string) (extensionManifest, error) {
+	if len(name) > 256 || !utf8.ValidString(name) {
+		return extensionManifest{}, fmt.Errorf("%s: package name invalid or exceeds limit", name)
+	}
+	if len(expectedCmd) > 128 || !utf8.ValidString(expectedCmd) {
+		return extensionManifest{}, fmt.Errorf("%s: command name invalid or exceeds limit", name)
+	}
 	var actualFiles []string
-	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, walkErr error) error {
+	var actualOverflow bool
+	err := filepath.WalkDir(dir, func(path string, _ fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
@@ -378,69 +410,29 @@ func buildManifest(dir, name, revision, expectedCmd string) (extensionManifest, 
 			return fmt.Errorf("%s: unsafe symlink or non-regular entry: %s", name, relPosix)
 		}
 		if info.Mode().IsRegular() {
-			actualFiles = append(actualFiles, relPosix)
+			if len(relPosix) > 512 || !utf8.ValidString(relPosix) {
+				return fmt.Errorf("%s: file path invalid or exceeds 512 bytes: %s", name, relPosix)
+			}
+			if len(actualFiles) >= 256 {
+				actualOverflow = true
+			} else {
+				actualFiles = append(actualFiles, relPosix)
+			}
 		}
 		return nil
 	})
 	if err != nil {
 		return extensionManifest{}, err
 	}
-	slices.Sort(actualFiles)
 
-	type candidate struct {
-		cap  string
-		path string
-	}
-	candidates := []candidate{
-		{"agent", filepath.Join(dir, "agents", name, "agent.md")},
-		{"zero-token-helper", filepath.Join(dir, "agents", name, "agent.json")},
-		{"skill", filepath.Join(dir, "skills", name, "SKILL.md")},
-		{"pipeline-component", filepath.Join(dir, "pipelines", "components", name+".yaml")},
-	}
-	var matched []candidate
-	for _, c := range candidates {
-		if isRegularFile(c.path) {
-			matched = append(matched, c)
-		}
-	}
-	if len(matched) != 1 {
-		return extensionManifest{}, fmt.Errorf("%s: expected exactly one primary entrypoint, found %d", name, len(matched))
-	}
+	hasAgentMD := isRegularFile(filepath.Join(dir, "agents", name, "agent.md"))
+	hasAgentJSON := isRegularFile(filepath.Join(dir, "agents", name, "agent.json"))
+	hasSkillMD := isRegularFile(filepath.Join(dir, "skills", name, "SKILL.md"))
+	hasPipelineYAML := isRegularFile(filepath.Join(dir, "pipelines", "components", name+".yaml"))
 
-	primary := matched[0].cap
-	entryAbs := matched[0].path
-	entryRelPath, err := filepath.Rel(dir, entryAbs)
-	if err != nil {
-		return extensionManifest{}, err
-	}
-	entryRel := filepath.ToSlash(entryRelPath)
-
-	caps := []string{primary}
-	if witnessPackages[name] {
-		if primary != "agent" && primary != "zero-token-helper" {
-			return extensionManifest{}, fmt.Errorf("%s: verifier/witness requires agent or zero-token-helper primary capability", name)
-		}
-		caps = append(caps, "verifier/witness")
-	}
-
-	manifest := extensionManifest{
-		Schema:       1,
-		Name:         name,
-		Version:      "2.0.0",
-		Revision:     revision,
-		Nectere:      versionRange{Min: "2.0.0", MaxExclusive: "3.0.0"},
-		Nexum:        versionRange{Min: "3.9.0", MaxExclusive: "4.0.0"},
-		Capabilities: caps,
-		Entry:        entryRel,
-	}
-
-	files := []manifestFile{{Path: entryRel, SHA256: ""}}
-	declared := map[string]bool{entryRel: true}
-
-	switch {
-	case primary == "zero-token-helper":
-		manifest.Protocol = 1
-		raw, err := os.ReadFile(entryAbs)
+	var agentCfgCmd string
+	if !hasAgentMD && hasAgentJSON && !hasSkillMD && !hasPipelineYAML {
+		raw, err := os.ReadFile(filepath.Join(dir, "agents", name, "agent.json"))
 		if err != nil {
 			return extensionManifest{}, fmt.Errorf("%s: read agent.json: %w", name, err)
 		}
@@ -448,61 +440,78 @@ func buildManifest(dir, name, revision, expectedCmd string) (extensionManifest, 
 		if err := json.Unmarshal(raw, &cfg); err != nil {
 			return extensionManifest{}, fmt.Errorf("%s: parse agent.json: %w", name, err)
 		}
-		wantCmd := "bin/" + expectedCmd
-		if expectedCmd == "" || cfg.CommandSpec.Command != wantCmd {
-			return extensionManifest{}, fmt.Errorf("%s: command_spec.command %q does not match %q", name, cfg.CommandSpec.Command, wantCmd)
+		if len(cfg.CommandSpec.Command) > 256 || !utf8.ValidString(cfg.CommandSpec.Command) {
+			return extensionManifest{}, fmt.Errorf("%s: command_spec.command invalid or exceeds 256 bytes", name)
 		}
-		for _, plat := range buildPlatforms {
-			files = append(files, manifestFile{
-				Path:   cfg.CommandSpec.Command,
-				Target: plat[0] + "/" + plat[1],
-				SHA256: "",
-			})
-		}
-	case expectedCmd != "":
-		return extensionManifest{}, fmt.Errorf("%s: non-helper package unexpectedly mapped to command %q", name, expectedCmd)
-	case primary == "skill":
-		supportRoot := filepath.Join(dir, "skills", name)
-		supportFiles, err := collectSupportFiles(dir, supportRoot, entryRel)
+		agentCfgCmd = cfg.CommandSpec.Command
+	}
+
+	var supportFiles []string
+	var supportOverflow bool
+	if !hasAgentMD && !hasAgentJSON && hasSkillMD && !hasPipelineYAML {
+		var err error
+		supportFiles, supportOverflow, err = collectSupportFiles(dir, filepath.Join(dir, "skills", name), "skills/"+name+"/SKILL.md")
 		if err != nil {
 			return extensionManifest{}, err
 		}
-		for _, rel := range supportFiles {
-			files = append(files, manifestFile{Path: rel, SHA256: ""})
-			declared[rel] = true
-		}
-	case primary == "pipeline-component":
+	} else if !hasAgentMD && !hasAgentJSON && !hasSkillMD && hasPipelineYAML {
 		supportRoot := filepath.Join(dir, "pipelines", "components", name)
-		if info, err := os.Stat(supportRoot); err == nil && info.IsDir() {
-			supportFiles, err := collectSupportFiles(dir, supportRoot, "")
+		if info, statErr := os.Stat(supportRoot); statErr == nil && info.IsDir() {
+			var err error
+			supportFiles, supportOverflow, err = collectSupportFiles(dir, supportRoot, "")
 			if err != nil {
 				return extensionManifest{}, err
 			}
-			for _, rel := range supportFiles {
-				files = append(files, manifestFile{Path: rel, SHA256: ""})
-				declared[rel] = true
-			}
 		}
 	}
 
-	var unexpected []string
-	for _, rel := range actualFiles {
-		if !declared[rel] {
-			unexpected = append(unexpected, rel)
-		}
+	plan, err := extbuildw5.TryBuildManifestPlan(extbuildw5.ManifestPlanIn{
+		Name:                 name,
+		NameEmpty:            name == "",
+		ExpectedCmd:          expectedCmd,
+		ExpectedCmdEmpty:     expectedCmd == "",
+		HasAgentMd:           hasAgentMD,
+		HasAgentJson:         hasAgentJSON,
+		HasSkillMd:           hasSkillMD,
+		HasPipelineYaml:      hasPipelineYAML,
+		AgentCfgCommand:      agentCfgCmd,
+		AgentCfgCmdEmpty:     agentCfgCmd == "",
+		ActualFiles:          actualFiles,
+		ActualFilesOverflow:  actualOverflow,
+		SupportFiles:         supportFiles,
+		SupportFilesOverflow: supportOverflow,
+	})
+	if err != nil {
+		return extensionManifest{}, err
 	}
-	if len(unexpected) > 0 {
-		return extensionManifest{}, fmt.Errorf("%s: unexpected undeclared files: %v", name, unexpected)
+	if !plan.Ok {
+		return extensionManifest{}, errors.New(plan.Message)
 	}
-	if len(files) > maxManifestFiles {
-		return extensionManifest{}, fmt.Errorf("%s: too many files (%d > %d)", name, len(files), maxManifestFiles)
+
+	files := make([]manifestFile, 0, len(plan.Files))
+	for _, f := range plan.Files {
+		files = append(files, manifestFile{
+			Path:   f.Path,
+			Target: f.Target,
+		})
 	}
-	manifest.Files = files
-	return manifest, nil
+	return extensionManifest{
+		Schema:       int(plan.Schema),
+		Name:         plan.Name,
+		Version:      plan.Version,
+		Revision:     revision,
+		Nectere:      versionRange{Min: plan.NectereMin, MaxExclusive: plan.NectereMaxExclusive},
+		Nexum:        versionRange{Min: plan.NexumMin, MaxExclusive: plan.NexumMaxExclusive},
+		Capabilities: plan.Capabilities,
+		Entry:        plan.Entry,
+		Protocol:     int(plan.Protocol),
+		Files:        files,
+	}, nil
 }
 
-func collectSupportFiles(pkgRoot, supportRoot, skipRel string) ([]string, error) {
+func collectSupportFiles(pkgRoot, supportRoot, skipRel string) ([]string, bool, error) {
 	var out []string
+	var overflow bool
 	err := filepath.WalkDir(supportRoot, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -518,14 +527,20 @@ func collectSupportFiles(pkgRoot, supportRoot, skipRel string) ([]string, error)
 		if relPosix == skipRel {
 			return nil
 		}
-		out = append(out, relPosix)
+		if len(relPosix) > 512 || !utf8.ValidString(relPosix) {
+			return fmt.Errorf("support file path invalid or exceeds 512 bytes: %s", relPosix)
+		}
+		if len(out) >= 256 {
+			overflow = true
+		} else {
+			out = append(out, relPosix)
+		}
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	slices.Sort(out)
-	return out, nil
+	return out, overflow, nil
 }
 
 func marshalManifest(m extensionManifest) ([]byte, error) {
@@ -590,4 +605,18 @@ func gitHeadRevision(repoDir string) (string, error) {
 func isRegularFile(path string) bool {
 	info, err := os.Lstat(path)
 	return err == nil && info.Mode().IsRegular()
+}
+
+func clampValidUTF8(s string, maxBytes int) string {
+	if !utf8.ValidString(s) {
+		s = strings.ToValidUTF8(s, "?")
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	n := maxBytes
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }

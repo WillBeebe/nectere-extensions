@@ -1,0 +1,912 @@
+fari 5
+
+export application concordiaw5
+
+profile
+    name "concordiaw5"
+    max_loop_steps 4194304
+    max_alloc_bytes 67108864
+    max_call_depth 24
+end
+
+export record DecisionOutcome
+    ok: Bool
+    turn_action: Utf8<0, 32>
+    summary: Utf8<0, 512>
+    message: Utf8<0, 1024>
+end
+
+export record TruncatePlan
+    needs_truncate: Bool
+    keep_bytes: Int64
+    append_ellipsis: Bool
+end
+
+export record TurnDispatchOut
+    ok: Bool
+    route: Utf8<0, 32>
+    turn_action: Utf8<0, 32>
+    summary: Utf8<0, 512>
+    message: Utf8<0, 1024>
+end
+
+export record ActionPrecondIn
+    route: Utf8<0, 32>
+    has_client: Bool
+    task_name_empty: Bool
+    report_hash_empty: Bool
+    has_submit_review: Bool
+    submit_review_val: Bool
+    has_park: Bool
+    park_val: Bool
+    req_park: Bool
+    policy_sha: Utf8<0, 128>
+    policy_sha_empty: Bool
+    policy_sha_too_long: Bool
+    exp_proof_sha: Utf8<0, 128>
+    exp_proof_sha_empty: Bool
+    exp_proof_sha_too_long: Bool
+    exp_out_sha: Utf8<0, 128>
+    exp_out_sha_empty: Bool
+    exp_out_sha_too_long: Bool
+end
+
+export record ActionPrecondOut
+    ok: Bool
+    submit_review: Bool
+    park: Bool
+    turn_action: Utf8<0, 32>
+    summary: Utf8<0, 512>
+    message: Utf8<0, 1024>
+end
+
+export record ContentAssertionIn
+    content_bytes: Int64
+    content_lines: Int64
+    min_bytes: Int64
+    max_bytes: Int64
+    max_lines: Int64
+    expected_sha256: Utf8<0, 128>
+    expected_sha256_empty: Bool
+    expected_sha256_too_long: Bool
+    actual_sha256: Utf8<0, 128>
+    has_missing_needle: Bool
+    missing_needle: Utf8<0, 256>
+    missing_needle_too_long: Bool
+    has_forbidden_needle: Bool
+    forbidden_needle: Utf8<0, 256>
+    forbidden_needle_too_long: Bool
+end
+
+export record ProofSourceDecision
+    ok: Bool
+    source: Utf8<0, 32>
+    message: Utf8<0, 256>
+end
+
+export record ArtifactSourceDecision
+    ok: Bool
+    source: Utf8<0, 32>
+    required: Bool
+    message: Utf8<0, 512>
+end
+
+export record EvalReportMetaIn
+    expected_labs: Seq<Utf8<0, 256>, 0, 256>
+    expected_overflow: Bool
+    received_labs: Seq<Utf8<0, 256>, 0, 256>
+    received_overflow: Bool
+    study_min_labs: Int64
+    opt_min_labs: Int64
+    study_min_samples: Int64
+    opt_min_samples: Int64
+    partial: Bool
+    weighted_mean_dec: Utf8<0, 128>
+    unit: Utf8<0, 128>
+    total_count: Int64
+end
+
+export record EvalReportMetaOut
+    ok: Bool
+    message: Utf8<0, 512>
+    expected_labs: Seq<Utf8<0, 256>, 0, 256>
+    received_labs: Seq<Utf8<0, 256>, 0, 256>
+    missing_labs: Seq<Utf8<0, 256>, 0, 256>
+    min_labs_required: Int64
+    min_samples_per_lab: Int64
+    status: Utf8<0, 32>
+    summary: Utf8<0, 512>
+end
+
+export record ConcordiaAssessIn
+    action: Utf8<0, 32>
+    task_name: Utf8<0, 256>
+    task_name_empty: Bool
+    dissent: Bool
+    err_msg: Utf8<0, 1024>
+    study_id: Utf8<0, 256>
+    policy_sha: Utf8<0, 128>
+    proof_sha: Utf8<0, 128>
+    report_sha: Utf8<0, 128>
+    received_count: Int64
+    expected_count: Int64
+    note_trimmed: Utf8<0, 4096>
+    note_nonempty: Bool
+end
+
+export record GateAssessItem
+    name: Utf8<0, 128>
+    kind: Utf8<0, 64>
+    required: Bool
+    passed: Bool
+    duration_ms: Int64
+    detail: Utf8<0, 512>
+end
+
+export record FinishTurnPlanIn
+    action: Utf8<0, 32>
+    task_name: Utf8<0, 256>
+    task_name_empty: Bool
+    verify_ok: Bool
+    verify_err: Utf8<0, 1024>
+    study_id: Utf8<0, 256>
+    policy_sha: Utf8<0, 128>
+    proof_sha: Utf8<0, 128>
+    report_sha: Utf8<0, 128>
+    submit_review: Bool
+    review_ctx_err: Bool
+    review_post_err: Bool
+end
+
+export record FinishTurnPlanOut
+    passed: Bool
+    dissent: Bool
+    clear_report: Bool
+    submit_attempt: Bool
+    review_submitted: Bool
+    return_err: Bool
+    turn_action: Utf8<0, 32>
+    turn_summary: Utf8<0, 2048>
+end
+
+export record GateWitnessPlanIn
+    task_name: Utf8<0, 256>
+    task_name_empty: Bool
+    passed_all_required: Bool
+    passed_count: Int64
+    total_count: Int64
+    failed_count: Int64
+    submit_review: Bool
+    review_ctx_err: Bool
+    review_post_err: Bool
+end
+
+export record GateWitnessPlanOut
+    passed: Bool
+    dissent: Bool
+    verdict_upper: Utf8<0, 16>
+    review_submitted: Bool
+    return_err: Bool
+    turn_action: Utf8<0, 32>
+    turn_summary: Utf8<0, 512>
+end
+
+export pure fn input_schema() -> Utf8<0, 64>
+    "nectere.concordia-input/v1"
+end
+
+export pure fn method_domain() -> Utf8<0, 64>
+    "nectere/concordia/v1"
+end
+
+export pure fn aggregation_slot() -> Utf8<0, 32>
+    "aggregation"
+end
+
+export pure fn output_slot() -> Utf8<0, 32>
+    "output"
+end
+
+export pure fn agent_name() -> Utf8<0, 64>
+    "concordia-aggregation-verifier"
+end
+
+export pure fn max_json_nesting_depth() -> Int64
+    64i64
+end
+
+export pure fn max_assessment_len() -> Int64
+    4000i64
+end
+
+export pure fn engine_capabilities() -> Seq<Utf8<0, 32>, 0, 8>
+    ["validate_policy", "evaluate", "revalidate", "artifact_check", "nex_witness_review"]
+end
+
+pure fn ok_decision() -> DecisionOutcome
+    DecisionOutcome { ok: true, turn_action: "", summary: "", message: "" }
+end
+
+pure fn err_decision(action: Utf8<0, 32>, sum: Utf8<0, 512>, msg: Utf8<0, 1024>) -> DecisionOutcome
+    DecisionOutcome { ok: false, turn_action: action, summary: sum, message: msg }
+end
+
+pure fn dec_digit(d: UInt64) -> Utf8<1, 1>
+    match d
+        0u64 -> "0"
+        1u64 -> "1"
+        2u64 -> "2"
+        3u64 -> "3"
+        4u64 -> "4"
+        5u64 -> "5"
+        6u64 -> "6"
+        7u64 -> "7"
+        8u64 -> "8"
+        _ -> "9"
+    end
+end
+
+pure fn cat_32(a: Utf8<0, 32>, b: Utf8<0, 32>) -> (Bool, Utf8<0, 32>)
+    let r: Result<Utf8<0, 32>, Unit> = a.concat(b)
+    match r
+        Ok(v) -> (true, v)
+        Err(_) -> (false, "")
+    end
+end
+
+pure fn i64_to_dec(v: Int64) -> Utf8<0, 32>
+    if v == 0i64 then
+        "0"
+    else
+        let mag: UInt64 = if v < 0i64 then
+            if v == (-9223372036854775807i64 - 1i64) then 9223372036854775808u64 else ((-v) as UInt64) end
+        else
+            (v as UInt64)
+        end
+        let step_r: (Bool, Utf8<0, 32>) = repeat max_iters 24 with cur: UInt64 = mag, acc: Utf8<0, 32> = ""
+            if cur == 0u64 then
+                break (true, acc)
+            end
+            let jr: (Bool, Utf8<0, 32>) = cat_32(dec_digit(cur % 10u64), acc)
+            if !jr.0 then
+                break (false, "")
+            end
+            continue(cur / 10u64, jr.1)
+        end
+        if !step_r.0 then
+            "overflow"
+        else if v < 0i64 then
+            let nr: (Bool, Utf8<0, 32>) = cat_32("-", step_r.1)
+            if nr.0 then nr.1 else "-overflow" end
+        else
+            step_r.1
+        end end
+    end
+end
+
+pure fn cmp_s256(a: Utf8<0, 256>, b: Utf8<0, 256>) -> Int8
+    let na: UInt64 = a.byte_len()
+    let nb: UInt64 = b.byte_len()
+    let lim: UInt64 = if na < nb then na else nb end
+    repeat max_iters 257 with i: UInt64 = 0u64
+        if i >= lim then
+            if na < nb then break -1i8 else if na > nb then break 1i8 else break 0i8 end end
+        end
+        let ba: UInt8 = a.byte_at(i).unwrap_or(0u8)
+        let bb: UInt8 = b.byte_at(i).unwrap_or(0u8)
+        if ba < bb then break -1i8 end
+        if ba > bb then break 1i8 end
+        continue(i + 1u64)
+    end
+end
+
+pure fn append_s256(xs: Seq<Utf8<0, 256>, 0, 256>, v: Utf8<0, 256>) -> (Bool, Seq<Utf8<0, 256>, 0, 256>)
+    let r: Result<Seq<Utf8<0, 256>, 0, 256>, Unit> = xs.append(v)
+    match r
+        Ok(nx) -> (true, nx)
+        Err(_) -> (false, [])
+    end
+end
+
+export pure fn is_lower_hex64(s: Utf8<0, 128>) -> Bool
+    if s.byte_len() != 64u64 then
+        return false
+    end
+    repeat max_iters 65 with i: UInt64 = 0u64
+        if i >= 64u64 then
+            break true
+        end
+        let c: UInt8 = s.byte_at(i).unwrap_or(0u8)
+        let ok: Bool = (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8)
+        if !ok then
+            break false
+        end
+        continue(i + 1u64)
+    end
+end
+
+export pure fn compute_line_count(is_empty: Bool, trimmed_newlines: Int64) -> Int64
+    if is_empty then
+        return 0i64
+    end
+    if trimmed_newlines < 0i64 then
+        return 1i64
+    end
+    trimmed_newlines + 1i64
+end
+
+export pure fn compute_truncate_plan(str_len: Int64, max_len: Int64) -> TruncatePlan
+    if max_len <= 0i64 || str_len <= max_len then
+        return TruncatePlan { needs_truncate: false, keep_bytes: str_len, append_ellipsis: false }
+    end
+    if max_len <= 3i64 then
+        return TruncatePlan { needs_truncate: true, keep_bytes: max_len, append_ellipsis: false }
+    end
+    TruncatePlan { needs_truncate: true, keep_bytes: max_len - 3i64, append_ellipsis: true }
+end
+
+export pure fn validate_json_depth(depth: Int64) -> DecisionOutcome
+    if depth > max_json_nesting_depth() then
+        return err_decision("error", "JSON nesting exceeds 64 levels", "JSON nesting exceeds 64 levels")
+    end
+    ok_decision()
+end
+
+export pure fn validate_json_token_rule(
+    depth: Int64,
+    allow_null: Bool,
+    is_null: Bool,
+    is_obj_key: Bool,
+    key_is_string: Bool,
+    key_duplicate_or_upper: Bool,
+    key_name: Utf8<0, 256>
+) -> DecisionOutcome
+    if depth > max_json_nesting_depth() then
+        return err_decision("error", "JSON nesting exceeds 64 levels", "JSON nesting exceeds 64 levels")
+    end
+    if is_null && !allow_null then
+        return err_decision("error", "null values are not allowed", "null values are not allowed")
+    end
+    if is_obj_key then
+        if !key_is_string then
+            return err_decision("error", "object key must be a string", "object key must be a string")
+        end
+        if key_duplicate_or_upper then
+            let msg: Utf8<0, 512> = "duplicate or non-lowercase JSON key \"".concat(key_name).concat("\"")
+            return err_decision("error", "duplicate or non-lowercase JSON key", msg)
+        end
+    end
+    ok_decision()
+end
+
+export pure fn evaluate_content_assertions_policy(in: ContentAssertionIn) -> DecisionOutcome
+    if in.min_bytes > 0i64 && in.content_bytes < in.min_bytes then
+        let msg: Utf8<0, 256> = "size ".concat(i64_to_dec(in.content_bytes)).concat(" < min_bytes ").concat(i64_to_dec(in.min_bytes))
+        return err_decision("dissent", msg, msg)
+    end
+    if in.max_bytes > 0i64 && in.content_bytes > in.max_bytes then
+        let msg: Utf8<0, 256> = "size ".concat(i64_to_dec(in.content_bytes)).concat(" > max_bytes ").concat(i64_to_dec(in.max_bytes))
+        return err_decision("dissent", msg, msg)
+    end
+    if in.max_lines > 0i64 && in.content_lines > in.max_lines then
+        let msg: Utf8<0, 256> = "lines ".concat(i64_to_dec(in.content_lines)).concat(" > max_lines ").concat(i64_to_dec(in.max_lines))
+        return err_decision("dissent", msg, msg)
+    end
+    if !in.expected_sha256_empty then
+        if in.expected_sha256_too_long || !str_eq(in.actual_sha256, in.expected_sha256) then
+            let msg: Utf8<0, 512> = "sha256 mismatch: got ".concat(in.actual_sha256).concat(" want ").concat(in.expected_sha256)
+            return err_decision("dissent", msg, msg)
+        end
+    end
+    if in.has_missing_needle then
+        if in.missing_needle_too_long then
+            return err_decision("dissent", "output missing required substring", "output missing required substring")
+        end
+        let msg: Utf8<0, 512> = "output missing required substring \"".concat(in.missing_needle).concat("\"")
+        return err_decision("dissent", msg, msg)
+    end
+    if in.has_forbidden_needle then
+        if in.forbidden_needle_too_long then
+            return err_decision("dissent", "output contains forbidden substring", "output contains forbidden substring")
+        end
+        let msg: Utf8<0, 512> = "output contains forbidden substring \"".concat(in.forbidden_needle).concat("\"")
+        return err_decision("dissent", msg, msg)
+    end
+    ok_decision()
+end
+
+export pure fn decide_turn_dispatch(has_payload: Bool, action: Utf8<0, 64>, action_empty: Bool, action_too_long: Bool, check_count: Int64) -> TurnDispatchOut
+    if !has_payload then
+        return TurnDispatchOut {
+            ok: false, route: "", turn_action: "fail_closed",
+            summary: "concordia-verifier payload is required",
+            message: "concordia-verifier: payload is required (fail closed)"
+        }
+    end
+    if action_too_long then
+        return TurnDispatchOut {
+            ok: false, route: "", turn_action: "error",
+            summary: "unsupported concordia-verifier action",
+            message: "concordia-verifier: unsupported action"
+        }
+    end
+    if !action_empty && check_count > 0i64 then
+        return TurnDispatchOut {
+            ok: false, route: "", turn_action: "fail_closed",
+            summary: "cannot combine action and checks",
+            message: "concordia-verifier: cannot combine action and checks in one turn"
+        }
+    end
+    if action_empty && check_count == 0i64 then
+        return TurnDispatchOut {
+            ok: false, route: "", turn_action: "fail_closed",
+            summary: "action or checks is required",
+            message: "concordia-verifier: action or checks is required (fail closed)"
+        }
+    end
+    if action_empty then
+        return TurnDispatchOut { ok: true, route: "artifact_checks", turn_action: "", summary: "", message: "" }
+    end
+    if str_eq(action, "validate_policy") || str_eq(action, "evaluate") || str_eq(action, "revalidate") then
+        let route_val: Utf8<0, 32> = if str_eq(action, "validate_policy") then
+            "validate_policy"
+        else if str_eq(action, "evaluate") then
+            "evaluate"
+        else
+            "revalidate"
+        end end
+        return TurnDispatchOut { ok: true, route: route_val, turn_action: "", summary: "", message: "" }
+    end
+    let msg: Utf8<0, 256> = "concordia-verifier: unsupported action \"".concat(action).concat("\"")
+    TurnDispatchOut {
+        ok: false, route: "", turn_action: "error",
+        summary: "unsupported concordia-verifier action",
+        message: msg
+    }
+end
+
+pure fn precond_err(action: Utf8<0, 32>, sum: Utf8<0, 512>, msg: Utf8<0, 1024>, sr: Bool, pk: Bool) -> ActionPrecondOut
+    ActionPrecondOut { ok: false, submit_review: sr, park: pk, turn_action: action, summary: sum, message: msg }
+end
+
+export pure fn validate_action_preconditions(in: ActionPrecondIn) -> ActionPrecondOut
+    let submit_review: Bool = if in.has_submit_review then in.submit_review_val else (in.has_client && !in.task_name_empty) end
+    let park: Bool = if in.has_park then in.park_val else in.req_park end
+    if str_eq(in.route, "validate_policy") then
+        if in.has_submit_review && in.submit_review_val then
+            return precond_err("fail_closed", "validate_policy cannot submit witness review", "concordia-verifier: validate_policy cannot submit nex_witness_review (use evaluate or revalidate)", submit_review, park)
+        end
+        if !in.policy_sha_empty && (in.policy_sha_too_long || !is_lower_hex64(in.policy_sha)) then
+            return precond_err("fail_closed", "invalid policy_sha256 format", "aggregation: required method needs a lowercase SHA-256 policy digest", submit_review, park)
+        end
+        if !in.exp_proof_sha_empty && (in.exp_proof_sha_too_long || !is_lower_hex64(in.exp_proof_sha)) then
+            return precond_err("fail_closed", "invalid expected_proof_sha256 format", "concordia-verifier: expected_proof_sha256 must be lowercase 64-hex SHA-256", submit_review, park)
+        end
+        return ActionPrecondOut { ok: true, submit_review: submit_review, park: park, turn_action: "", summary: "", message: "" }
+    end
+    if str_eq(in.route, "artifact_checks") then
+        if submit_review && (!in.has_client || in.task_name_empty || in.report_hash_empty) then
+            return precond_err("error", "sidecar client, task_name, and expected_report_hash required for nex_witness_review", "concordia-verifier: sidecar client, task_name, and expected_report_hash are required to submit nex_witness_review", submit_review, park)
+        end
+        return ActionPrecondOut { ok: true, submit_review: submit_review, park: park, turn_action: "", summary: "", message: "" }
+    end
+    if in.policy_sha_empty || in.policy_sha_too_long || !is_lower_hex64(in.policy_sha) then
+        let sum: Utf8<0, 128> = in.route.concat(" requires lowercase SHA-256 policy_sha256")
+        return precond_err("fail_closed", sum, "aggregation: required method needs a lowercase SHA-256 policy digest", submit_review, park)
+    end
+    if !in.exp_proof_sha_empty && (in.exp_proof_sha_too_long || !is_lower_hex64(in.exp_proof_sha)) then
+        return precond_err("fail_closed", "invalid expected_proof_sha256 format", "concordia-verifier: expected_proof_sha256 must be lowercase 64-hex SHA-256", submit_review, park)
+    end
+    if str_eq(in.route, "revalidate") && !in.exp_out_sha_empty && (in.exp_out_sha_too_long || !is_lower_hex64(in.exp_out_sha)) then
+        return precond_err("fail_closed", "invalid expected_output_sha256 format", "concordia-verifier: expected_output_sha256 must be lowercase 64-hex SHA-256", submit_review, park)
+    end
+    if submit_review && (!in.has_client || in.task_name_empty || in.report_hash_empty) then
+        return precond_err("error", "sidecar client, task_name, and expected_report_hash required for nex_witness_review", "concordia-verifier: sidecar client, task_name, and expected_report_hash are required to submit nex_witness_review", submit_review, park)
+    end
+    ActionPrecondOut { ok: true, submit_review: submit_review, park: park, turn_action: "", summary: "", message: "" }
+end
+
+export pure fn decide_proof_source(has_raw: Bool, has_b64: Bool, has_client: Bool, task_name_empty: Bool) -> ProofSourceDecision
+    if has_raw && has_b64 then
+        return ProofSourceDecision { ok: false, source: "", message: "concordia-verifier: specify only one of input or input_base64" }
+    end
+    if has_raw then
+        return ProofSourceDecision { ok: true, source: "raw", message: "" }
+    end
+    if has_b64 then
+        return ProofSourceDecision { ok: true, source: "base64", message: "" }
+    end
+    if has_client && !task_name_empty then
+        return ProofSourceDecision { ok: true, source: "mcp", message: "" }
+    end
+    ProofSourceDecision { ok: false, source: "", message: "aggregation: missing proof" }
+end
+
+export pure fn decide_output_source(has_raw: Bool, has_b64: Bool, has_client: Bool, task_name_empty: Bool) -> ProofSourceDecision
+    if has_raw && has_b64 then
+        return ProofSourceDecision { ok: false, source: "", message: "concordia-verifier: specify only one of expected_output or expected_output_base64" }
+    end
+    if has_raw then
+        return ProofSourceDecision { ok: true, source: "raw", message: "" }
+    end
+    if has_b64 then
+        return ProofSourceDecision { ok: true, source: "base64", message: "" }
+    end
+    if has_client && !task_name_empty then
+        return ProofSourceDecision { ok: true, source: "mcp", message: "" }
+    end
+    ProofSourceDecision { ok: true, source: "none", message: "" }
+end
+
+export pure fn verify_proof_digest(expected_empty: Bool, expected_sha: Utf8<0, 128>, actual_sha: Utf8<0, 128>) -> DecisionOutcome
+    if !expected_empty && !str_eq(actual_sha, expected_sha) then
+        let msg: Utf8<0, 512> = "concordia-verifier: proof sha256 mismatch: got ".concat(actual_sha).concat(" want ").concat(expected_sha)
+        return err_decision("reject", "proof digest mismatch", msg)
+    end
+    ok_decision()
+end
+
+export pure fn verify_mcp_artifact_meta(has_content: Bool, has_truncation: Bool, truncated: Bool, digest: Utf8<0, 128>, digest_too_long: Bool, actual_sha: Utf8<0, 128>) -> DecisionOutcome
+    if !has_content || !has_truncation || truncated || digest_too_long || !is_lower_hex64(digest) || !str_eq(digest, actual_sha) then
+        return err_decision("reject", "artifact digest mismatch", "artifact response lacks complete digest-verified content")
+    end
+    ok_decision()
+end
+
+export pure fn verify_pinned_policy(policy_sha: Utf8<0, 128>, policy_too_long: Bool, actual_agg_sha: Utf8<0, 128>, has_aggregate: Bool) -> DecisionOutcome
+    if policy_too_long || !is_lower_hex64(policy_sha) then
+        return err_decision("reject", "invalid policy_sha256", "aggregation: required method needs a lowercase SHA-256 policy digest")
+    end
+    if !str_eq(actual_agg_sha, policy_sha) then
+        return err_decision("reject", "policy digest mismatch", "aggregation: policy digest mismatch")
+    end
+    if !has_aggregate then
+        return err_decision("reject", "below threshold", "aggregation: verified summaries are below the required threshold")
+    end
+    ok_decision()
+end
+
+export pure fn decide_revalidate_output(has_output: Bool, output_bytes_equal: Bool, actual_report_sha: Utf8<0, 128>, expected_out_sha: Utf8<0, 128>, expected_out_empty: Bool) -> DecisionOutcome
+    if has_output then
+        if !output_bytes_equal then
+            return err_decision("reject", "task output mismatch", "task output does not match verified aggregate")
+        end
+        if !expected_out_empty && !str_eq(actual_report_sha, expected_out_sha) then
+            let msg: Utf8<0, 512> = "task output sha256 mismatch: got ".concat(actual_report_sha).concat(" want ").concat(expected_out_sha)
+            return err_decision("reject", "task output sha256 mismatch", msg)
+        end
+        return ok_decision()
+    end
+    if !expected_out_empty then
+        if !str_eq(actual_report_sha, expected_out_sha) then
+            let msg: Utf8<0, 512> = "task output sha256 mismatch: got ".concat(actual_report_sha).concat(" want ").concat(expected_out_sha)
+            return err_decision("reject", "task output sha256 mismatch", msg)
+        end
+        return ok_decision()
+    end
+    err_decision("reject", "missing task output", "aggregation: missing task output")
+end
+
+export pure fn decide_artifact_check_source(kind: Utf8<0, 64>, kind_too_long: Bool, has_required: Bool, required_val: Bool, has_path: Bool, has_inline: Bool) -> ArtifactSourceDecision
+    let req: Bool = if has_required then required_val else true end
+    if kind_too_long || !str_eq(kind, "artifact_check") then
+        let msg: Utf8<0, 256> = "unsupported check kind \"".concat(kind).concat("\" (concordia-aggregation-verifier allows artifact_check only)")
+        return ArtifactSourceDecision { ok: false, source: "", required: req, message: msg }
+    end
+    if has_path then
+        return ArtifactSourceDecision { ok: false, source: "", required: req, message: "filesystem path reads are not permitted by concordia-aggregation-verifier" }
+    end
+    let src: Utf8<0, 32> = if has_inline then "inline" else "mcp" end
+    ArtifactSourceDecision { ok: true, source: src, required: req, message: "" }
+end
+
+export pure fn validate_input_header(schema_present: Bool, schema: Utf8<0, 128>, schema_too_long: Bool, has_study: Bool, has_keyring: Bool, has_summaries: Bool, min_labs: Int64, min_samples: Int64) -> DecisionOutcome
+    if !schema_present || schema_too_long || !str_eq(schema, input_schema()) then
+        let msg: Utf8<0, 128> = "aggregation: schema must be \"".concat(input_schema()).concat("\"")
+        return err_decision("reject", msg, msg)
+    end
+    if !has_study || !has_keyring || !has_summaries then
+        return err_decision("reject", "missing fields", "aggregation: study, keyring, and summaries are required")
+    end
+    if min_labs < 0i64 || min_samples < 0i64 then
+        return err_decision("reject", "negative policy floor", "aggregation: policy floors cannot be negative")
+    end
+    ok_decision()
+end
+
+pure fn advance_lab_match(sorted_recv: Seq<Utf8<0, 256>, 0, 256>, target: Utf8<0, 256>, start_j: UInt64) -> (Bool, UInt64)
+    let nr: UInt64 = sorted_recv.len()
+    repeat max_iters 257 with j: UInt64 = start_j
+        if j >= nr then
+            break (false, j)
+        end
+        let cur: Utf8<0, 256> = sorted_recv.get(j).unwrap_or("")
+        let c: Int8 = cmp_s256(target, cur)
+        if c == 0i8 then
+            break (true, j)
+        end
+        if c < 0i8 then
+            break (false, j)
+        end
+        continue(j + 1u64)
+    end
+end
+
+export pure fn compute_eval_report_meta(in: EvalReportMetaIn) -> EvalReportMetaOut
+    if in.expected_overflow || in.received_overflow then
+        return EvalReportMetaOut {
+            ok: false, message: "aggregation: lab list exceeds bounded capacity (256)",
+            expected_labs: [], received_labs: [], missing_labs: [],
+            min_labs_required: 0i64, min_samples_per_lab: 0i64, status: "", summary: ""
+        }
+    end
+    let exp_sorted: Seq<Utf8<0, 256>, 0, 256> = in.expected_labs.sort(cmp_s256)
+    let recv_sorted: Seq<Utf8<0, 256>, 0, 256> = in.received_labs.sort(cmp_s256)
+    let ne: UInt64 = exp_sorted.len()
+    let miss_res: (Bool, Seq<Utf8<0, 256>, 0, 256>) = repeat max_iters 257 with i: UInt64 = 0u64, j: UInt64 = 0u64, acc: Seq<Utf8<0, 256>, 0, 256> = []
+        if i >= ne then
+            break (true, acc)
+        end
+        let lab: Utf8<0, 256> = exp_sorted.get(i).unwrap_or("")
+        let adv: (Bool, UInt64) = advance_lab_match(recv_sorted, lab, j)
+        let next_acc: (Bool, Seq<Utf8<0, 256>, 0, 256>) = if adv.0 then
+            (true, acc)
+        else
+            append_s256(acc, lab)
+        end
+        if !next_acc.0 then
+            break (false, [])
+        end
+        continue(i + 1u64, adv.1, next_acc.1)
+    end
+    if !miss_res.0 then
+        return EvalReportMetaOut {
+            ok: false, message: "aggregation: missing lab list overflow",
+            expected_labs: [], received_labs: [], missing_labs: [],
+            min_labs_required: 0i64, min_samples_per_lab: 0i64, status: "", summary: ""
+        }
+    end
+    let missing: Seq<Utf8<0, 256>, 0, 256> = miss_res.1
+    let min_labs: Int64 = if in.opt_min_labs > in.study_min_labs then in.opt_min_labs else in.study_min_labs end
+    let min_samples: Int64 = if in.opt_min_samples > in.study_min_samples then in.opt_min_samples else in.study_min_samples end
+
+    let recv_n: Int64 = (recv_sorted.len() as Int64)
+    let exp_n: Int64 = (exp_sorted.len() as Int64)
+    let status: Utf8<0, 32> = if in.partial || missing.len() > 0u64 then "attention" else "ok" end
+    let summary: Utf8<0, 512> = if in.partial then
+        "Verified ".concat(i64_to_dec(recv_n)).concat(" of ").concat(i64_to_dec(exp_n)).concat(" lab summaries. At least ").concat(i64_to_dec(min_labs)).concat(" are required to report a mean.")
+    else
+        "Verified ".concat(i64_to_dec(recv_n)).concat(" of ").concat(i64_to_dec(exp_n)).concat(" lab summaries. The sample-weighted mean is ").concat(in.weighted_mean_dec).concat(" ").concat(in.unit).concat(" across ").concat(i64_to_dec(in.total_count)).concat(" samples.")
+    end
+
+    EvalReportMetaOut {
+        ok: true,
+        message: "",
+        expected_labs: exp_sorted,
+        received_labs: recv_sorted,
+        missing_labs: missing,
+        min_labs_required: min_labs,
+        min_samples_per_lab: min_samples,
+        status: status,
+        summary: summary
+    }
+end
+
+pure fn slice_u16(s: Utf8<0, 128>, stop: UInt64) -> Utf8<0, 16>
+    let r: Result<Utf8<0, 16>, Unit> = s.byte_slice(0u64, stop)
+    match r
+        Ok(v) -> v
+        Err(_) -> ""
+    end
+end
+
+pure fn short_digest12(s: Utf8<0, 128>) -> Utf8<0, 16>
+    if s.byte_len() <= 12u64 then
+        slice_u16(s, s.byte_len())
+    else
+        slice_u16(s, 12u64)
+    end
+end
+
+export pure fn format_concordia_assessment(in: ConcordiaAssessIn) -> Utf8<0, 4096>
+    let verdict: Utf8<0, 16> = if in.dissent then "DISSENT" else "APPROVE" end
+    let target: Utf8<0, 256> = if in.task_name_empty then "target" else in.task_name end
+    let prefix: Utf8<0, 512> = verdict.concat(" (").concat(agent_name()).concat("/").concat(in.action).concat(") for ").concat(target).concat(":")
+    let detail: Utf8<0, 2048> = if in.dissent then
+        prefix.concat(" verification failed: ").concat(in.err_msg)
+    else
+        prefix.concat(" verified study=").concat(in.study_id).concat(" policy_sha256=").concat(in.policy_sha).concat(" proof_sha256=").concat(in.proof_sha).concat(" report_sha256=").concat(in.report_sha).concat(" (").concat(i64_to_dec(in.received_count)).concat("/").concat(i64_to_dec(in.expected_count)).concat(" labs).")
+    end
+    let full_len: Int64 = if in.note_nonempty then
+        (detail.byte_len() as Int64) + 1i64 + (in.note_trimmed.byte_len() as Int64)
+    else
+        (detail.byte_len() as Int64)
+    end
+    let full: Utf8<0, 6200> = if in.note_nonempty then
+        detail.concat(" ").concat(in.note_trimmed)
+    else
+        detail.concat("")
+    end
+    let plan: TruncatePlan = compute_truncate_plan(full_len, max_assessment_len())
+    if !plan.needs_truncate then
+        let r: Result<Utf8<0, 4096>, Unit> = full.byte_slice(0u64, full.byte_len())
+        match r
+            Ok(v) -> v
+            Err(_) -> "assessment encoding error"
+        end
+    else if !plan.append_ellipsis then
+        let kb: UInt64 = if plan.keep_bytes > 0i64 then (plan.keep_bytes as UInt64) else 0u64 end
+        let r: Result<Utf8<0, 4096>, Unit> = full.byte_slice(0u64, kb)
+        match r
+            Ok(v) -> v
+            Err(_) -> "assessment truncated"
+        end
+    else
+        let kb: UInt64 = if plan.keep_bytes > 0i64 then (plan.keep_bytes as UInt64) else 0u64 end
+        let head_r: Result<Utf8<0, 4000>, Unit> = full.byte_slice(0u64, kb)
+        match head_r
+            Ok(h) -> h.concat("...")
+            Err(_) -> "assessment truncated"
+        end
+    end end
+end
+
+export pure fn decide_turn_finish(in: FinishTurnPlanIn) -> FinishTurnPlanOut
+    let passed: Bool = in.verify_ok
+    let dissent: Bool = !in.verify_ok
+    let target: Utf8<0, 256> = if in.task_name_empty then "<local>" else in.task_name end
+    if in.submit_review then
+        if in.review_ctx_err then
+            return FinishTurnPlanOut {
+                passed: passed, dissent: dissent, clear_report: dissent,
+                submit_attempt: true, review_submitted: false, return_err: true,
+                turn_action: "review_failed", turn_summary: "context cancelled before nex_witness_review"
+            }
+        end
+        if in.review_post_err then
+            return FinishTurnPlanOut {
+                passed: passed, dissent: dissent, clear_report: dissent,
+                submit_attempt: true, review_submitted: false, return_err: true,
+                turn_action: "review_failed", turn_summary: "concordia verification ran but nex_witness_review failed"
+            }
+        end
+        let verdict: Utf8<0, 16> = if dissent then "dissent" else "approve" end
+        let sum: Utf8<0, 512> = "concordia-verifier ".concat(verdict).concat(" on ").concat(target).concat(" (action=").concat(in.action).concat(", review_submitted=true)")
+        return FinishTurnPlanOut {
+            passed: passed, dissent: dissent, clear_report: dissent,
+            submit_attempt: true, review_submitted: true, return_err: false,
+            turn_action: verdict, turn_summary: sum
+        }
+    end
+    if !in.verify_ok then
+        let prefix: Utf8<0, 128> = "concordia ".concat(in.action).concat(" rejected: ")
+        return FinishTurnPlanOut {
+            passed: false, dissent: true, clear_report: true,
+            submit_attempt: false, review_submitted: false, return_err: true,
+            turn_action: "reject", turn_summary: prefix.concat(in.verify_err)
+        }
+    end
+    let sum: Utf8<0, 512> = "concordia ".concat(in.action).concat(" verified (study=").concat(in.study_id).concat(" policy=").concat(short_digest12(in.policy_sha)).concat(" report=").concat(short_digest12(in.report_sha)).concat(")")
+    FinishTurnPlanOut {
+        passed: true, dissent: false, clear_report: false,
+        submit_attempt: false, review_submitted: false, return_err: false,
+        turn_action: in.action, turn_summary: sum
+    }
+end
+
+export pure fn decide_gate_witness_outcome(in: GateWitnessPlanIn) -> GateWitnessPlanOut
+    let passed: Bool = in.passed_all_required
+    let dissent: Bool = !in.passed_all_required
+    let verdict_upper: Utf8<0, 16> = if dissent then "DISSENT" else "APPROVE" end
+    let action: Utf8<0, 32> = if dissent then "dissent" else "approve" end
+    let target: Utf8<0, 256> = if in.task_name_empty then "<local>" else in.task_name end
+    if in.submit_review then
+        if in.review_ctx_err then
+            return GateWitnessPlanOut {
+                passed: passed, dissent: dissent, verdict_upper: verdict_upper,
+                review_submitted: false, return_err: true,
+                turn_action: "review_failed", turn_summary: "context cancelled before nex_witness_review"
+            }
+        end
+        if in.review_post_err then
+            return GateWitnessPlanOut {
+                passed: passed, dissent: dissent, verdict_upper: verdict_upper,
+                review_submitted: false, return_err: true,
+                turn_action: "review_failed", turn_summary: "artifact checks ran but nex_witness_review failed"
+            }
+        end
+        let sum: Utf8<0, 512> = "concordia-verifier ".concat(action).concat(" on ").concat(target).concat(" (").concat(i64_to_dec(in.passed_count)).concat("/").concat(i64_to_dec(in.total_count)).concat(" checks passed, review_submitted=true)")
+        return GateWitnessPlanOut {
+            passed: passed, dissent: dissent, verdict_upper: verdict_upper,
+            review_submitted: true, return_err: false,
+            turn_action: action, turn_summary: sum
+        }
+    end
+    let sum: Utf8<0, 512> = "concordia-verifier ".concat(action).concat(" on ").concat(target).concat(" (").concat(i64_to_dec(in.passed_count)).concat("/").concat(i64_to_dec(in.total_count)).concat(" checks passed, review_submitted=false)")
+    GateWitnessPlanOut {
+        passed: passed, dissent: dissent, verdict_upper: verdict_upper,
+        review_submitted: false, return_err: false,
+        turn_action: action, turn_summary: sum
+    }
+end
+
+# ---------------------------------------------------------------------------
+# Spec helpers exercised by concordiaw5_spec.fari
+# ---------------------------------------------------------------------------
+
+export pure fn spec_check_hex_and_truncate() -> Bool
+    let good: Utf8<0, 128> = "73abba055da798ecea8e8a18b7b764aef324d3e17c91eb9ed99d0d7598fed12a"
+    let upper: Utf8<0, 128> = "73ABBA055DA798ECEA8E8A18B7B764AEF324D3E17C91EB9ED99D0D7598FED12A"
+    let short: Utf8<0, 128> = "73abba"
+    let t0: TruncatePlan = compute_truncate_plan(100i64, 4000i64)
+    let t1: TruncatePlan = compute_truncate_plan(4001i64, 4000i64)
+    let t2: TruncatePlan = compute_truncate_plan(5i64, 2i64)
+    let l0: Int64 = compute_line_count(true, 0i64)
+    let l2: Int64 = compute_line_count(false, 1i64)
+    is_lower_hex64(good) && !is_lower_hex64(upper) && !is_lower_hex64(short) && !t0.needs_truncate && (t1.needs_truncate && t1.keep_bytes == 3997i64 && t1.append_ellipsis) && (t2.needs_truncate && t2.keep_bytes == 2i64 && !t2.append_ellipsis) && l0 == 0i64 && l2 == 2i64
+end
+
+export pure fn spec_check_dispatch_and_preconds() -> Bool
+    let good_hex: Utf8<0, 128> = "73abba055da798ecea8e8a18b7b764aef324d3e17c91eb9ed99d0d7598fed12a"
+    let empty_pay: TurnDispatchOut = decide_turn_dispatch(false, "", true, false, 0i64)
+    let combo: TurnDispatchOut = decide_turn_dispatch(true, "evaluate", false, false, 1i64)
+    let both_empty: TurnDispatchOut = decide_turn_dispatch(true, "", true, false, 0i64)
+    let bogus: TurnDispatchOut = decide_turn_dispatch(true, "bogus", false, false, 0i64)
+    let ok_eval: TurnDispatchOut = decide_turn_dispatch(true, "evaluate", false, false, 0i64)
+    let val_rev: ActionPrecondOut = validate_action_preconditions(ActionPrecondIn {
+        route: "validate_policy", has_client: true, task_name_empty: false, report_hash_empty: false,
+        has_submit_review: true, submit_review_val: true, has_park: false, park_val: false, req_park: false,
+        policy_sha: "", policy_sha_empty: true, policy_sha_too_long: false,
+        exp_proof_sha: "", exp_proof_sha_empty: true, exp_proof_sha_too_long: false,
+        exp_out_sha: "", exp_out_sha_empty: true, exp_out_sha_too_long: false
+    })
+    let eval_no_hash: ActionPrecondOut = validate_action_preconditions(ActionPrecondIn {
+        route: "evaluate", has_client: true, task_name_empty: false, report_hash_empty: true,
+        has_submit_review: true, submit_review_val: true, has_park: false, park_val: false, req_park: false,
+        policy_sha: good_hex, policy_sha_empty: false, policy_sha_too_long: false,
+        exp_proof_sha: "", exp_proof_sha_empty: true, exp_proof_sha_too_long: false,
+        exp_out_sha: "", exp_out_sha_empty: true, exp_out_sha_too_long: false
+    })
+    let eval_ok: ActionPrecondOut = validate_action_preconditions(ActionPrecondIn {
+        route: "evaluate", has_client: false, task_name_empty: true, report_hash_empty: true,
+        has_submit_review: false, submit_review_val: false, has_park: false, park_val: false, req_park: true,
+        policy_sha: good_hex, policy_sha_empty: false, policy_sha_too_long: false,
+        exp_proof_sha: "", exp_proof_sha_empty: true, exp_proof_sha_too_long: false,
+        exp_out_sha: "", exp_out_sha_empty: true, exp_out_sha_too_long: false
+    })
+    !empty_pay.ok && !combo.ok && !both_empty.ok && !bogus.ok && (ok_eval.ok && str_eq(ok_eval.route, "evaluate")) && !val_rev.ok && !eval_no_hash.ok && (eval_ok.ok && !eval_ok.submit_review && eval_ok.park)
+end
+
+export pure fn spec_check_lab_meta_and_reval() -> Bool
+    let meta: EvalReportMetaOut = compute_eval_report_meta(EvalReportMetaIn {
+        expected_labs: ["lab-b", "lab-a", "lab-c"],
+        expected_overflow: false,
+        received_labs: ["lab-c", "lab-a"],
+        received_overflow: false,
+        study_min_labs: 2i64,
+        opt_min_labs: 3i64,
+        study_min_samples: 5i64,
+        opt_min_samples: 1i64,
+        partial: false,
+        weighted_mean_dec: "4.20",
+        unit: "mg/dL",
+        total_count: 10i64
+    })
+    let good_hex: Utf8<0, 128> = "73abba055da798ecea8e8a18b7b764aef324d3e17c91eb9ed99d0d7598fed12a"
+    let reval_miss: DecisionOutcome = decide_revalidate_output(false, false, good_hex, "", true)
+    let reval_diff: DecisionOutcome = decide_revalidate_output(true, false, good_hex, good_hex, false)
+    let reval_ok: DecisionOutcome = decide_revalidate_output(true, true, good_hex, good_hex, false)
+    let depth_ok: DecisionOutcome = validate_json_depth(64i64)
+    let depth_bad: DecisionOutcome = validate_json_depth(65i64)
+    let chk_bad: ArtifactSourceDecision = decide_artifact_check_source("exec", false, false, false, false, true)
+    let chk_path: ArtifactSourceDecision = decide_artifact_check_source("artifact_check", false, false, false, true, false)
+    let chk_ok: ArtifactSourceDecision = decide_artifact_check_source("artifact_check", false, false, false, false, true)
+    let ok1: Bool = meta.ok && meta.min_labs_required == 3i64 && meta.min_samples_per_lab == 5i64 && meta.missing_labs.len() == 1u64 && str_eq(meta.status, "attention")
+    let ok2: Bool = !reval_miss.ok && !reval_diff.ok && reval_ok.ok && depth_ok.ok && !depth_bad.ok
+    ok1 && ok2 && !chk_bad.ok && !chk_path.ok && chk_ok.ok
+end
+
+export pure fn spec_check_nesting_bound(depth: Int64) -> Bool
+    let d: DecisionOutcome = validate_json_depth(depth)
+    if depth <= 64i64 then d.ok else !d.ok end
+end

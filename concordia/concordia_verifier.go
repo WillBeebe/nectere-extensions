@@ -16,6 +16,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/WillBeebe/concordia"
+	"github.com/WillBeebe/nectere-extensions/concordia/internal/concordiaw5"
 	"github.com/WillBeebe/nectere/v2/exthelper"
 )
 
@@ -122,10 +123,20 @@ func NewConcordiaVerifierEngine() *ConcordiaVerifierEngine {
 	return &ConcordiaVerifierEngine{}
 }
 
-func (e *ConcordiaVerifierEngine) Name() string { return concordiaAgentName }
+func (e *ConcordiaVerifierEngine) Name() string {
+	name, err := concordiaw5.TryAgentName()
+	if err != nil {
+		return concordiaAgentName
+	}
+	return name
+}
 
 func (e *ConcordiaVerifierEngine) Capabilities() []string {
-	return []string{"validate_policy", "evaluate", "revalidate", "artifact_check", "nex_witness_review"}
+	caps, err := concordiaw5.TryEngineCapabilities()
+	if err != nil {
+		return []string{"validate_policy", "evaluate", "revalidate", "artifact_check", "nex_witness_review"}
+	}
+	return caps
 }
 
 // ConcordiaAggregate strictly decodes operator input, verifies each signed summary
@@ -143,7 +154,8 @@ func ConcordiaAggregate(input []byte) ([]byte, error) {
 // is a valid lowercase SHA-256 hex digest matching the canonical policy digest and
 // the verified participant threshold has been met.
 func ConcordiaVerified(input []byte, policySHA256 string) ([]byte, error) {
-	if !isLowerHex64(policySHA256) {
+	pVal, _, pTooLong := boundedField(policySHA256, 128)
+	if pTooLong || !isLowerHex64(pVal) {
 		return nil, errors.New("aggregation: required method needs a lowercase SHA-256 policy digest")
 	}
 	if len(input) == 0 {
@@ -153,11 +165,12 @@ func ConcordiaVerified(input []byte, policySHA256 string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if report.Result.AggregationSHA256 != policySHA256 {
-		return nil, errors.New("aggregation: policy digest mismatch")
+	dec, err := concordiaw5.TryVerifyPinnedPolicy(pVal, pTooLong, report.Result.AggregationSHA256, report.Result.Aggregate != nil)
+	if err != nil {
+		return nil, err
 	}
-	if report.Result.Aggregate == nil {
-		return nil, errors.New("aggregation: verified summaries are below the required threshold")
+	if !dec.Ok {
+		return nil, errors.New(dec.Message)
 	}
 	return json.Marshal(report)
 }
@@ -180,7 +193,11 @@ func (e *ConcordiaVerifierEngine) HandleTurn(ctx context.Context, client exthelp
 		}
 	}
 	if len(rawPayload) == 0 {
-		return exthelper.TurnResponse{Action: "fail_closed", Summary: "concordia-verifier payload is required"}, errors.New("concordia-verifier: payload is required (fail closed)")
+		disp, err := concordiaw5.TryDecideTurnDispatch(false, "", true, false, 0)
+		if err != nil {
+			return exthelper.TurnResponse{Action: "fail_closed", Summary: err.Error()}, err
+		}
+		return exthelper.TurnResponse{Action: disp.TurnAction, Summary: disp.Summary}, errors.New(disp.Message)
 	}
 	var payload ConcordiaVerifierPayload
 	if err := decodeStrictEnvelope(rawPayload, &payload); err != nil {
@@ -190,51 +207,82 @@ func (e *ConcordiaVerifierEngine) HandleTurn(ctx context.Context, client exthelp
 	swarmID := firstNonEmpty(payload.SwarmID, req.SwarmID, auth.SwarmID)
 	taskName := firstNonEmpty(payload.TaskName, req.TaskName)
 	reportHash := strings.TrimSpace(payload.ExpectedReportHash)
-	action := strings.ToLower(strings.TrimSpace(payload.Action))
+	actionNorm := strings.ToLower(strings.TrimSpace(payload.Action))
+	actionVal, actionEmpty, actionTooLong := boundedField(actionNorm, 64)
 
-	if action != "" && len(payload.Checks) > 0 {
-		return exthelper.TurnResponse{Action: "fail_closed", Summary: "cannot combine action and checks"}, errors.New("concordia-verifier: cannot combine action and checks in one turn")
+	disp, err := concordiaw5.TryDecideTurnDispatch(true, actionVal, actionEmpty, actionTooLong, int64(len(payload.Checks)))
+	if err != nil {
+		return exthelper.TurnResponse{Action: "error", Summary: "concordia dispatch error"}, err
 	}
-	if action == "" && len(payload.Checks) == 0 {
-		return exthelper.TurnResponse{Action: "fail_closed", Summary: "action or checks is required"}, errors.New("concordia-verifier: action or checks is required (fail closed)")
-	}
-	if action == "" {
-		return e.handleArtifactChecks(ctx, client, swarmID, taskName, reportHash, payload, req.Park)
+	if !disp.Ok {
+		if actionNorm != "" && actionTooLong {
+			return exthelper.TurnResponse{Action: disp.TurnAction, Summary: disp.Summary}, fmt.Errorf("concordia-verifier: unsupported action %q", payload.Action)
+		}
+		return exthelper.TurnResponse{Action: disp.TurnAction, Summary: disp.Summary}, errors.New(disp.Message)
 	}
 
-	switch action {
+	pVal, pEmpty, pTooLong := boundedField(payload.PolicySHA256, 128)
+	proofVal, proofEmpty, proofTooLong := boundedField(payload.ExpectedProofSHA256, 128)
+	outVal, outEmpty, outTooLong := boundedField(payload.ExpectedOutputSHA256, 128)
+	pre, err := concordiaw5.TryValidateActionPreconditions(concordiaw5.ActionPrecondIn{
+		Route:              disp.Route,
+		HasClient:          client != nil,
+		TaskNameEmpty:      taskName == "",
+		ReportHashEmpty:    reportHash == "",
+		HasSubmitReview:    payload.SubmitReview != nil,
+		SubmitReviewVal:    derefOr(payload.SubmitReview, false),
+		HasPark:            payload.Park != nil,
+		ParkVal:            derefOr(payload.Park, false),
+		ReqPark:            req.Park,
+		PolicySha:          pVal,
+		PolicyShaEmpty:     pEmpty,
+		PolicyShaTooLong:   pTooLong,
+		ExpProofSha:        proofVal,
+		ExpProofShaEmpty:   proofEmpty,
+		ExpProofShaTooLong: proofTooLong,
+		ExpOutSha:          outVal,
+		ExpOutShaEmpty:     outEmpty,
+		ExpOutShaTooLong:   outTooLong,
+	})
+	if err != nil {
+		return exthelper.TurnResponse{Action: "error", Summary: "concordia precondition validation failed"}, err
+	}
+	if !pre.Ok {
+		return exthelper.TurnResponse{Action: pre.TurnAction, Summary: pre.Summary}, errors.New(pre.Message)
+	}
+
+	switch disp.Route {
+	case "artifact_checks":
+		return e.handleArtifactChecks(ctx, client, swarmID, taskName, reportHash, payload, pre)
 	case "validate_policy":
 		return e.handleValidatePolicy(ctx, client, swarmID, taskName, payload)
 	case "evaluate":
-		return e.handleEvaluate(ctx, client, swarmID, taskName, reportHash, payload, req.Park)
+		return e.handleEvaluate(ctx, client, swarmID, taskName, reportHash, payload, pre)
 	case "revalidate":
-		return e.handleRevalidate(ctx, client, swarmID, taskName, reportHash, payload, req.Park)
+		return e.handleRevalidate(ctx, client, swarmID, taskName, reportHash, payload, pre)
 	default:
 		return exthelper.TurnResponse{Action: "error", Summary: "unsupported concordia-verifier action"}, fmt.Errorf("concordia-verifier: unsupported action %q", payload.Action)
 	}
 }
 
 func (e *ConcordiaVerifierEngine) handleValidatePolicy(ctx context.Context, client exthelper.SidecarClient, swarmID, taskName string, payload ConcordiaVerifierPayload) (exthelper.TurnResponse, error) {
-	if payload.SubmitReview != nil && *payload.SubmitReview {
-		return exthelper.TurnResponse{Action: "fail_closed", Summary: "validate_policy cannot submit witness review"}, errors.New("concordia-verifier: validate_policy cannot submit nex_witness_review (use evaluate or revalidate)")
-	}
-	if payload.PolicySHA256 != "" && !isLowerHex64(payload.PolicySHA256) {
-		return exthelper.TurnResponse{Action: "fail_closed", Summary: "invalid policy_sha256 format"}, errors.New("aggregation: required method needs a lowercase SHA-256 policy digest")
-	}
-	if payload.ExpectedProofSHA256 != "" && !isLowerHex64(payload.ExpectedProofSHA256) {
-		return exthelper.TurnResponse{Action: "fail_closed", Summary: "invalid expected_proof_sha256 format"}, errors.New("concordia-verifier: expected_proof_sha256 must be lowercase 64-hex SHA-256")
-	}
-
 	proofBytes, mcpCalls, err := loadConcordiaProof(ctx, client, swarmID, taskName, payload)
 	if err != nil {
 		out := ConcordiaVerifyResult{Action: "validate_policy", MethodDomain: ConcordiaMethodDomain, SwarmID: swarmID, TaskName: taskName, Passed: false, Dissent: true, Error: err.Error()}
 		return exthelper.TurnResponse{Action: "reject", Data: out, MCPCalls: mcpCalls, Summary: "concordia validate_policy rejected: " + err.Error()}, err
 	}
 	proofSHA := sha256Hex(proofBytes)
-	if payload.ExpectedProofSHA256 != "" && proofSHA != payload.ExpectedProofSHA256 {
-		err := fmt.Errorf("concordia-verifier: proof sha256 mismatch: got %s want %s", proofSHA, payload.ExpectedProofSHA256)
-		out := ConcordiaVerifyResult{Action: "validate_policy", MethodDomain: ConcordiaMethodDomain, SwarmID: swarmID, TaskName: taskName, Passed: false, Dissent: true, ProofSHA256: proofSHA, Error: err.Error()}
-		return exthelper.TurnResponse{Action: "reject", Data: out, MCPCalls: mcpCalls, Summary: "concordia validate_policy rejected: proof digest mismatch"}, err
+	expProofVal, expProofEmpty, expProofTooLong := boundedField(payload.ExpectedProofSHA256, 128)
+	if expProofTooLong {
+		return exthelper.TurnResponse{Action: "fail_closed", Summary: "invalid expected_proof_sha256 format"}, errors.New("concordia-verifier: expected_proof_sha256 must be lowercase 64-hex SHA-256")
+	}
+	proofDec, err := concordiaw5.TryVerifyProofDigest(expProofEmpty, expProofVal, proofSHA)
+	if err != nil {
+		return exthelper.TurnResponse{Action: "error", MCPCalls: mcpCalls, Summary: "proof digest check error"}, err
+	}
+	if !proofDec.Ok {
+		out := ConcordiaVerifyResult{Action: "validate_policy", MethodDomain: ConcordiaMethodDomain, SwarmID: swarmID, TaskName: taskName, Passed: false, Dissent: true, ProofSHA256: proofSHA, Error: proofDec.Message}
+		return exthelper.TurnResponse{Action: proofDec.TurnAction, Data: out, MCPCalls: mcpCalls, Summary: "concordia validate_policy rejected: " + proofDec.Summary}, errors.New(proofDec.Message)
 	}
 
 	report, err := evaluateConcordia(proofBytes)
@@ -262,18 +310,7 @@ func (e *ConcordiaVerifierEngine) handleValidatePolicy(ctx context.Context, clie
 	}, nil
 }
 
-func (e *ConcordiaVerifierEngine) handleEvaluate(ctx context.Context, client exthelper.SidecarClient, swarmID, taskName, reportHash string, payload ConcordiaVerifierPayload, reqPark bool) (exthelper.TurnResponse, error) {
-	submitReview := derefOr(payload.SubmitReview, client != nil && taskName != "")
-	if !isLowerHex64(payload.PolicySHA256) {
-		return exthelper.TurnResponse{Action: "fail_closed", Summary: "evaluate requires lowercase SHA-256 policy_sha256"}, errors.New("aggregation: required method needs a lowercase SHA-256 policy digest")
-	}
-	if payload.ExpectedProofSHA256 != "" && !isLowerHex64(payload.ExpectedProofSHA256) {
-		return exthelper.TurnResponse{Action: "fail_closed", Summary: "invalid expected_proof_sha256 format"}, errors.New("concordia-verifier: expected_proof_sha256 must be lowercase 64-hex SHA-256")
-	}
-	if submitReview && (client == nil || taskName == "" || reportHash == "") {
-		return exthelper.TurnResponse{Action: "error", Summary: "sidecar client, task_name, and expected_report_hash required for nex_witness_review"}, errors.New("concordia-verifier: sidecar client, task_name, and expected_report_hash are required to submit nex_witness_review")
-	}
-
+func (e *ConcordiaVerifierEngine) handleEvaluate(ctx context.Context, client exthelper.SidecarClient, swarmID, taskName, reportHash string, payload ConcordiaVerifierPayload, pre concordiaw5.ActionPrecondOut) (exthelper.TurnResponse, error) {
 	proofBytes, mcpCalls, loadErr := loadConcordiaProof(ctx, client, swarmID, taskName, payload)
 	out := ConcordiaVerifyResult{Action: "evaluate", MethodDomain: ConcordiaMethodDomain, SwarmID: swarmID, TaskName: taskName, PolicySHA256: payload.PolicySHA256}
 	var verifyErr error
@@ -282,8 +319,12 @@ func (e *ConcordiaVerifierEngine) handleEvaluate(ctx context.Context, client ext
 	} else {
 		proofSHA := sha256Hex(proofBytes)
 		out.ProofSHA256 = proofSHA
-		if payload.ExpectedProofSHA256 != "" && proofSHA != payload.ExpectedProofSHA256 {
-			verifyErr = fmt.Errorf("concordia-verifier: proof sha256 mismatch: got %s want %s", proofSHA, payload.ExpectedProofSHA256)
+		expProofVal, expProofEmpty, _ := boundedField(payload.ExpectedProofSHA256, 128)
+		proofDec, decErr := concordiaw5.TryVerifyProofDigest(expProofEmpty, expProofVal, proofSHA)
+		if decErr != nil {
+			verifyErr = decErr
+		} else if !proofDec.Ok {
+			verifyErr = errors.New(proofDec.Message)
 		} else {
 			report, reportBytes, err := verifyConcordiaPinned(proofBytes, payload.PolicySHA256)
 			if err != nil {
@@ -294,24 +335,10 @@ func (e *ConcordiaVerifierEngine) handleEvaluate(ctx context.Context, client ext
 		}
 	}
 
-	return finishConcordiaTurn(ctx, client, swarmID, taskName, reportHash, "evaluate", out, verifyErr, mcpCalls, submitReview, derefOr(payload.Park, reqPark), payload.ChallengeNote)
+	return finishConcordiaTurn(ctx, client, swarmID, taskName, reportHash, "evaluate", out, verifyErr, mcpCalls, pre.SubmitReview, pre.Park, payload.ChallengeNote)
 }
 
-func (e *ConcordiaVerifierEngine) handleRevalidate(ctx context.Context, client exthelper.SidecarClient, swarmID, taskName, reportHash string, payload ConcordiaVerifierPayload, reqPark bool) (exthelper.TurnResponse, error) {
-	submitReview := derefOr(payload.SubmitReview, client != nil && taskName != "")
-	if !isLowerHex64(payload.PolicySHA256) {
-		return exthelper.TurnResponse{Action: "fail_closed", Summary: "revalidate requires lowercase SHA-256 policy_sha256"}, errors.New("aggregation: required method needs a lowercase SHA-256 policy digest")
-	}
-	if payload.ExpectedProofSHA256 != "" && !isLowerHex64(payload.ExpectedProofSHA256) {
-		return exthelper.TurnResponse{Action: "fail_closed", Summary: "invalid expected_proof_sha256 format"}, errors.New("concordia-verifier: expected_proof_sha256 must be lowercase 64-hex SHA-256")
-	}
-	if payload.ExpectedOutputSHA256 != "" && !isLowerHex64(payload.ExpectedOutputSHA256) {
-		return exthelper.TurnResponse{Action: "fail_closed", Summary: "invalid expected_output_sha256 format"}, errors.New("concordia-verifier: expected_output_sha256 must be lowercase 64-hex SHA-256")
-	}
-	if submitReview && (client == nil || taskName == "" || reportHash == "") {
-		return exthelper.TurnResponse{Action: "error", Summary: "sidecar client, task_name, and expected_report_hash required for nex_witness_review"}, errors.New("concordia-verifier: sidecar client, task_name, and expected_report_hash are required to submit nex_witness_review")
-	}
-
+func (e *ConcordiaVerifierEngine) handleRevalidate(ctx context.Context, client exthelper.SidecarClient, swarmID, taskName, reportHash string, payload ConcordiaVerifierPayload, pre concordiaw5.ActionPrecondOut) (exthelper.TurnResponse, error) {
 	// Step 1: Load and verify proof BEFORE reading any output artifact (fail closed).
 	proofBytes, mcpCalls, loadErr := loadConcordiaProof(ctx, client, swarmID, taskName, payload)
 	out := ConcordiaVerifyResult{Action: "revalidate", MethodDomain: ConcordiaMethodDomain, SwarmID: swarmID, TaskName: taskName, PolicySHA256: payload.PolicySHA256}
@@ -322,8 +349,12 @@ func (e *ConcordiaVerifierEngine) handleRevalidate(ctx context.Context, client e
 	} else {
 		proofSHA := sha256Hex(proofBytes)
 		out.ProofSHA256 = proofSHA
-		if payload.ExpectedProofSHA256 != "" && proofSHA != payload.ExpectedProofSHA256 {
-			verifyErr = fmt.Errorf("concordia-verifier: proof sha256 mismatch: got %s want %s", proofSHA, payload.ExpectedProofSHA256)
+		expProofVal, expProofEmpty, _ := boundedField(payload.ExpectedProofSHA256, 128)
+		proofDec, decErr := concordiaw5.TryVerifyProofDigest(expProofEmpty, expProofVal, proofSHA)
+		if decErr != nil {
+			verifyErr = decErr
+		} else if !proofDec.Ok {
+			verifyErr = errors.New(proofDec.Message)
 		} else {
 			report, reportBytes, err := verifyConcordiaPinned(proofBytes, payload.PolicySHA256)
 			if err != nil {
@@ -339,25 +370,21 @@ func (e *ConcordiaVerifierEngine) handleRevalidate(ctx context.Context, client e
 	if verifyErr == nil {
 		actualOutput, hasOutput, outCalls, outErr := loadConcordiaOutput(ctx, client, swarmID, taskName, payload)
 		mcpCalls += outCalls
-		switch {
-		case outErr != nil:
+		if outErr != nil {
 			verifyErr = outErr
-		case hasOutput:
-			if !bytes.Equal(actualOutput, derivedBytes) {
-				verifyErr = errors.New("task output does not match verified aggregate")
-			} else if payload.ExpectedOutputSHA256 != "" && out.ReportSHA256 != payload.ExpectedOutputSHA256 {
-				verifyErr = fmt.Errorf("task output sha256 mismatch: got %s want %s", out.ReportSHA256, payload.ExpectedOutputSHA256)
+		} else {
+			expOutVal, expOutEmpty, _ := boundedField(payload.ExpectedOutputSHA256, 128)
+			bytesEq := hasOutput && bytes.Equal(actualOutput, derivedBytes)
+			revalDec, decErr := concordiaw5.TryDecideRevalidateOutput(hasOutput, bytesEq, out.ReportSHA256, expOutVal, expOutEmpty)
+			if decErr != nil {
+				verifyErr = decErr
+			} else if !revalDec.Ok {
+				verifyErr = errors.New(revalDec.Message)
 			}
-		case payload.ExpectedOutputSHA256 != "":
-			if out.ReportSHA256 != payload.ExpectedOutputSHA256 {
-				verifyErr = fmt.Errorf("task output sha256 mismatch: got %s want %s", out.ReportSHA256, payload.ExpectedOutputSHA256)
-			}
-		default:
-			verifyErr = errors.New("aggregation: missing task output")
 		}
 	}
 
-	return finishConcordiaTurn(ctx, client, swarmID, taskName, reportHash, "revalidate", out, verifyErr, mcpCalls, submitReview, derefOr(payload.Park, reqPark), payload.ChallengeNote)
+	return finishConcordiaTurn(ctx, client, swarmID, taskName, reportHash, "revalidate", out, verifyErr, mcpCalls, pre.SubmitReview, pre.Park, payload.ChallengeNote)
 }
 
 func finishConcordiaTurn(ctx context.Context, client exthelper.SidecarClient, swarmID, taskName, reportHash, action string, out ConcordiaVerifyResult, verifyErr error, mcpCalls int, submitReview, park bool, note string) (exthelper.TurnResponse, error) {
@@ -373,46 +400,55 @@ func finishConcordiaTurn(ctx context.Context, client exthelper.SidecarClient, sw
 	}
 	out.Assessment = formatConcordiaAssessment(action, taskName, out, note)
 
+	var ctxErr, postErr error
 	if submitReview {
-		if err := ctx.Err(); err != nil {
-			return exthelper.TurnResponse{Action: "review_failed", Summary: "context cancelled before nex_witness_review", Data: out, MCPCalls: mcpCalls}, err
+		ctxErr = ctx.Err()
+		if ctxErr == nil {
+			postErr = postWitnessReview(ctx, client, swarmID, taskName, out.Dissent, out.Assessment, park, reportHash)
+			mcpCalls++
 		}
-		if err := postWitnessReview(ctx, client, swarmID, taskName, out.Dissent, out.Assessment, park, reportHash); err != nil {
-			return exthelper.TurnResponse{Action: "review_failed", Summary: "concordia verification ran but nex_witness_review failed", Data: out, MCPCalls: mcpCalls + 1}, err
-		}
-		mcpCalls++
-		out.ReviewSubmitted = true
-		verdict := "approve"
-		if out.Dissent {
-			verdict = "dissent"
-		}
-		return exthelper.TurnResponse{
-			Action: verdict, Data: out, MCPCalls: mcpCalls,
-			Summary: fmt.Sprintf("concordia-verifier %s on %s (action=%s, review_submitted=true)", verdict, firstNonEmpty(taskName, "<local>"), action),
-		}, nil
 	}
 
-	if verifyErr != nil {
-		return exthelper.TurnResponse{
-			Action: "reject", Data: out, MCPCalls: mcpCalls,
-			Summary: fmt.Sprintf("concordia %s rejected: %s", action, verifyErr.Error()),
-		}, verifyErr
+	plan, err := concordiaw5.TryDecideTurnFinish(concordiaw5.FinishTurnPlanIn{
+		Action:        clampUTF8(action, 32),
+		TaskName:      clampUTF8(taskName, 256),
+		TaskNameEmpty: taskName == "",
+		VerifyOk:      verifyErr == nil,
+		VerifyErr:     clampUTF8(out.Error, 1024),
+		StudyId:       clampUTF8(out.StudyID, 256),
+		PolicySha:     clampUTF8(out.PolicySHA256, 128),
+		ProofSha:      clampUTF8(out.ProofSHA256, 128),
+		ReportSha:     clampUTF8(out.ReportSHA256, 128),
+		SubmitReview:  submitReview,
+		ReviewCtxErr:  ctxErr != nil,
+		ReviewPostErr: postErr != nil,
+	})
+	if err != nil {
+		return exthelper.TurnResponse{Action: "error", Data: out, MCPCalls: mcpCalls, Summary: err.Error()}, err
+	}
+	out.ReviewSubmitted = plan.ReviewSubmitted
+
+	var retErr error
+	if plan.ReturnErr {
+		switch {
+		case ctxErr != nil:
+			retErr = ctxErr
+		case postErr != nil:
+			retErr = postErr
+		default:
+			retErr = verifyErr
+		}
 	}
 	return exthelper.TurnResponse{
-		Action: action, Data: out, MCPCalls: mcpCalls,
-		Summary: fmt.Sprintf("concordia %s verified (study=%s policy=%.12s report=%.12s)", action, out.StudyID, out.PolicySHA256, out.ReportSHA256),
-	}, nil
+		Action:   plan.TurnAction,
+		Data:     out,
+		MCPCalls: mcpCalls,
+		Summary:  plan.TurnSummary,
+	}, retErr
 }
 
-// handleArtifactChecks satisfies Nectere's managed executable witness contract
-// (extcheck/cli.go and deliverExecutableReview). Unlike zero-token-gate-witness,
-// this engine permits only artifact_check (inline or authenticated MCP reads)
-// and rejects command execution and ambient filesystem reads fail-closed.
-func (e *ConcordiaVerifierEngine) handleArtifactChecks(ctx context.Context, client exthelper.SidecarClient, swarmID, taskName, reportHash string, payload ConcordiaVerifierPayload, reqPark bool) (exthelper.TurnResponse, error) {
-	submitReview := derefOr(payload.SubmitReview, client != nil && taskName != "")
-	if submitReview && (client == nil || taskName == "" || reportHash == "") {
-		return exthelper.TurnResponse{Action: "error", Summary: "sidecar client, task_name, and expected_report_hash required for nex_witness_review"}, errors.New("concordia-verifier: sidecar client, task_name, and expected_report_hash are required to submit nex_witness_review")
-	}
+// handleArtifactChecks satisfies Nectere's managed executable witness contract.
+func (e *ConcordiaVerifierEngine) handleArtifactChecks(ctx context.Context, client exthelper.SidecarClient, swarmID, taskName, reportHash string, payload ConcordiaVerifierPayload, pre concordiaw5.ActionPrecondOut) (exthelper.TurnResponse, error) {
 	results := make([]GateCheckResult, 0, len(payload.Checks))
 	passedAllRequired, passedCount, failedCount, mcpCalls := true, 0, 0, 0
 	for idx, chk := range payload.Checks {
@@ -426,49 +462,92 @@ func (e *ConcordiaVerifierEngine) handleArtifactChecks(ctx context.Context, clie
 			passedAllRequired = passedAllRequired && !res.Required
 		}
 	}
-	dissent := !passedAllRequired
-	assessment := formatConcordiaGateAssessment(taskName, passedCount, len(results), results, payload.ChallengeNote)
+	assessment := formatConcordiaGateAssessment(taskName, passedAllRequired, passedCount, len(results), results, payload.ChallengeNote)
+
+	var ctxErr, postErr error
+	if pre.SubmitReview {
+		ctxErr = ctx.Err()
+		if ctxErr == nil {
+			postErr = postWitnessReview(ctx, client, swarmID, taskName, !passedAllRequired, assessment, pre.Park, reportHash)
+			mcpCalls++
+		}
+	}
+
+	plan, err := concordiaw5.TryDecideGateWitnessOutcome(concordiaw5.GateWitnessPlanIn{
+		TaskName:          clampUTF8(taskName, 256),
+		TaskNameEmpty:     taskName == "",
+		PassedAllRequired: passedAllRequired,
+		PassedCount:       int64(passedCount),
+		TotalCount:        int64(len(results)),
+		FailedCount:       int64(failedCount),
+		SubmitReview:      pre.SubmitReview,
+		ReviewCtxErr:      ctxErr != nil,
+		ReviewPostErr:     postErr != nil,
+	})
+	if err != nil {
+		return exthelper.TurnResponse{Action: "error", Summary: err.Error(), MCPCalls: mcpCalls}, err
+	}
+
 	out := GateWitnessResult{
-		SwarmID: swarmID, TaskName: taskName, Passed: passedAllRequired, Dissent: dissent,
-		ChecksTotal: len(results), ChecksPassed: passedCount, ChecksFailed: failedCount,
-		Assessment: assessment, Results: results,
+		SwarmID:         swarmID,
+		TaskName:        taskName,
+		Passed:          plan.Passed,
+		Dissent:         plan.Dissent,
+		ChecksTotal:     len(results),
+		ChecksPassed:    passedCount,
+		ChecksFailed:    failedCount,
+		ReviewSubmitted: plan.ReviewSubmitted,
+		Assessment:      assessment,
+		Results:         results,
 	}
-	if submitReview {
-		if err := ctx.Err(); err != nil {
-			return exthelper.TurnResponse{Action: "review_failed", Summary: "context cancelled before nex_witness_review", Data: out, MCPCalls: mcpCalls}, err
+	var retErr error
+	if plan.ReturnErr {
+		if ctxErr != nil {
+			retErr = ctxErr
+		} else {
+			retErr = postErr
 		}
-		if err := postWitnessReview(ctx, client, swarmID, taskName, dissent, assessment, derefOr(payload.Park, reqPark), reportHash); err != nil {
-			return exthelper.TurnResponse{Action: "review_failed", Summary: "artifact checks ran but nex_witness_review failed", Data: out, MCPCalls: mcpCalls + 1}, err
-		}
-		mcpCalls++
-		out.ReviewSubmitted = true
-	}
-	action := "approve"
-	if dissent {
-		action = "dissent"
 	}
 	return exthelper.TurnResponse{
-		Action: action, Data: out, MCPCalls: mcpCalls,
-		Summary: fmt.Sprintf("concordia-verifier %s on %s (%d/%d checks passed, review_submitted=%v)", action, firstNonEmpty(taskName, "<local>"), passedCount, len(results), out.ReviewSubmitted),
-	}, nil
+		Action:   plan.TurnAction,
+		Data:     out,
+		MCPCalls: mcpCalls,
+		Summary:  plan.TurnSummary,
+	}, retErr
 }
 
 func runConcordiaArtifactCheck(ctx context.Context, client exthelper.SidecarClient, swarmID, taskName, name string, chk GateCheckSpec) (res GateCheckResult, mcpCalls int) {
 	start := time.Now()
 	defer func() { res.DurationMs = time.Since(start).Milliseconds() }()
-	kind := strings.ToLower(strings.TrimSpace(chk.Kind))
-	res = GateCheckResult{Name: name, Kind: kind, Required: derefOr(chk.Required, true)}
-	if kind != "artifact_check" {
-		res.Detail = fmt.Sprintf("unsupported check kind %q (concordia-aggregation-verifier allows artifact_check only)", chk.Kind)
+
+	kindNorm := strings.ToLower(strings.TrimSpace(chk.Kind))
+	kindVal, _, kindTooLong := boundedField(kindNorm, 64)
+	srcDec, decErr := concordiaw5.TryDecideArtifactCheckSource(
+		kindVal,
+		kindTooLong,
+		chk.Required != nil,
+		derefOr(chk.Required, true),
+		strings.TrimSpace(chk.Path) != "",
+		chk.InlineContent != "",
+	)
+	res = GateCheckResult{Name: name, Kind: kindNorm, Required: derefOr(chk.Required, true)}
+	if decErr != nil {
+		res.Detail = decErr.Error()
 		return
 	}
-	if strings.TrimSpace(chk.Path) != "" {
-		res.Detail = "filesystem path reads are not permitted by concordia-aggregation-verifier"
+	res.Required = srcDec.Required
+	if !srcDec.Ok {
+		if kindTooLong {
+			res.Detail = fmt.Sprintf("unsupported check kind %q (concordia-aggregation-verifier allows artifact_check only)", chk.Kind)
+		} else {
+			res.Detail = srcDec.Message
+		}
 		return
 	}
+
 	var content string
 	var err error
-	if chk.InlineContent != "" {
+	if srcDec.Source == "inline" {
 		content = chk.InlineContent
 	} else {
 		var raw []byte
@@ -492,57 +571,63 @@ func runConcordiaArtifactCheck(ctx context.Context, client exthelper.SidecarClie
 func loadConcordiaProof(ctx context.Context, client exthelper.SidecarClient, swarmID, taskName string, payload ConcordiaVerifierPayload) ([]byte, int, error) {
 	hasRaw := len(bytes.TrimSpace(payload.Input)) > 0
 	hasB64 := strings.TrimSpace(payload.InputBase64) != ""
-	if hasRaw && hasB64 {
-		return nil, 0, errors.New("concordia-verifier: specify only one of input or input_base64")
+	dec, err := concordiaw5.TryDecideProofSource(hasRaw, hasB64, client != nil, taskName == "")
+	if err != nil {
+		return nil, 0, err
 	}
-	if hasRaw {
+	if !dec.Ok {
+		return nil, 0, errors.New(dec.Message)
+	}
+	switch dec.Source {
+	case "raw":
 		return bytes.Clone(payload.Input), 0, nil
-	}
-	if hasB64 {
-		decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(payload.InputBase64))
-		if err != nil {
-			return nil, 0, fmt.Errorf("concordia-verifier: invalid input_base64: %w", err)
+	case "base64":
+		decoded, bErr := base64.StdEncoding.DecodeString(strings.TrimSpace(payload.InputBase64))
+		if bErr != nil {
+			return nil, 0, fmt.Errorf("concordia-verifier: invalid input_base64: %w", bErr)
 		}
 		if len(decoded) == 0 {
 			return nil, 0, errors.New("aggregation: missing proof")
 		}
 		return decoded, 0, nil
-	}
-	if client != nil && taskName != "" {
+	default:
 		slot := firstNonEmpty(payload.ProofSlot, ConcordiaAggregationSlot)
 		return readVerifiedMCPArtifact(ctx, client, swarmID, taskName, slot)
 	}
-	return nil, 0, errors.New("aggregation: missing proof")
 }
 
 func loadConcordiaOutput(ctx context.Context, client exthelper.SidecarClient, swarmID, taskName string, payload ConcordiaVerifierPayload) ([]byte, bool, int, error) {
 	hasRaw := len(bytes.TrimSpace(payload.ExpectedOutput)) > 0
 	hasB64 := strings.TrimSpace(payload.ExpectedOutputBase64) != ""
-	if hasRaw && hasB64 {
-		return nil, false, 0, errors.New("concordia-verifier: specify only one of expected_output or expected_output_base64")
+	dec, err := concordiaw5.TryDecideOutputSource(hasRaw, hasB64, client != nil, taskName == "")
+	if err != nil {
+		return nil, false, 0, err
 	}
-	if hasRaw {
+	if !dec.Ok {
+		return nil, false, 0, errors.New(dec.Message)
+	}
+	switch dec.Source {
+	case "raw":
 		return bytes.Clone(payload.ExpectedOutput), true, 0, nil
-	}
-	if hasB64 {
-		decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(payload.ExpectedOutputBase64))
-		if err != nil {
-			return nil, false, 0, fmt.Errorf("concordia-verifier: invalid expected_output_base64: %w", err)
+	case "base64":
+		decoded, bErr := base64.StdEncoding.DecodeString(strings.TrimSpace(payload.ExpectedOutputBase64))
+		if bErr != nil {
+			return nil, false, 0, fmt.Errorf("concordia-verifier: invalid expected_output_base64: %w", bErr)
 		}
 		if len(decoded) == 0 {
 			return nil, false, 0, errors.New("aggregation: missing task output")
 		}
 		return decoded, true, 0, nil
-	}
-	if client != nil && taskName != "" {
+	case "mcp":
 		slot := firstNonEmpty(payload.OutputSlot, ConcordiaOutputSlot)
-		raw, calls, err := readVerifiedMCPArtifact(ctx, client, swarmID, taskName, slot)
-		if err != nil {
-			return nil, false, calls, err
+		raw, calls, rErr := readVerifiedMCPArtifact(ctx, client, swarmID, taskName, slot)
+		if rErr != nil {
+			return nil, false, calls, rErr
 		}
 		return raw, true, calls, nil
+	default:
+		return nil, false, 0, nil
 	}
-	return nil, false, 0, nil
 }
 
 func readVerifiedMCPArtifact(ctx context.Context, client exthelper.SidecarClient, swarmID, taskName, slot string) ([]byte, int, error) {
@@ -563,8 +648,15 @@ func readVerifiedMCPArtifact(ctx context.Context, client exthelper.SidecarClient
 	content, hasContent := item["content"].(string)
 	truncated, hasTruncation := item["truncated"].(bool)
 	digest, _ := item["digest"].(string)
-	if !hasContent || !hasTruncation || truncated || !isLowerHex64(digest) || digest != sha256Hex([]byte(content)) {
-		return nil, 1, errors.New("artifact response lacks complete digest-verified content")
+
+	dVal, _, dTooLong := boundedField(digest, 128)
+	actualSHA := sha256Hex([]byte(content))
+	dec, decErr := concordiaw5.TryVerifyMcpArtifactMeta(hasContent, hasTruncation, truncated, dVal, dTooLong, actualSHA)
+	if decErr != nil {
+		return nil, 1, decErr
+	}
+	if !dec.Ok {
+		return nil, 1, errors.New(dec.Message)
 	}
 	return []byte(content), 1, nil
 }
@@ -594,28 +686,32 @@ func buildVerifyResult(action, swarmID, taskName string, report *concordiaAgentR
 }
 
 func formatConcordiaAssessment(action, taskName string, out ConcordiaVerifyResult, note string) string {
-	var b strings.Builder
-	verdict := "APPROVE"
-	if out.Dissent {
-		verdict = "DISSENT"
+	trimmedNote := strings.TrimSpace(note)
+	outStr, err := concordiaw5.TryFormatConcordiaAssessment(concordiaw5.ConcordiaAssessIn{
+		Action:        clampUTF8(action, 32),
+		TaskName:      clampUTF8(taskName, 256),
+		TaskNameEmpty: taskName == "",
+		Dissent:       out.Dissent,
+		ErrMsg:        clampUTF8(out.Error, 1024),
+		StudyId:       clampUTF8(out.StudyID, 256),
+		PolicySha:     clampUTF8(out.PolicySHA256, 128),
+		ProofSha:      clampUTF8(out.ProofSHA256, 128),
+		ReportSha:     clampUTF8(out.ReportSHA256, 128),
+		ReceivedCount: int64(len(out.ReceivedLabs)),
+		ExpectedCount: int64(len(out.ExpectedLabs)),
+		NoteTrimmed:   clampUTF8(trimmedNote, 4096),
+		NoteNonempty:  trimmedNote != "",
+	})
+	if err == nil {
+		return outStr
 	}
-	fmt.Fprintf(&b, "%s (%s/%s) for %s:", verdict, concordiaAgentName, action, firstNonEmpty(taskName, "target"))
-	if out.Dissent {
-		fmt.Fprintf(&b, " verification failed: %s", out.Error)
-	} else {
-		fmt.Fprintf(&b, " verified study=%s policy_sha256=%s proof_sha256=%s report_sha256=%s (%d/%d labs).",
-			out.StudyID, out.PolicySHA256, out.ProofSHA256, out.ReportSHA256, len(out.ReceivedLabs), len(out.ExpectedLabs))
-	}
-	if n := strings.TrimSpace(note); n != "" {
-		b.WriteString(" " + n)
-	}
-	return truncateString(b.String(), 4000)
+	return truncateString(err.Error(), 4000)
 }
 
-func formatConcordiaGateAssessment(taskName string, passed, total int, results []GateCheckResult, note string) string {
+func formatConcordiaGateAssessment(taskName string, passedAllRequired bool, passed, total int, results []GateCheckResult, note string) string {
 	var b strings.Builder
 	verdict := "APPROVE"
-	if slices.ContainsFunc(results, func(r GateCheckResult) bool { return r.Required && !r.Passed }) {
+	if !passedAllRequired {
 		verdict = "DISSENT"
 	}
 	fmt.Fprintf(&b, "%s (%s): %d/%d checks passed for %s.", verdict, concordiaAgentName, passed, total, firstNonEmpty(taskName, "target"))
@@ -633,7 +729,8 @@ func formatConcordiaGateAssessment(taskName string, passed, total int, results [
 }
 
 func verifyConcordiaPinned(input []byte, policySHA256 string) (*concordiaAgentReport, []byte, error) {
-	if !isLowerHex64(policySHA256) {
+	pVal, _, pTooLong := boundedField(policySHA256, 128)
+	if pTooLong || !isLowerHex64(pVal) {
 		return nil, nil, errors.New("aggregation: required method needs a lowercase SHA-256 policy digest")
 	}
 	if len(input) == 0 {
@@ -643,11 +740,12 @@ func verifyConcordiaPinned(input []byte, policySHA256 string) (*concordiaAgentRe
 	if err != nil {
 		return nil, nil, err
 	}
-	if report.Result.AggregationSHA256 != policySHA256 {
-		return nil, nil, errors.New("aggregation: policy digest mismatch")
+	dec, err := concordiaw5.TryVerifyPinnedPolicy(pVal, pTooLong, report.Result.AggregationSHA256, report.Result.Aggregate != nil)
+	if err != nil {
+		return nil, nil, err
 	}
-	if report.Result.Aggregate == nil {
-		return nil, nil, errors.New("aggregation: verified summaries are below the required threshold")
+	if !dec.Ok {
+		return nil, nil, errors.New(dec.Message)
 	}
 	raw, err := json.Marshal(report)
 	if err != nil {
@@ -662,12 +760,38 @@ func evaluateConcordia(input []byte) (*concordiaAgentReport, error) {
 	if err := strictDecode(input, &wire); err != nil {
 		return nil, fmt.Errorf("aggregation: invalid input JSON: %w", err)
 	}
-	if wire.Schema == nil || *wire.Schema != ConcordiaInputSchema {
-		return nil, fmt.Errorf("aggregation: schema must be %q", ConcordiaInputSchema)
+	var schemaStr string
+	var schemaPresent bool
+	var schemaTooLong bool
+	if wire.Schema != nil {
+		schemaPresent = true
+		schemaStr, _, schemaTooLong = boundedField(*wire.Schema, 128)
 	}
-	if len(wire.Study) == 0 || len(wire.Keyring) == 0 || wire.Summaries == nil {
-		return nil, errors.New("aggregation: study, keyring, and summaries are required")
+	var minLabsFloor int64
+	if wire.MinLabs != nil {
+		minLabsFloor = int64(*wire.MinLabs)
 	}
+	var minSamplesFloor int64
+	if wire.MinSamplesPerLab != nil {
+		minSamplesFloor = *wire.MinSamplesPerLab
+	}
+	hdrDec, err := concordiaw5.TryValidateInputHeader(
+		schemaPresent,
+		schemaStr,
+		schemaTooLong,
+		len(wire.Study) > 0,
+		len(wire.Keyring) > 0,
+		wire.Summaries != nil,
+		minLabsFloor,
+		minSamplesFloor,
+	)
+	if err != nil {
+		return nil, err
+	}
+	if !hdrDec.Ok {
+		return nil, errors.New(hdrDec.Message)
+	}
+
 	study, err := concordia.DecodeStudyJSON(wire.Study)
 	if err != nil {
 		return nil, fmt.Errorf("aggregation: study: %w", err)
@@ -691,12 +815,7 @@ func evaluateConcordia(input []byte) (*concordiaAgentReport, error) {
 	if wire.MinSamplesPerLab != nil {
 		opts.MinSamplesPerLab = *wire.MinSamplesPerLab
 	}
-	if opts.MinLabs < 0 || opts.MinSamplesPerLab < 0 {
-		return nil, errors.New("aggregation: policy floors cannot be negative")
-	}
 
-	// Concordia verifies all provided summaries before it returns ErrTooFewLabs.
-	// Retain that verified-but-insufficient result as an explicit partial report.
 	agg, aggErr := concordia.Aggregate(study, keyring, summaries, opts)
 	partial := errors.Is(aggErr, concordia.ErrTooFewLabs)
 	if aggErr != nil && !partial {
@@ -710,36 +829,55 @@ func evaluateConcordia(input []byte) (*concordiaAgentReport, error) {
 	if err != nil {
 		return nil, err
 	}
+
 	expected := make([]string, 0, len(pinned))
+	var expectedOverflow bool
 	for lab := range pinned {
+		if len(lab) > 256 || !utf8.ValidString(lab) {
+			return nil, fmt.Errorf("aggregation: invalid expected lab ID %q", lab)
+		}
+		if len(expected) >= 256 {
+			expectedOverflow = true
+			break
+		}
 		expected = append(expected, lab)
 	}
-	slices.Sort(expected)
 	received := make([]string, 0, len(summaries))
+	var receivedOverflow bool
 	for _, s := range summaries {
+		if len(s.LabID) > 256 || !utf8.ValidString(s.LabID) {
+			return nil, fmt.Errorf("aggregation: invalid summary lab ID %q", s.LabID)
+		}
+		if len(received) >= 256 {
+			receivedOverflow = true
+			break
+		}
 		received = append(received, s.LabID)
 	}
-	slices.Sort(received)
-	got := make(map[string]bool, len(received))
-	for _, lab := range received {
-		got[lab] = true
+
+	meta, err := concordiaw5.TryComputeEvalReportMeta(concordiaw5.EvalReportMetaIn{
+		ExpectedLabs:     expected,
+		ExpectedOverflow: expectedOverflow,
+		ReceivedLabs:     received,
+		ReceivedOverflow: receivedOverflow,
+		StudyMinLabs:     int64(study.MinLabs),
+		OptMinLabs:       int64(opts.MinLabs),
+		StudyMinSamples:  study.MinSamplesPerLab,
+		OptMinSamples:    opts.MinSamplesPerLab,
+		Partial:          partial,
+		WeightedMeanDec:  clampUTF8(agg.WeightedMeanDecimal, 128),
+		Unit:             clampUTF8(agg.Unit, 128),
+		TotalCount:       agg.TotalCount,
+	})
+	if err != nil {
+		return nil, err
 	}
-	missing := make([]string, 0)
-	for _, lab := range expected {
-		if !got[lab] {
-			missing = append(missing, lab)
-		}
+	if !meta.Ok {
+		return nil, errors.New(meta.Message)
 	}
-	minLabs := study.MinLabs
-	if opts.MinLabs > minLabs {
-		minLabs = opts.MinLabs
-	}
-	minSamples := study.MinSamplesPerLab
-	if opts.MinSamplesPerLab > minSamples {
-		minSamples = opts.MinSamplesPerLab
-	}
-	canonicalKeys := make([]concordia.PinnedLabKey, 0, len(expected))
-	for _, lab := range expected {
+
+	canonicalKeys := make([]concordia.PinnedLabKey, 0, len(meta.ExpectedLabs))
+	for _, lab := range meta.ExpectedLabs {
 		pub := pinned[lab]
 		canonicalKeys = append(canonicalKeys, concordia.PinnedLabKey{
 			LabID:     lab,
@@ -752,7 +890,7 @@ func evaluateConcordia(input []byte) (*concordiaAgentReport, error) {
 		Keyring          concordia.Keyring         `json:"keyring"`
 		MinLabs          int                       `json:"min_labs"`
 		MinSamplesPerLab int64                     `json:"min_samples_per_lab"`
-	}{study, concordia.Keyring{Schema: keyring.Schema, Labs: canonicalKeys}, minLabs, minSamples}
+	}{study, concordia.Keyring{Schema: keyring.Schema, Labs: canonicalKeys}, int(meta.MinLabsRequired), meta.MinSamplesPerLab}
 	policyJSON, err := json.Marshal(policy)
 	if err != nil {
 		return nil, fmt.Errorf("aggregation: encode policy: %w", err)
@@ -762,35 +900,26 @@ func evaluateConcordia(input []byte) (*concordiaAgentReport, error) {
 	hasher.Write(policyJSON)
 	policyDigest := hex.EncodeToString(hasher.Sum(nil))
 
-	status := "ok"
-	var summaryText string
 	var aggregate *concordia.AggregateResult
-	if partial {
-		status = "attention"
-		summaryText = fmt.Sprintf("Verified %d of %d lab summaries. At least %d are required to report a mean.", len(received), len(expected), minLabs)
-	} else {
+	if !partial {
 		aggregate = &agg
-		summaryText = fmt.Sprintf("Verified %d of %d lab summaries. The sample-weighted mean is %s %s across %d samples.", len(received), len(expected), agg.WeightedMeanDecimal, agg.Unit, agg.TotalCount)
-		if len(missing) > 0 {
-			status = "attention"
-		}
 	}
 	report := concordiaAgentReport{
 		Schema:  "agent-report/v1",
 		Project: "nectere",
-		Status:  status,
-		Summary: summaryText,
+		Status:  meta.Status,
+		Summary: meta.Summary,
 		Result: concordiaResult{
 			AggregationSHA256: policyDigest,
 			StudyID:           study.StudyID,
 			MetricName:        study.MetricName,
 			Unit:              study.Unit,
 			DefinitionDigest:  digest,
-			ExpectedLabs:      expected,
-			ReceivedLabs:      received,
-			MissingLabs:       missing,
-			MinLabsRequired:   minLabs,
-			MinSamplesPerLab:  minSamples,
+			ExpectedLabs:      meta.ExpectedLabs,
+			ReceivedLabs:      meta.ReceivedLabs,
+			MissingLabs:       meta.MissingLabs,
+			MinLabsRequired:   int(meta.MinLabsRequired),
+			MinSamplesPerLab:  meta.MinSamplesPerLab,
 			Aggregate:         aggregate,
 			DifferentialPriv:  false,
 			DisclosureNotice:  concordia.DisclosureNotice,
@@ -850,14 +979,15 @@ func decodeStrictEnvelope(data []byte, dst any) error {
 }
 
 func validateJSONValue(dec *json.Decoder, tok json.Token, depth int, allowNull, skipRawPayloadFields bool) error {
-	if depth > 64 {
-		return errors.New("JSON nesting exceeds 64 levels")
+	tDec, err := concordiaw5.TryValidateJsonTokenRule(int64(depth), allowNull, tok == nil, false, true, false, "")
+	if err != nil {
+		return err
+	}
+	if !tDec.Ok {
+		return errors.New(tDec.Message)
 	}
 	if tok == nil {
-		if allowNull {
-			return nil
-		}
-		return errors.New("null values are not allowed")
+		return nil
 	}
 	d, ok := tok.(json.Delim)
 	if !ok {
@@ -871,13 +1001,15 @@ func validateJSONValue(dec *json.Decoder, tok json.Token, depth int, allowNull, 
 			if err != nil {
 				return err
 			}
-			key, ok := kt.(string)
-			if !ok {
-				return errors.New("object key must be a string")
-			}
+			key, keyIsStr := kt.(string)
 			lower := strings.ToLower(key)
-			if key != lower || seen[lower] {
-				return fmt.Errorf("duplicate or non-lowercase JSON key %q", key)
+			dupOrUpper := keyIsStr && (key != lower || seen[lower])
+			kDec, err := concordiaw5.TryValidateJsonTokenRule(int64(depth), allowNull, false, true, keyIsStr, dupOrUpper, clampUTF8(key, 256))
+			if err != nil {
+				return err
+			}
+			if !kDec.Ok {
+				return errors.New(kDec.Message)
 			}
 			seen[lower] = true
 			vt, err := dec.Token()
@@ -913,8 +1045,12 @@ func validateJSONValue(dec *json.Decoder, tok json.Token, depth int, allowNull, 
 }
 
 func skipJSONValue(dec *json.Decoder, tok json.Token, depth int) error {
-	if depth > 64 {
-		return errors.New("JSON nesting exceeds 64 levels")
+	dDec, err := concordiaw5.TryValidateJsonDepth(int64(depth))
+	if err != nil {
+		return err
+	}
+	if !dDec.Ok {
+		return errors.New(dDec.Message)
 	}
 	d, ok := tok.(json.Delim)
 	if !ok {
@@ -958,14 +1094,10 @@ func sha256Hex(b []byte) string {
 }
 
 func isLowerHex64(s string) bool {
-	if len(s) != 64 {
+	sVal, _, tooLong := boundedField(s, 128)
+	if tooLong {
 		return false
 	}
-	for i := 0; i < 64; i++ {
-		c := s[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
-			return false
-		}
-	}
-	return true
+	ok, err := concordiaw5.TryIsLowerHex64(sVal)
+	return err == nil && ok
 }
