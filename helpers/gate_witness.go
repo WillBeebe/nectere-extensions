@@ -472,12 +472,18 @@ func countLines(s string) int {
 		end := min(off+4096, len(raw))
 		next, err := gatesw5.TryCountLinesChunk(raw[off:end], acc.Newlines, acc.Bytes, acc.LastWasNl)
 		if err != nil || !next.Ok {
+			if s == "" {
+				return 0
+			}
 			return strings.Count(strings.TrimSuffix(s, "\n"), "\n") + 1
 		}
 		acc = next
 	}
 	fin, err := gatesw5.TryFinalizeLineCount(acc)
 	if err != nil || !fin.F0 {
+		if s == "" {
+			return 0
+		}
 		return strings.Count(strings.TrimSuffix(s, "\n"), "\n") + 1
 	}
 	return int(fin.F1)

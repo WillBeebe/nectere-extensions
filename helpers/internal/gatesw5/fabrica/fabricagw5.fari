@@ -231,17 +231,17 @@ pure fn append_slug_byte(buf: Utf8<0, 64>, b: UInt8) -> Result<Utf8<0, 64>, Unit
     end
 end
 
-pure fn to_lower_ascii_b(b: UInt8) -> UInt8
-    if b >= 65u8 && b <= 90u8 then b + 32u8 else b end
+pure fn to_lower_ascii_cp(cp: UInt32) -> UInt32
+    if cp >= 65u32 && cp <= 90u32 then cp + 32u32 else cp end
 end
 
-pure fn is_slug_ascii_b(lb: UInt8) -> Bool
-    (lb >= 97u8 && lb <= 122u8) || (lb >= 48u8 && lb <= 57u8) || lb == 45u8
+pure fn is_slug_ascii_cp(cp: UInt32) -> Bool
+    (cp >= 97u32 && cp <= 122u32) || (cp >= 48u32 && cp <= 57u32) || cp == 45u32
 end
 
 export pure fn slugify(s: Utf8<0, 256>) -> (Bool, Utf8<0, 64>)
     let tr: Utf8<0, 256> = s.trim()
-    let n: UInt64 = tr.byte_len()
+    let n: UInt64 = tr.scalar_len()
     let acc: (Bool, Utf8<0, 64>) = repeat max_iters 257 with i: UInt64 = 0u64, ov: Bool = false, out: Utf8<0, 64> = ""
         let c_out: Utf8<0, 64> = out
         if ov then
@@ -250,9 +250,9 @@ export pure fn slugify(s: Utf8<0, 256>) -> (Bool, Utf8<0, 64>)
         if i >= n || c_out.byte_len() >= 40u64 then
             break (false, c_out)
         end
-        let lb: UInt8 = to_lower_ascii_b(tr.byte_at(i).unwrap_or(0u8))
-        let next_step: (Bool, Utf8<0, 64>) = if is_slug_ascii_b(lb) then
-            match append_slug_byte(c_out, lb)
+        let lcp: UInt32 = to_lower_ascii_cp(tr.scalar_at(i).unwrap_or(0u32))
+        let next_step: (Bool, Utf8<0, 64>) = if is_slug_ascii_cp(lcp) then
+            match append_slug_byte(c_out, lcp as UInt8)
                 Ok(ns) -> (false, ns)
                 Err(_) -> (true, "")
             end
@@ -629,13 +629,16 @@ export pure fn audit_workspace_scopes(scopes: Seq<WorkspaceScopeIn, 0, 512>, ove
 end
 
 pure fn controls_cover_model(c_models: Seq<ModelLimitIn, 0, 512>, want: ModelLimitIn) -> Bool
+    if want.model_too_long || !want.model_valid_utf8 then
+        return false
+    end
     let n: UInt64 = c_models.len()
     repeat max_iters 513 with i: UInt64 = 0u64
         if i >= n then
             break false
         end
         let have: ModelLimitIn = c_models.get(i).unwrap_or(ModelLimitIn { model: "", model_empty: true, model_too_long: false, model_valid_utf8: true, max_tokens: 0i64, max_spend_micros: 0i64 })
-        if str_eq(have.model, want.model) && have.max_tokens >= want.max_tokens && have.max_spend_micros >= want.max_spend_micros then
+        if !have.model_too_long && have.model_valid_utf8 && str_eq(have.model, want.model) && have.max_tokens >= want.max_tokens && have.max_spend_micros >= want.max_spend_micros then
             break true
         end
         continue(i + 1u64)
@@ -643,6 +646,9 @@ pure fn controls_cover_model(c_models: Seq<ModelLimitIn, 0, 512>, want: ModelLim
 end
 
 pure fn controls_cover_scope(c_ws: Seq<WorkspaceScopeIn, 0, 512>, want: WorkspaceScopeIn) -> Bool
+    if want.path_too_long || !want.path_utf8 || want.kind_too_long || !want.kind_utf8 || want.access_too_long || !want.access_utf8 then
+        return false
+    end
     let n: UInt64 = c_ws.len()
     repeat max_iters 513 with i: UInt64 = 0u64
         if i >= n then
@@ -653,7 +659,8 @@ pure fn controls_cover_scope(c_ws: Seq<WorkspaceScopeIn, 0, 512>, want: Workspac
             path: "", path_empty: true, path_too_long: false, path_utf8: true,
             access: "", access_empty: true, access_too_long: false, access_utf8: true
         })
-        let acc_ok: Bool = str_eq(have.access, "read_write") || !str_eq(want.access, "read_write")
+        let valid_meta: Bool = !have.path_too_long && have.path_utf8 && !have.kind_too_long && have.kind_utf8 && !have.access_too_long && have.access_utf8
+        let acc_ok: Bool = valid_meta && (str_eq(have.access, "read_write") || !str_eq(want.access, "read_write"))
         let match_ok: Bool = if !acc_ok then
             false
         else
@@ -788,13 +795,34 @@ export record ModelBudgetEval
     hold_ratio: F64
 end
 
-pure fn round_2dec_nonneg(v: F64) -> F64
-    if !(v > 0.0) then
-        0.0
+pure fn is_finite_f64_fg(v: F64) -> Bool
+    v >= -1.7976931348623157e+308 && v <= 1.7976931348623157e+308
+end
+
+pure fn round_2dec_pos(v: F64) -> F64
+    let scaled: F64 = v * 100.0
+    if !is_finite_f64_fg(scaled) || scaled >= 4503599627370496.0 then
+        scaled / 100.0
     else
-        let scaled: F64 = v * 100.0
-        let i: Int64 = (scaled + 0.5) as Int64
-        (i as F64) / 100.0
+        let t: Int64 = scaled as Int64
+        let r: Int64 = if scaled - (t as F64) >= 0.5 then t + 1i64 else t end
+        (r as F64) / 100.0
+    end
+end
+
+pure fn round_2dec(v: F64) -> F64
+    if !is_finite_f64_fg(v) then
+        v
+    else
+        if v > 0.0 then
+            round_2dec_pos(v)
+        else
+            if v < 0.0 then
+                0.0 - round_2dec_pos(0.0 - v)
+            else
+                0.0
+            end
+        end
     end
 end
 
@@ -831,7 +859,7 @@ export pure fn evaluate_model_budget(
     end
     let hold_t_r: F64 = if !is_closed && held_cnt > 0i64 && max_tok > 0i64 then (held_tok as F64) / (max_tok as F64) else 0.0 end
     let hold_s_r: F64 = if !is_closed && held_cnt > 0i64 && max_spend > 0i64 then (held_spend as F64) / (max_spend as F64) else 0.0 end
-    let hold_ratio: F64 = max_f64_f(hold_t_r, hold_s_r)
+    let hold_ratio: F64 = max_f64_f(0.0, max_f64_f(hold_t_r, hold_s_r))
     let hold_kind: Utf8<0, 32> = if !is_closed && held_cnt > 0i64 then
         if hold_ratio >= hold_high_ratio then
             "leak"
@@ -844,8 +872,8 @@ export pure fn evaluate_model_budget(
     ModelBudgetEval {
         tok_pct: tok_pct,
         spend_pct: spend_pct,
-        tok_util_rounded: round_2dec_nonneg(tok_pct),
-        spend_util_rounded: round_2dec_nonneg(spend_pct),
+        tok_util_rounded: round_2dec(tok_pct),
+        spend_util_rounded: round_2dec(spend_pct),
         budget_kind: budget_kind,
         max_pct: max_pct,
         hold_kind: hold_kind,
@@ -928,15 +956,32 @@ pure fn ce_noop(action: Utf8<0, 32>, code: Utf8<0, 64>, sev: Utf8<0, 32>, cat: U
     }
 end
 
+pure fn safe_sub_nonneg_i64(a: Int64, b_nonneg: Int64) -> Int64
+    let mn: Int64 = -9223372036854775807i64 - 1i64
+    if a < mn + b_nonneg then mn else a - b_nonneg end
+end
+
 export pure fn evaluate_call_event_step(in: CallEventIn) -> CallEventOut
     let op_str: Utf8<0, 64> = if in.op_empty then "reserve" else in.op end
     if in.op_too_long || (!str_eq(op_str, "reserve") && !str_eq(op_str, "settle") && !str_eq(op_str, "check")) then
         return ce_noop("finding", "unsupported_call_operation", "high", "model_gate", "")
     end
-    if in.has_state && !in.res_found then
-        return ce_noop("finding", "reservation_not_found", "critical", "model_gate", "not_found")
-    end
     let zero_fence: Bool = in.fence_token == 0u64
+    if in.has_state && !in.res_found then
+        return CallEventOut {
+            action: "finding",
+            finding_code: "reservation_not_found",
+            severity: "critical",
+            category: "model_gate",
+            fabrica_err: "not_found",
+            rejected_fence: zero_fence,
+            rejected_inactive: false,
+            rejected_model_mismatch: false,
+            precall_neg: false, precall_zero_cap: false, precall_exceeded: false,
+            mutate_reserve: false, mutate_settle: false,
+            next_used_tokens: 0i64, next_used_spend: 0i64
+        }
+    end
     let stale_fence: Bool = in.has_state && !zero_fence && in.res_fence != in.fence_token
     let rej_fence: Bool = zero_fence || stale_fence
     if str_eq(op_str, "check") then
@@ -1075,8 +1120,8 @@ export pure fn evaluate_call_event_step(in: CallEventIn) -> CallEventOut
         rejected_fence: false, rejected_inactive: false, rejected_model_mismatch: false,
         precall_neg: false, precall_zero_cap: false, precall_exceeded: false,
         mutate_reserve: false, mutate_settle: true,
-        next_used_tokens: in.cur_used_tokens - rel_t,
-        next_used_spend: in.cur_used_spend - rel_s
+        next_used_tokens: safe_sub_nonneg_i64(in.cur_used_tokens, rel_t),
+        next_used_spend: safe_sub_nonneg_i64(in.cur_used_spend, rel_s)
     }
 end
 
@@ -1091,7 +1136,9 @@ export record MountObsIn
     path_empty: Bool
     path_too_long: Bool
     path_utf8: Bool
+    clean_path: Utf8<0, 1024>
     resolved_path: Utf8<0, 1024>
+    resolved_differs_overflow: Bool
     kind: Utf8<0, 64>
     access: Utf8<0, 64>
     actual_kind: Utf8<0, 64>
@@ -1147,7 +1194,7 @@ export pure fn audit_mount_observations(obs: Seq<MountObsIn, 0, 512>, obs_overfl
         if i >= n then break (false, c_inv, c_sym, c_km) end
         let o: MountObsIn = obs.get(i).unwrap_or(MountObsIn {
             machine_id: "", reservation_id: "", path: "", path_empty: true, path_too_long: false, path_utf8: true,
-            resolved_path: "", kind: "", access: "", actual_kind: "", is_symlink: false, symlink_empty: true,
+            clean_path: "", resolved_path: "", resolved_differs_overflow: false, kind: "", access: "", actual_kind: "", is_symlink: false, symlink_empty: true,
             device_id: 0u64, inode: 0u64, orig_index: 0i64
         })
         let s_inv: (Bool, Seq<Int64, 0, 512>) = if !valid_posix_mount_path(o.path, o.path_empty, o.path_too_long, o.path_utf8) then
@@ -1159,7 +1206,7 @@ export pure fn audit_mount_observations(obs: Seq<MountObsIn, 0, 512>, obs_overfl
         if s_inv.0 then
             continue(i + 1u64, true, [], [], [])
         else
-            let is_sym: Bool = o.is_symlink || !o.symlink_empty || str_eq(o.actual_kind, "symlink") || !str_eq(o.resolved_path, o.path)
+            let is_sym: Bool = o.is_symlink || !o.symlink_empty || str_eq(o.actual_kind, "symlink") || o.resolved_differs_overflow || !str_eq(o.resolved_path, o.clean_path)
             if is_sym then
                 let ap: (Bool, Seq<Int64, 0, 512>) = append_i64_512(c_sym, o.orig_index)
                 continue(i + 1u64, !ap.0, s_inv.1, ap.1, c_km)
@@ -1183,7 +1230,7 @@ export pure fn audit_mount_observations(obs: Seq<MountObsIn, 0, 512>, obs_overfl
         if i >= n then break (false, c_out) end
         let ri: MountObsIn = obs.get(i).unwrap_or(MountObsIn {
             machine_id: "", reservation_id: "", path: "", path_empty: true, path_too_long: false, path_utf8: true,
-            resolved_path: "", kind: "", access: "", actual_kind: "", is_symlink: false, symlink_empty: true,
+            clean_path: "", resolved_path: "", resolved_differs_overflow: false, kind: "", access: "", actual_kind: "", is_symlink: false, symlink_empty: true,
             device_id: 0u64, inode: 0u64, orig_index: 0i64
         })
         let inner: (Bool, Seq<MountOverlapRec, 0, 1024>) = repeat max_iters 513 with j: UInt64 = i + 1u64, iov: Bool = false, iout: Seq<MountOverlapRec, 0, 1024> = c_out
@@ -1192,7 +1239,7 @@ export pure fn audit_mount_observations(obs: Seq<MountObsIn, 0, 512>, obs_overfl
             if j >= n then break (false, ic_out) end
             let rj: MountObsIn = obs.get(j).unwrap_or(MountObsIn {
                 machine_id: "", reservation_id: "", path: "", path_empty: true, path_too_long: false, path_utf8: true,
-                resolved_path: "", kind: "", access: "", actual_kind: "", is_symlink: false, symlink_empty: true,
+                clean_path: "", resolved_path: "", resolved_differs_overflow: false, kind: "", access: "", actual_kind: "", is_symlink: false, symlink_empty: true,
                 device_id: 0u64, inode: 0u64, orig_index: 0i64
             })
             let same_res: Bool = ri.reservation_id.byte_len() > 0u64 && str_eq(ri.reservation_id, rj.reservation_id)
@@ -1200,7 +1247,7 @@ export pure fn audit_mount_observations(obs: Seq<MountObsIn, 0, 512>, obs_overfl
                 continue(j + 1u64, false, ic_out)
             else
                 let ino_alias: Bool = ri.inode != 0u64 && rj.inode != 0u64 && ri.device_id == rj.device_id && ri.inode == rj.inode
-                let ov_path: Bool = paths_overlap(ri.resolved_path, rj.resolved_path)
+                let ov_path: Bool = ri.resolved_path.byte_len() > 0u64 && rj.resolved_path.byte_len() > 0u64 && paths_overlap(ri.resolved_path, rj.resolved_path)
                 if !ino_alias && !ov_path then
                     continue(j + 1u64, false, ic_out)
                 else
@@ -1292,7 +1339,8 @@ export pure fn plan_finalize_guard(
     else
         if sc.1 > 0i64 then 70i64 else 50i64 end
     end
-    let nc: UInt64 = codes.len()
+    let nc_all: UInt64 = codes.len()
+    let nc: UInt64 = if max_findings > 0i64 && (max_findings as UInt64) < nc_all then max_findings as UInt64 else nc_all end
     let gd: (Bool, Bool, Bool, Bool, Bool, Bool) = repeat max_iters 513 with i: UInt64 = 0u64, gm: Bool = false, gmod: Bool = false, gf: Bool = false, gret: Bool = false, gb: Bool = false, gho: Bool = false
         if i >= nc then break (gm, gmod, gf, gret, gb, gho) end
         let c: Utf8<0, 64> = codes.get(i).unwrap_or("")
@@ -1337,7 +1385,19 @@ export pure fn spec_policy_and_math_bounds(x: Int64) -> Bool
     let rec_neg: Bool = !counters_reconcile(-1i64, 5i64, 4i64)
     let sl1: (Bool, Utf8<0, 64>) = slugify("  Swarm_Key/Alpha 01! ")
     let sl2: (Bool, Utf8<0, 64>) = slugify("!!!")
-    ok_pol && !ov.ok && rec_ok && rec_neg && sl1.0 && str_eq(sl1.1, "swarm-key-alpha-01") && sl2.0 && str_eq(sl2.1, "default")
+    let sl3: (Bool, Utf8<0, 64>) = slugify("aαb")
+    let mb_huge: ModelBudgetEval = evaluate_model_budget(
+        100000000000000000i64, 0i64, 90i64, 0i64,
+        100i64, 0i64, 1i64,
+        true, false, 80.0, 95.0, 0.50, 0.80
+    )
+    let mb_third: ModelBudgetEval = evaluate_model_budget(
+        1i64, 1i64, 0i64, 0i64,
+        3i64, 10000i64, 0i64,
+        true, false, 80.0, 95.0, 0.50, 0.80
+    )
+    let ok_mb: Bool = str_eq(mb_huge.budget_kind, "exceeded") && str_eq(mb_huge.hold_kind, "leak") && mb_third.tok_util_rounded == 33.33 && mb_third.spend_util_rounded == 0.01
+    ok_pol && !ov.ok && rec_ok && rec_neg && sl1.0 && str_eq(sl1.1, "swarm-key-alpha-01") && sl2.0 && str_eq(sl2.1, "default") && sl3.0 && str_eq(sl3.1, "a-b") && ok_mb
 end
 
 export pure fn spec_call_events_and_mounts_bounds() -> Bool
@@ -1359,12 +1419,22 @@ export pure fn spec_call_events_and_mounts_bounds() -> Bool
         existing_upper_tok: 10i64, existing_upper_spend: 100i64, model_granted: true,
         limit_tokens: 100i64, limit_spend: 1000i64, cur_used_tokens: 10i64, cur_used_spend: 100i64
     })
+    let ev_unk_zero: CallEventOut = evaluate_call_event_step(CallEventIn {
+        op: "reserve", op_empty: false, op_too_long: false,
+        fence_token: 0u64, call_id: "c2", call_id_empty: false, call_id_too_long: false, call_id_utf8: true,
+        model_empty: false, upper_tokens: 10i64, upper_spend: 100i64, actual_tokens: 0i64, actual_spend: 0i64,
+        has_state: true, res_found: false, res_fence: 0u64, res_active: false, res_expired: false, res_has_grants: false,
+        call_exists: false, existing_settled: false, existing_model_match: true, existing_actual_match: true,
+        existing_upper_tok: 0i64, existing_upper_spend: 0i64, model_granted: false,
+        limit_tokens: 0i64, limit_spend: 0i64, cur_used_tokens: 0i64, cur_used_spend: 0i64
+    })
     let m_res: MountAuditOut = audit_mount_observations([
-        MountObsIn { machine_id: "m1", reservation_id: "r1", path: "/var/ws/a", path_empty: false, path_too_long: false, path_utf8: true, resolved_path: "/var/ws/a", kind: "directory", access: "read", actual_kind: "directory", is_symlink: false, symlink_empty: true, device_id: 1u64, inode: 11u64, orig_index: 0i64 },
-        MountObsIn { machine_id: "m1", reservation_id: "r2", path: "/var/ws/b", path_empty: false, path_too_long: false, path_utf8: true, resolved_path: "/var/ws/b", kind: "directory", access: "read", actual_kind: "directory", is_symlink: false, symlink_empty: true, device_id: 1u64, inode: 11u64, orig_index: 1i64 }
+        MountObsIn { machine_id: "m1", reservation_id: "r1", path: "/var/ws/a", path_empty: false, path_too_long: false, path_utf8: true, clean_path: "/var/ws/a", resolved_path: "/var/ws/a", resolved_differs_overflow: false, kind: "directory", access: "read", actual_kind: "directory", is_symlink: false, symlink_empty: true, device_id: 1u64, inode: 11u64, orig_index: 0i64 },
+        MountObsIn { machine_id: "m1", reservation_id: "r2", path: "/var/ws/b", path_empty: false, path_too_long: false, path_utf8: true, clean_path: "/var/ws/b", resolved_path: "/var/ws/b", resolved_differs_overflow: false, kind: "directory", access: "read", actual_kind: "directory", is_symlink: false, symlink_empty: true, device_id: 1u64, inode: 11u64, orig_index: 1i64 }
     ], false)
     let ok1: Bool = ev_stale.rejected_fence && ev_stale.rejected_model_mismatch && !ev_stale.mutate_settle
     let ok2: Bool = ev_ok_settle.mutate_settle && ev_ok_settle.next_used_tokens == 4i64 && ev_ok_settle.next_used_spend == 30i64
     let ok3: Bool = m_res.ok && m_res.overlaps.len() == 1u64
-    ok1 && ok2 && ok3
+    let ok4: Bool = ev_unk_zero.rejected_fence && str_eq(ev_unk_zero.finding_code, "reservation_not_found")
+    ok1 && ok2 && ok3 && ok4
 end

@@ -248,3 +248,178 @@ func TestFabricaGW5_PolicyMathIDsPathsSlugsAndMounts(t *testing.T) {
 	// Unused fabrica import guard sanity
 	check(t, fabrica.StatusActive != "", "fabrica package active status present")
 }
+
+func TestGatesW5_PacerNaNErrorRateNoSpuriousDecrease(t *testing.T) {
+	eng := NewPacerEngine()
+	fixedNow := time.Unix(1700000100, 0).UTC()
+	eng.now = func() time.Time { return fixedNow }
+
+	// NaN ErrorRate must NOT satisfy error_rate >= trigger under IEEE-754 parity (no spurious decrease).
+	dec := eng.evaluate("scope-nan", PacerInput{
+		ReadyTasks:    6,
+		ActiveWorkers: 1,
+		ErrorRate:     math.NaN(),
+		QuotaBuckets: []QuotaBucketSample{
+			{BucketID: "nan-bucket", RemainingPct: math.NaN()},
+		},
+	}, fixedNow)
+	check(t, dec.Action == "increase", "NaN error_rate should not trigger decrease, got action=%s reasons=%v", dec.Action, dec.Reasons)
+	check(t, dec.RecommendedConcurrency == defaultPacerInitialLimit+1, "expected concurrency increase to %d, got %d", defaultPacerInitialLimit+1, dec.RecommendedConcurrency)
+	check(t, dec.CleanWindowStreak == 1, "expected clean_streak=1, got %d", dec.CleanWindowStreak)
+	check(t, dec.BackoffMs == 0, "expected backoff=0, got %d", dec.BackoffMs)
+	check(t, !strings.Contains(strings.Join(dec.Reasons, ";"), "error_rate"), "unexpected error_rate reason: %v", dec.Reasons)
+
+	// -Inf ErrorRate must also not trigger decrease.
+	decNegInf := eng.evaluate("scope-neginf", PacerInput{
+		ReadyTasks:    6,
+		ActiveWorkers: 1,
+		ErrorRate:     math.Inf(-1),
+	}, fixedNow)
+	check(t, decNegInf.Action == "increase", "-Inf error_rate should not trigger decrease, got %s", decNegInf.Action)
+
+	// Finite ErrorRate >= trigger (0.15) must trigger decrease.
+	decTrig := eng.evaluate("scope-trig", PacerInput{
+		ReadyTasks:    6,
+		ActiveWorkers: 1,
+		ErrorRate:     0.15,
+	}, fixedNow)
+	check(t, decTrig.Action == "decrease", "0.15 error_rate must trigger decrease, got %s", decTrig.Action)
+	check(t, strings.Contains(strings.Join(decTrig.Reasons, ";"), "error_rate=0.15>=0.15"), "expected error_rate reason, got %v", decTrig.Reasons)
+}
+
+func TestFabricaGW5_HugeModelBudgetRatioAndRoundingParity(t *testing.T) {
+	// Direct TryEvaluateModelBudget must not trap on huge used/limit ratios (e.g. 1e17 / 100 or MaxInt64 / 1).
+	for _, tc := range []struct {
+		usedTok, maxTok int64
+	}{
+		{1, 3},
+		{2, 3},
+		{1, 10000},
+		{3, 10000},
+		{5, 10000},
+		{5001, 10000},
+		{15, 100000},
+		{25, 100000},
+		{-50, 100},
+		{100000000000000000, 100},
+		{math.MaxInt64, 1},
+	} {
+		mb, err := fabricaw5.TryEvaluateModelBudget(
+			tc.usedTok, 0, 0, 0,
+			tc.maxTok, 0, 0,
+			true, false, 80.0, 95.0, 0.50, 0.80,
+		)
+		check(t, err == nil, "TryEvaluateModelBudget(%d/%d) trapped: %v", tc.usedTok, tc.maxTok, err)
+		wantPct := (float64(tc.usedTok) / float64(tc.maxTok)) * 100.0
+		wantRounded := math.Round(wantPct*100) / 100
+		check(t, mb.TokUtilRounded == wantRounded, "round_2dec(%d/%d) got %.17g want %.17g", tc.usedTok, tc.maxTok, mb.TokUtilRounded, wantRounded)
+	}
+
+	// End-to-end auditReservationModelCalls repro: limit.MaxTokens=100, settled Actual.Tokens=1e17 (Upper=1) + unsettled hold=90.
+	aud := &fabricaGuardAuditor{
+		now:           time.Unix(1700000000, 0).UTC(),
+		policy:        fabricaGuardNormalizePolicy(FabricaGuardPolicy{}),
+		resCharged:    make(map[string]map[string]fabrica.ModelUsage),
+		resKnownCalls: make(map[string]map[string]fabrica.ModelCall),
+		resLimits: map[string]map[string]fabrica.ModelLimit{
+			"res-huge": {"m1": {Model: "m1", MaxTokens: 100}},
+		},
+	}
+	res := &fabrica.Reservation{
+		ID:     "res-huge",
+		Status: fabrica.StatusActive,
+		Grants: &fabrica.Grants{Models: []fabrica.ModelLimit{{Model: "m1", MaxTokens: 100}}},
+		ModelCalls: map[string]fabrica.ModelCall{
+			"c-settled": {Model: "m1", Upper: fabrica.ModelUsage{Tokens: 1}, Actual: fabrica.ModelUsage{Tokens: 100000000000000000}, Settled: true},
+			"c-held":    {Model: "m1", Upper: fabrica.ModelUsage{Tokens: 90}, Settled: false},
+		},
+	}
+	aud.auditReservationModelCalls(res)
+	check(t, len(aud.modelBudgets) == 1, "expected 1 model budget status (not silently dropped), got %d", len(aud.modelBudgets))
+	if len(aud.modelBudgets) == 1 {
+		wantTokPct := math.Round(((float64(100000000000000090)/100.0)*100.0)*100) / 100
+		check(t, aud.modelBudgets[0].TokenUtilizationPct == wantTokPct, "unexpected TokenUtilizationPct=%g want %g", aud.modelBudgets[0].TokenUtilizationPct, wantTokPct)
+	}
+	hasExceeded, hasHoldLeak := false, false
+	for _, f := range aud.findings {
+		if f.Code == "model_budget_exceeded" && f.CallID == "" {
+			hasExceeded = true
+		}
+		if f.Code == "unsettled_upper_bound_leak" && f.Model == "m1" {
+			hasHoldLeak = true
+		}
+	}
+	check(t, hasExceeded, "expected cumulative model_budget_exceeded finding, got %+v", aud.findings)
+	check(t, hasHoldLeak, "expected per-model unsettled_upper_bound_leak finding, got %+v", aud.findings)
+}
+
+func TestFabricaGW5_CallEventUnknownReservationZeroFenceAndTrimmedOp(t *testing.T) {
+	aud := &fabricaGuardAuditor{
+		now:           time.Unix(1700000000, 0).UTC(),
+		policy:        fabricaGuardNormalizePolicy(FabricaGuardPolicy{}),
+		resByID:       map[string]*fabrica.Reservation{},
+		resCharged:    map[string]map[string]fabrica.ModelUsage{},
+		resLimits:     map[string]map[string]fabrica.ModelLimit{},
+		resKnownCalls: map[string]map[string]fabrica.ModelCall{},
+	}
+	st := &fabrica.State{}
+	err := aud.auditCallEvents(st, []FabricaCallEvent{
+		{Operation: "reserve", ReservationID: "res-unknown", FenceToken: 0, CallID: "c1", Model: "m1"},
+		{Operation: "   ", ReservationID: "res-unknown", FenceToken: 1, CallID: "c2", Model: "m1"},
+	})
+	check(t, err == nil, "auditCallEvents failed: %v", err)
+	hasFenceDrift, hasNotFound, hasUnsupported := false, false, false
+	for _, f := range aud.findings {
+		switch f.Code {
+		case "fence_token_drift":
+			hasFenceDrift = true
+		case "reservation_not_found":
+			hasNotFound = true
+		case "unsupported_call_operation":
+			hasUnsupported = true
+		}
+	}
+	check(t, hasFenceDrift && hasNotFound, "unknown reservation with FenceToken==0 must emit BOTH fence_token_drift and reservation_not_found; got %+v", aud.findings)
+	check(t, !hasUnsupported, "whitespace-only operation must default to reserve, not unsupported_call_operation; got %+v", aud.findings)
+}
+
+func TestFabricaGW5_SlugifyMultiByteRunes(t *testing.T) {
+	check(t, fabricaGuardSlug("aαb") == "a-b", "multi-byte rune must emit single hyphen, got %q", fabricaGuardSlug("aαb"))
+	check(t, fabricaGuardSlug("a😀b") == "a-b", "4-byte emoji must emit single hyphen, got %q", fabricaGuardSlug("a😀b"))
+	check(t, fabricaGuardSlug("αa") == "a", "leading multi-byte rune skipped, got %q", fabricaGuardSlug("αa"))
+	res, err := fabricaw5.TrySlugify("aαb")
+	check(t, err == nil && res.F0 && res.F1 == "a-b", "direct TrySlugify(\"aαb\") got %+v err=%v", res, err)
+}
+
+func TestFabricaGW5_MountCleanPathAndControlsOversizedNonAlias(t *testing.T) {
+	// Uncleaned non-symlink path "/var/ws/a/" with empty ResolvedPath must emit invalid_workspace_scope without spurious symlinked_workspace_mount.
+	aud := &fabricaGuardAuditor{policy: fabricaGuardNormalizePolicy(FabricaGuardPolicy{})}
+	aud.auditMountObservations([]FabricaMountObservation{
+		{MachineID: "m1", ReservationID: "r1", Path: "/var/ws/a/", Kind: "directory", ActualKind: "directory"},
+	})
+	hasInvalid, hasSymlink := false, false
+	for _, f := range aud.findings {
+		if f.Code == "invalid_workspace_scope" {
+			hasInvalid = true
+		}
+		if f.Code == "symlinked_workspace_mount" {
+			hasSymlink = true
+		}
+	}
+	check(t, hasInvalid && !hasSymlink, "uncleaned non-symlink path should emit invalid_workspace_scope only, got %+v", aud.findings)
+
+	// Distinct oversized (>512B) model IDs must not alias to "" and falsely satisfy Controls.
+	audCtrl := &fabricaGuardAuditor{policy: fabricaGuardNormalizePolicy(FabricaGuardPolicy{})}
+	audCtrl.auditControlsMatch("r1", "", "m1",
+		&fabrica.Controls{ModelGate: true, WorkspaceIsolation: true, Models: []fabrica.ModelLimit{{Model: strings.Repeat("a", 600), MaxTokens: 1000}}},
+		&fabrica.Grants{Models: []fabrica.ModelLimit{{Model: strings.Repeat("b", 600), MaxTokens: 100}}},
+		0, 0,
+	)
+	hasModelMismatch := false
+	for _, f := range audCtrl.findings {
+		if f.Code == "controls_model_ceiling_exceeded" {
+			hasModelMismatch = true
+		}
+	}
+	check(t, hasModelMismatch, "distinct oversized model IDs must not false-match Controls; got %+v", audCtrl.findings)
+}

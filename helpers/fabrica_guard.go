@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path"
 	"path/filepath"
@@ -1051,7 +1052,13 @@ func (a *fabricaGuardAuditor) auditReservationModelCalls(r *fabrica.Reservation)
 			a.policy.UnsettledHoldWarnRatio, a.policy.UnsettledHoldHighRatio,
 		)
 		if err != nil {
-			continue
+			mb = fabricaGuardFallbackModelBudget(
+				used.Tokens, used.SpendMicros, heldTok, heldSpend,
+				limit.MaxTokens, limit.MaxSpendMicros, heldCnt,
+				r.Status == fabrica.StatusActive, isClosed,
+				a.policy.BudgetWarnPct, a.policy.BudgetHardPct,
+				a.policy.UnsettledHoldWarnRatio, a.policy.UnsettledHoldHighRatio,
+			)
 		}
 		if len(a.modelBudgets) < fabricaGuardMaxModelSummaries {
 			a.modelBudgets = append(a.modelBudgets, FabricaModelBudgetStatus{
@@ -1192,12 +1199,13 @@ func (a *fabricaGuardAuditor) auditCallEvents(st *fabrica.State, events []Fabric
 		if op == "settle" && callExists {
 			used = charged[existing.Model]
 		}
-		opVal, opEmpty, opTL, _ := fgStrMeta(strings.ToLower(ev.Operation), 64)
+		opNorm := strings.TrimSpace(strings.ToLower(ev.Operation))
+		opVal, opEmpty, opTL, opU8 := fgStrMeta(opNorm, 64)
 		cidVal, cidEmpty, cidTL, cidU8 := fgStrMeta(ev.CallID, 512)
 		stepOut, stepErr := fabricaw5.TryEvaluateCallEventStep(fabricaw5.CallEventIn{
 			Op:                  opVal,
 			OpEmpty:             opEmpty,
-			OpTooLong:           opTL,
+			OpTooLong:           opTL || !opU8,
 			FenceToken:          ev.FenceToken,
 			CallId:              cidVal,
 			CallIdEmpty:         cidEmpty,
@@ -1241,19 +1249,16 @@ func (a *fabricaGuardAuditor) auditCallEvents(st *fabrica.State, events []Fabric
 			})
 		}
 		if stepOut.RejectedInactive && r != nil {
-			sev, verb := "critical", fmt.Sprintf("ReserveModelCall %q attempted on inactive/expired reservation %q (status=%s)", ev.CallID, r.ID, r.Status)
+			sev, cat, verb := "critical", "model_gate", fmt.Sprintf("ReserveModelCall %q attempted on inactive/expired reservation %q (status=%s)", ev.CallID, r.ID, r.Status)
+			callID, model := ev.CallID, ev.Model
 			if op == "check" {
-				sev, verb = "high", fmt.Sprintf("check event observes inactive/expired reservation %q (status=%s)", r.ID, r.Status)
+				sev, cat, verb = "high", "fence", fmt.Sprintf("check event observes inactive/expired reservation %q (status=%s)", r.ID, r.Status)
+				callID, model = "", ""
 			}
 			a.addFinding(FabricaGuardFinding{
-				Code: "call_on_inactive_reservation", Severity: sev, Category: func() string {
-					if op == "check" {
-						return "fence"
-					}
-					return "model_gate"
-				}(),
+				Code: "call_on_inactive_reservation", Severity: sev, Category: cat,
 				FabricaError:  fabrica.ErrorCode(fabrica.ErrAlreadyExpired),
-				ReservationID: r.ID, CallID: ev.CallID, Model: ev.Model, Detail: verb,
+				ReservationID: r.ID, CallID: callID, Model: model, Detail: verb,
 			})
 		}
 		switch stepOut.FindingCode {
@@ -1554,10 +1559,71 @@ func (a *fabricaGuardAuditor) crossCheckStateAndSnapshot(st *fabrica.State, snap
 	}
 }
 
+func fabricaGuardFallbackModelBudget(
+	usedTok, usedSpend, heldTok, heldSpend, maxTok, maxSpend int64,
+	heldCnt int, isActive, isClosed bool,
+	warnPct, hardPct, holdWarnRatio, holdHighRatio float64,
+) fabricaw5.ModelBudgetEval {
+	var tokPct, spendPct float64
+	if maxTok > 0 {
+		tokPct = (float64(usedTok) / float64(maxTok)) * 100.0
+	}
+	if maxSpend > 0 {
+		spendPct = (float64(usedSpend) / float64(maxSpend)) * 100.0
+	}
+	maxPct := max(tokPct, spendPct)
+	budgetKind := "ok"
+	if (maxTok > 0 && usedTok > maxTok) || (maxSpend > 0 && usedSpend > maxSpend) {
+		budgetKind = "exceeded"
+	} else if isActive {
+		if maxPct >= hardPct {
+			budgetKind = "hard"
+		} else if maxPct >= warnPct {
+			budgetKind = "warn"
+		}
+	}
+	var holdRatio float64
+	holdKind := "ok"
+	if !isClosed && heldCnt > 0 {
+		if maxTok > 0 {
+			holdRatio = max(holdRatio, float64(heldTok)/float64(maxTok))
+		}
+		if maxSpend > 0 {
+			holdRatio = max(holdRatio, float64(heldSpend)/float64(maxSpend))
+		}
+		if holdRatio >= holdHighRatio {
+			holdKind = "leak"
+		} else if holdRatio >= holdWarnRatio {
+			holdKind = "hold"
+		}
+	}
+	return fabricaw5.ModelBudgetEval{
+		TokPct:           tokPct,
+		SpendPct:         spendPct,
+		TokUtilRounded:   math.Round(tokPct*100) / 100,
+		SpendUtilRounded: math.Round(spendPct*100) / 100,
+		BudgetKind:       budgetKind,
+		MaxPct:           maxPct,
+		HoldKind:         holdKind,
+		HoldRatio:        holdRatio,
+	}
+}
+
 func (a *fabricaGuardAuditor) checkCreditBudget(scope string, spent, limit int64) {
 	ev, err := fabricaw5.TryEvaluateCreditBudget(spent, limit, a.policy.BudgetWarnPct, a.policy.BudgetHardPct)
 	if err != nil {
-		return
+		if limit <= 0 {
+			return
+		}
+		pct := (float64(spent) / float64(limit)) * 100.0
+		ev = fabricaw5.CreditBudgetEval{Status: "ok", Pct: pct}
+		if spent > limit {
+			ev.Status = "exceeded"
+		} else if pct >= a.policy.BudgetHardPct {
+			ev.Status = "hard"
+		} else if pct >= a.policy.BudgetWarnPct {
+			ev.Status = "warn"
+		}
 	}
 	switch ev.Status {
 	case "exceeded":
@@ -1602,7 +1668,9 @@ func (a *fabricaGuardAuditor) auditMountObservations(obs []FabricaMountObservati
 		}
 		resolvedPaths[i] = cleanRes
 		pVal, pEmpty, pTL, pU8 := fgStrMeta(o.Path, 1024)
-		rpVal, _, _, _ := fgStrMeta(cleanRes, 1024)
+		cpVal, _, cpTL, cpU8 := fgStrMeta(cleanDecl, 1024)
+		rpVal, _, rpTL, rpU8 := fgStrMeta(cleanRes, 1024)
+		resDiffOverflow := (cpTL || !cpU8 || rpTL || !rpU8) && cleanRes != cleanDecl
 		mVal, _, _, _ := fgStrMeta(o.MachineID, 256)
 		rVal, _, _, _ := fgStrMeta(o.ReservationID, 256)
 		kVal, _, _, _ := fgStrMeta(strings.ToLower(strings.TrimSpace(o.Kind)), 64)
@@ -1611,7 +1679,8 @@ func (a *fabricaGuardAuditor) auditMountObservations(obs []FabricaMountObservati
 		in = append(in, fabricaw5.MountObsIn{
 			MachineId: mVal, ReservationId: rVal,
 			Path: pVal, PathEmpty: pEmpty, PathTooLong: pTL, PathUtf8: pU8,
-			ResolvedPath: rpVal, Kind: kVal, Access: accVal, ActualKind: akVal,
+			CleanPath: cpVal, ResolvedPath: rpVal, ResolvedDiffersOverflow: resDiffOverflow,
+			Kind: kVal, Access: accVal, ActualKind: akVal,
 			IsSymlink: o.IsSymlink, SymlinkEmpty: strings.TrimSpace(o.SymlinkTarget) == "",
 			DeviceId: o.DeviceID, Inode: o.Inode, OrigIndex: int64(i),
 		})
@@ -2501,7 +2570,7 @@ func fabricaGuardSeverityRank(sev string) int {
 }
 
 func fabricaGuardSlug(s string) string {
-	tr := strings.TrimSpace(s)
+	tr := strings.ToLower(strings.TrimSpace(s))
 	val, _, tooLong, validUTF8 := fgStrMeta(tr, 256)
 	if !tooLong && validUTF8 {
 		res, err := fabricaw5.TrySlugify(val)
@@ -2510,7 +2579,7 @@ func fabricaGuardSlug(s string) string {
 		}
 	}
 	var b strings.Builder
-	for _, r := range strings.ToLower(tr) {
+	for _, r := range tr {
 		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' {
 			b.WriteRune(r)
 		} else if b.Len() > 0 {

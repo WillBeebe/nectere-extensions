@@ -533,11 +533,15 @@ pure fn cmp_quota_bucket(a: QuotaBucketRec, b: QuotaBucketRec) -> Int8
 end
 
 pure fn floor_nonneg_f64_to_i64(x: F64) -> Int64
-    if !(x > 0.0) then
+    if !is_finite_f64(x) || !(x > 0.0) then
         0i64
     else
-        let t: Int64 = x as Int64
-        if (t as F64) > x then t - 1i64 else t end
+        if x >= 9223372036854774784.0 then
+            9223372036854774784i64
+        else
+            let t: Int64 = x as Int64
+            if (t as F64) > x then t - 1i64 else t end
+        end
     end
 end
 
@@ -699,7 +703,7 @@ export pure fn evaluate_pacer_step(in: PacerStepIn, cur: PacerStateRec) -> Pacer
     if r2.0 then
         return pacer_err("reasons_overflow", cur)
     end
-    let r3: (Bool, Bool, Seq<PacerReasonRec, 0, 600>) = if in.error_rate >= pol.error_rate_trigger then
+    let r3: (Bool, Bool, Seq<PacerReasonRec, 0, 600>) = if is_finite_f64(in.error_rate) && in.error_rate >= pol.error_rate_trigger then
         match append_reason(r2.2, PacerReasonRec { kind: "error_rate", label: "", i64_a: 0i64, i64_b: 0i64, f64_a: in.error_rate, f64_b: pol.error_rate_trigger, flag: false })
             Ok(xs) -> (false, true, xs)
             Err(_) -> (true, false, [])
@@ -752,8 +756,7 @@ export pure fn evaluate_pacer_step(in: PacerStepIn, cur: PacerStateRec) -> Pacer
         let ndrops: Int64 = cur.consecutive_drops + 1i64
         let cd_until: Int64 = in.now_unix + pol.cooldown_seconds
         let raw_b: Int64 = pow2_shift_ms(ndrops - 1i64)
-        let max_b: Int64 = pol.cooldown_seconds * 1000i64
-        let b_ms: Int64 = if max_b > 0i64 && raw_b > max_b then max_b else raw_b end
+        let b_ms: Int64 = if pol.cooldown_seconds < 32i64 && raw_b > pol.cooldown_seconds * 1000i64 then pol.cooldown_seconds * 1000i64 else raw_b end
         (false, "pause", pol.min_concurrency, 0i64, ndrops, cd_until, b_ms, reasons_a)
     else
         if soft_decrease then
@@ -763,8 +766,7 @@ export pure fn evaluate_pacer_step(in: PacerStepIn, cur: PacerStateRec) -> Pacer
             let ndrops: Int64 = cur.consecutive_drops + 1i64
             let cd_until: Int64 = in.now_unix + pol.cooldown_seconds
             let raw_b: Int64 = pow2_shift_ms(ndrops - 1i64)
-            let max_b: Int64 = pol.cooldown_seconds * 1000i64
-            let b_ms: Int64 = if max_b > 0i64 && raw_b > max_b then max_b else raw_b end
+            let b_ms: Int64 = if pol.cooldown_seconds < 32i64 && raw_b > pol.cooldown_seconds * 1000i64 then pol.cooldown_seconds * 1000i64 else raw_b end
             (false, "decrease", next_lim, 0i64, ndrops, cd_until, b_ms, reasons_a)
         else
             let next_cs: Int64 = cur.clean_streak + 1i64
@@ -799,7 +801,7 @@ export pure fn evaluate_pacer_step(in: PacerStepIn, cur: PacerStateRec) -> Pacer
                                     Err(_) -> (true, "error", st_limit, next_cs, 0i64, cur.cooldown_until_unix, 0i64, [])
                                 end
                             else
-                                let next_lim: Int64 = min_i64_v(st_limit + pol.additive_step, pol.max_concurrency)
+                                let next_lim: Int64 = if pol.additive_step >= pol.max_concurrency - st_limit then pol.max_concurrency else st_limit + pol.additive_step end
                                 match append_reason(reasons_a, PacerReasonRec { kind: "additive_increase", label: "", i64_a: pol.additive_step, i64_b: backlog, f64_a: 0.0, f64_b: 0.0, flag: false })
                                     Ok(nrs) -> (false, "increase", next_lim, next_cs, 0i64, cur.cooldown_until_unix, 0i64, nrs)
                                     Err(_) -> (true, "error", next_lim, next_cs, 0i64, cur.cooldown_until_unix, 0i64, [])
@@ -1326,9 +1328,27 @@ export pure fn spec_pacer_aimd_bounds() -> Bool
         buckets: [],
         buckets_overflow: true
     }, s0)
+    let big_f: F64 = 1.0e308
+    let ten_f: F64 = 10.0
+    let pos_inf: F64 = big_f * ten_f
+    let nan_v: F64 = pos_inf - pos_inf
+    let r_nan: PacerStepOut = evaluate_pacer_step(PacerStepIn {
+        now_unix: 103i64,
+        ready_tasks: 10i64,
+        active_workers: 2i64,
+        queued_spawns: 2i64,
+        rate_limit_429_count: 0i64,
+        timeout_count: 0i64,
+        error_rate: nan_v,
+        p95_latency_ms: 100i64,
+        policy: pol,
+        buckets: [],
+        buckets_overflow: false
+    }, s0)
     let ok1: Bool = r_inc.ok && str_eq(r_inc.action, "increase") && r_inc.recommended_concurrency == 5i64
     let ok2: Bool = r_hard.ok && str_eq(r_hard.action, "pause") && r_hard.pause_non_critical && r_hard.recommended_concurrency == 1i64 && r_hard.recommended_dispatch_batch == 0i64
-    ok1 && ok2 && !r_ov.ok
+    let ok_nan: Bool = r_nan.ok && str_eq(r_nan.action, "increase") && r_nan.recommended_concurrency == 5i64 && r_nan.backoff_ms == 0i64
+    ok1 && ok2 && !r_ov.ok && ok_nan
 end
 
 export pure fn spec_fides_pin_and_policy_bounds() -> Bool
