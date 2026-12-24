@@ -2,8 +2,8 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://nectere.dev/schemas/legatus-audit-publisher/agent-report-v1.json",
   "title": "Catena Ecosystem Agent Report (agent-report/v1)",
-  "description": "Canonical single-document JSON report schema validated by catena-kit/legatus, including optional embedded signed nexum/event/v1 event chains and action-expiry / approval-digest pin records.",
-  "$comment": "In addition to structural JSON Schema checks, catena-kit/legatus enforces strict runtime ingestion invariants: regular files only (os.OpenRoot + O_NOFOLLOW/O_NONBLOCK), <= 10 MiB per file, max JSON nesting depth 32, valid UTF-8 with no unpaired UTF-16 surrogates, no duplicate object keys at any level (case-insensitive at top-level envelope keys), single JSON object with no trailing tokens, Ed25519 + X25519 verification of nexum/event/v1 envelopes (<= 16384 bytes each, <= 1024 per chain), sequential seq + genesis/SHA-256 prev_digest chaining, and explicit-clock action-expiry / inspected_digest == approved_digest evaluation (<= 256 items).",
+  "description": "Canonical single-document JSON report schema validated by Nectere dag-ctl export --validate (internal/htmlexport), including optional embedded signed nexum/event/v1 event chains and action-expiry / approval-digest pin records.",
+  "$comment": "In addition to structural JSON Schema checks, dag-ctl export --validate enforces strict runtime ingestion invariants: regular files only (os.OpenRoot + O_NOFOLLOW/O_NONBLOCK), <= 10 MiB per file, max JSON nesting depth 32, valid UTF-8 with no unpaired UTF-16 surrogates, no duplicate object keys at any level (case-insensitive at top-level envelope keys), single JSON object with no trailing tokens, Ed25519 + X25519 verification of nexum/event/v1 envelopes (<= 16384 bytes each, <= 1024 per chain), sequential seq + genesis/SHA-256 prev_digest chaining, and explicit-clock action-expiry / inspected_digest == approved_digest evaluation (<= 256 items).",
   "type": "object",
   "required": [
     "schema",

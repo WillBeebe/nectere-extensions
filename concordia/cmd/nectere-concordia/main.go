@@ -6,14 +6,14 @@ package main
 import (
 	"os"
 
-	"github.com/WillBeebe/nectere-extensions/helpers"
-	"github.com/WillBeebe/nectere/exthelper"
+	verifier "github.com/WillBeebe/nectere-extensions/concordia"
+	"github.com/WillBeebe/nectere/v2/exthelper"
 )
 
 func main() {
 	os.Exit(exthelper.RunCLI(
 		"nectere-concordia",
-		helpers.NewConcordiaVerifierEngine(),
+		verifier.NewConcordiaVerifierEngine(),
 		os.Args[1:],
 		os.Stdin,
 		os.Stdout,

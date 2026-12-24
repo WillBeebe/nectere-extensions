@@ -17,8 +17,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/WillBeebe/nectere/exthelper"
-	"github.com/WillBeebe/nectere/fides"
+	"github.com/WillBeebe/nectere/v2/exthelper"
+	"github.com/WillBeebe/nectere/v2/fides"
 	"github.com/WillBeebe/nexum/v3/nex"
 )
 

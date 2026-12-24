@@ -14,7 +14,7 @@ import (
 	"syscall"
 	"unicode/utf8"
 
-	"github.com/WillBeebe/catena-kit/speculum"
+	"github.com/WillBeebe/speculum"
 )
 
 const (
@@ -279,6 +279,35 @@ func readChunk(r io.Reader, buf []byte) (int, error) {
 		return n, nil
 	}
 	return n, err
+}
+
+// peekStrictAction validates raw JSON structure (UTF-8, lowercase unique keys,
+// max nesting, no trailing tokens) and extracts a top-level string "action" if present.
+func peekStrictAction(data []byte) (string, error) {
+	if !utf8.Valid(data) {
+		return "", errors.New("invalid UTF-8")
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	tok, err := dec.Token()
+	if err != nil {
+		return "", err
+	}
+	if err := validateJSONValue(dec, tok, 0, true); err != nil {
+		return "", err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return "", errors.New("unexpected trailing JSON")
+	}
+	var probe struct {
+		Action any `json:"action"`
+	}
+	if err := json.Unmarshal(data, &probe); err != nil {
+		return "", err
+	}
+	if s, ok := probe.Action.(string); ok {
+		return strings.ToLower(strings.TrimSpace(s)), nil
+	}
+	return "", nil
 }
 
 // decodeStrictJSON rejects invalid UTF-8, duplicate or non-lowercase object keys,

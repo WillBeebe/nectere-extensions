@@ -70,7 +70,7 @@
       });
     }
 
-    // Filterable catalog of all 16 signed packages
+    // Filterable catalog of all 14 signed packages
     var cards = Array.prototype.slice.call(document.querySelectorAll("[data-pkg-name]"));
     var capBtns = Array.prototype.slice.call(document.querySelectorAll("[data-filter-cap]"));
     var waveBtns = Array.prototype.slice.call(document.querySelectorAll("[data-filter-wave]"));
@@ -147,7 +147,7 @@
     var HERO_MAP = [
       "zero-token-gate-witness",
       "speculum-repro-witness",
-      "conspectus-checkpoint-witness"
+      "portus-transfer-witness"
     ];
     function highlightSlot(idx) {
       var target = HERO_MAP[idx] || "";

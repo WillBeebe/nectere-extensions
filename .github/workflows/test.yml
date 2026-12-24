@@ -1,0 +1,72 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions: {}
+
+env:
+  GOWORK: "off"
+
+jobs:
+  go:
+    name: Go (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Check formatting
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted Go files:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Check zero Python in repo tooling
+        run: |
+          if find . -path ./.git -prune -o -name '*.py' -print | grep -q .; then
+            echo "Found forbidden Python files"
+            exit 1
+          fi
+          if grep -i 'python' build.sh; then
+            echo "build.sh must not invoke Python"
+            exit 1
+          fi
+
+      - name: Vet, test, and build root module
+        run: |
+          go vet -mod=readonly ./...
+          go test -mod=readonly -race -count=1 ./...
+          go build -mod=readonly ./cmd/...
+
+      - name: Verify root go.mod and package graph exclude concordia and legacy modules
+        run: |
+          if grep -E 'github\.com/WillBeebe/(concordia|catena-kit/|nectere v)' go.mod; then
+            echo "Root go.mod unexpectedly requires forbidden module"
+            exit 1
+          fi
+          if go list -test -deps ./... | grep -E '^github\.com/WillBeebe/(concordia(/|$)|catena-kit/|nectere(/([^v]|v[^2]|v2[^/])|$))'; then
+            echo "Root package graph unexpectedly imports forbidden package"
+            exit 1
+          fi
+
+      - name: Vet, test, and build isolated concordia sub-module
+        run: |
+          go -C concordia vet -mod=readonly ./...
+          go -C concordia test -mod=readonly -race -count=1 ./...
+          go -C concordia build -mod=readonly ./...

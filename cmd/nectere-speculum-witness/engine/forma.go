@@ -8,11 +8,11 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/WillBeebe/catena-kit/speculum"
+	"github.com/WillBeebe/speculum"
 )
 
 const (
-	// FormaRecipeSchema matches github.com/WillBeebe/catena-kit/speculum/forma's recipe schema.
+	// FormaRecipeSchema matches github.com/WillBeebe/speculum/forma's recipe schema.
 	FormaRecipeSchema = "forma.recipe/v1"
 	// MaxFormaRecipeBytes caps canonical forma.recipe/v1 JSON inputs.
 	MaxFormaRecipeBytes = 64 << 10
@@ -20,7 +20,7 @@ const (
 
 var canonicalFormaBuildFlags = []string{"-trimpath", "-buildvcs=false", "-ldflags=-buildid="}
 
-// FormaRecipe mirrors catena-kit/speculum/forma.Recipe without importing
+// FormaRecipe mirrors speculum/forma.Recipe without importing
 // speculum/forma (which imports os/exec to invoke the local go compiler).
 // A recipe is verified purely as a canonical equality check and SHA-256 pin.
 type FormaRecipe struct {

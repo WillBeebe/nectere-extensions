@@ -17,10 +17,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/WillBeebe/catena-kit/portus"
-	"github.com/WillBeebe/catena-kit/portus/grant"
-	"github.com/WillBeebe/nectere/exthelper"
+	grant "github.com/WillBeebe/nectere-extensions/internal/portusgrant"
+	"github.com/WillBeebe/nectere/v2/exthelper"
 	"github.com/WillBeebe/nexum/v3/nex"
+	"github.com/WillBeebe/nexum/v3/portus"
 )
 
 type portusTestFixture struct {
@@ -469,7 +469,7 @@ func TestPortusWitness_ReadOnlyDestinationSecurityAndCrashRecovery(t *testing.T)
 	t.Run("interruption_before_link_and_resume_recovery", func(t *testing.T) {
 		dir := t.TempDir()
 		dest := filepath.Join(dir, "resumed.bin")
-		partPath := filepath.Join(dir, portus.PartialFilename(filepath.Base(dest), fx.approval))
+		partPath := filepath.Join(dir, grant.PartialFilename(filepath.Base(dest), fx.approval))
 
 		interruptedRes, err := portus.Transfer(context.Background(), bytes.NewReader(data), dest, fx.approval, portus.Options{MaxBytes: 128})
 		check(t, errors.Is(err, portus.ErrInterrupted) && interruptedRes.SHA256 == "", "pre-link interrupt: res=%+v err=%v", interruptedRes, err)
@@ -502,7 +502,7 @@ func TestPortusWitness_ReadOnlyDestinationSecurityAndCrashRecovery(t *testing.T)
 	t.Run("interruption_after_link_nlink2_and_already_published_recovery", func(t *testing.T) {
 		dir := t.TempDir()
 		dest := filepath.Join(dir, "recovered.bin")
-		partPath := filepath.Join(dir, portus.PartialFilename(filepath.Base(dest), fx.approval))
+		partPath := filepath.Join(dir, grant.PartialFilename(filepath.Base(dest), fx.approval))
 
 		check(t, os.WriteFile(partPath, data, 0o600) == nil, "write part")
 		check(t, os.Link(partPath, dest) == nil, "link part->dest")
@@ -599,7 +599,7 @@ func TestPortusWitness_ReadOnlyDestinationSecurityAndCrashRecovery(t *testing.T)
 		t.Run("unexpected_nlink3", func(t *testing.T) {
 			dir := t.TempDir()
 			dest := filepath.Join(dir, "out.bin")
-			part := filepath.Join(dir, portus.PartialFilename("out.bin", fx.approval))
+			part := filepath.Join(dir, grant.PartialFilename("out.bin", fx.approval))
 			extra := filepath.Join(dir, "extra.bin")
 			check(t, os.WriteFile(part, data, 0o600) == nil && os.Link(part, dest) == nil && os.Link(part, extra) == nil, "setup nlink3")
 			_, err := auditDest(eng, dest, dir, fx.receipt)

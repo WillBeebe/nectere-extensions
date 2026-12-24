@@ -15,7 +15,7 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/WillBeebe/nectere/exthelper"
+	"github.com/WillBeebe/nectere/v2/exthelper"
 )
 
 type memoriaVerifiedSnapshot struct {

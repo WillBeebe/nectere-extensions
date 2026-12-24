@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/WillBeebe/nectere/exthelper"
+	"github.com/WillBeebe/nectere/v2/exthelper"
 )
 
 // MemoriaCheckSpec mirrors Nectere's managed executable witness check wire schema.

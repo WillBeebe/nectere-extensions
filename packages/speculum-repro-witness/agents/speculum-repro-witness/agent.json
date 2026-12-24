@@ -1,6 +1,6 @@
 {
   "name": "speculum-repro-witness",
-  "description": "Zero-LLM-token, zero-os/exec deterministic Style #3 executable Speculum/Testis/Tessera build reproduction witness verifying dual independent Ed25519 attestations and workspace-confined local artifacts against pinned tessera pair fingerprints, source revisions, and forma recipe digests, and signing Ed25519 Nexum WitnessReviews over NC-2 member-scoped execauth tokens (RoleVerifier).",
+  "description": "Zero-LLM-token, zero-os/exec deterministic Style #3 executable Speculum/Witness/Tessera build reproduction and Conspectus workspace checkpoint witness verifying dual independent Ed25519 attestations, workspace-confined local artifacts against pinned tessera pair fingerprints/source revisions/forma recipe digests, and domain-separated Ed25519 conspectus/checkpoint/v1 pre/post histories against owned_paths and read_paths, signing Ed25519 Nexum WitnessReviews over NC-2 member-scoped execauth tokens (RoleVerifier).",
   "main_agent": false,
   "subagent": true,
   "hidden": true,

@@ -1,4 +1,4 @@
-package helpers
+package verifier
 
 import (
 	"bytes"
@@ -16,7 +16,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/WillBeebe/concordia"
-	"github.com/WillBeebe/nectere/exthelper"
+	"github.com/WillBeebe/nectere/v2/exthelper"
 )
 
 const (

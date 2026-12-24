@@ -15,7 +15,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/WillBeebe/nectere/exthelper"
+	speculumengine "github.com/WillBeebe/nectere-extensions/cmd/nectere-speculum-witness/engine"
+	"github.com/WillBeebe/nectere/v2/exthelper"
 )
 
 const (
@@ -24,25 +25,7 @@ const (
 )
 
 // GateCheckSpec describes one deterministic pass/fail verification check.
-type GateCheckSpec struct {
-	Name           string   `json:"name"`
-	Kind           string   `json:"kind"`
-	Required       *bool    `json:"required,omitempty"`
-	Argv           []string `json:"argv,omitempty"`
-	WorkDir        string   `json:"work_dir,omitempty"`
-	TimeoutSeconds int      `json:"timeout_seconds,omitempty"`
-	ExpectedExit   int      `json:"expected_exit,omitempty"`
-	Path           string   `json:"path,omitempty"`
-	Slot           string   `json:"slot,omitempty"`
-	MinBytes       int      `json:"min_bytes,omitempty"`
-	MaxBytes       int      `json:"max_bytes,omitempty"`
-	MaxLines       int      `json:"max_lines,omitempty"`
-	ExpectedSHA256 string   `json:"expected_sha256,omitempty"`
-	MustContain    []string `json:"must_contain,omitempty"`
-	MustNotContain []string `json:"must_not_contain,omitempty"`
-	RequiredKeys   []string `json:"required_keys,omitempty"`
-	InlineContent  string   `json:"inline_content,omitempty"`
-}
+type GateCheckSpec = speculumengine.ArtifactCheckSpec
 
 // GateWitnessPayload configures a single deterministic witness verification turn.
 type GateWitnessPayload struct {
@@ -57,30 +40,10 @@ type GateWitnessPayload struct {
 }
 
 // GateCheckResult captures the deterministic pass/fail evidence for one check.
-type GateCheckResult struct {
-	Name       string `json:"name"`
-	Kind       string `json:"kind"`
-	Required   bool   `json:"required"`
-	Passed     bool   `json:"passed"`
-	ExitCode   int    `json:"exit_code,omitempty"`
-	DurationMs int64  `json:"duration_ms"`
-	Detail     string `json:"detail,omitempty"`
-	Output     string `json:"output,omitempty"`
-}
+type GateCheckResult = speculumengine.ArtifactCheckResult
 
 // GateWitnessResult is the structured output of one gate-witness turn.
-type GateWitnessResult struct {
-	SwarmID         string            `json:"swarm_id,omitempty"`
-	TaskName        string            `json:"task_name,omitempty"`
-	Passed          bool              `json:"passed"`
-	Dissent         bool              `json:"dissent"`
-	ChecksTotal     int               `json:"checks_total"`
-	ChecksPassed    int               `json:"checks_passed"`
-	ChecksFailed    int               `json:"checks_failed"`
-	ReviewSubmitted bool              `json:"review_submitted"`
-	Assessment      string            `json:"assessment"`
-	Results         []GateCheckResult `json:"results"`
-}
+type GateWitnessResult = speculumengine.ArtifactWitnessResult
 
 // GateWitnessEngine implements the extension "zero-token-gate-witness".
 type GateWitnessEngine struct {

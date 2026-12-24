@@ -16,7 +16,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/WillBeebe/nectere/exthelper"
+	"github.com/WillBeebe/nectere/v2/exthelper"
 )
 
 // Exact reference digests produced by catena/memoria/{memory.cjs,handoff/reader.cjs}.

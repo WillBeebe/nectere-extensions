@@ -16,7 +16,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/WillBeebe/nectere/exthelper"
+	"github.com/WillBeebe/nectere/v2/exthelper"
 )
 
 type conspectusFixture struct {
@@ -973,11 +973,12 @@ func TestConspectusCLI_FlagsOneshotAndNDJSON(t *testing.T) {
 	check(t, json.Unmarshal(out.Bytes(), &okEnv) == nil && okEnv.OK && okEnv.ZeroLLMTokens && okEnv.Agent == "conspectus-checkpoint-witness", "oneshot env: %+v", okEnv)
 	check(t, okEnv.Data.Passed && okEnv.Data.HistoryHead == fx.post.HistoryHead && len(okEnv.Data.Diffs) == 3, "oneshot data: %+v", okEnv.Data)
 
-	// Compile and run the real cmd/nectere-conspectus-witness binary over NDJSON stdio.
-	binPath := filepath.Join(t.TempDir(), "nectere-conspectus-witness")
-	buildCmd := exec.Command("go", "build", "-o", binPath, "../cmd/nectere-conspectus-witness")
+	// Compile and run the consolidated cmd/nectere-speculum-witness binary handling
+	// Conspectus checkpoint verification (verify_checkpoint / inspect_checkpoint) over NDJSON stdio.
+	binPath := filepath.Join(t.TempDir(), "nectere-speculum-witness")
+	buildCmd := exec.Command("go", "build", "-o", binPath, "../cmd/nectere-speculum-witness")
 	if bOut, err := buildCmd.CombinedOutput(); err != nil {
-		t.Fatalf("build cmd/nectere-conspectus-witness: %v\n%s", err, bOut)
+		t.Fatalf("build cmd/nectere-speculum-witness: %v\n%s", err, bOut)
 	}
 
 	var stream bytes.Buffer
@@ -987,8 +988,12 @@ func TestConspectusCLI_FlagsOneshotAndNDJSON(t *testing.T) {
 		{ID: "p1", Type: "ping"},
 		{ID: "u1", Type: "unknown"},
 		{ID: "a1", Type: "turn", Payload: json.RawMessage(`{"checks":[{"kind":"artifact_check","inline_content":"ok","must_contain":["ok"]}],"submit_review":false}`)},
+		{ID: "i1", Type: "turn", Payload: mustJSON(t, ConspectusWitnessPayload{
+			Action: "inspect_checkpoint", ObserverPubKey: fx.pubHex, ExpectedHistoryHead: fx.post.HistoryHead,
+			ExpectedLeaseGeneration: 1, ExpectedGrantDigest: fx.grantDigest, Grant: &fx.grant, Bundle: json.RawMessage(fx.bundleBytes),
+		})},
 		{ID: "v1", Type: "turn", Payload: mustJSON(t, ConspectusWitnessPayload{
-			Action: "verify", ObserverPubKey: fx.pubHex, ExpectedHistoryHead: fx.post.HistoryHead,
+			Action: "verify_checkpoint", ObserverPubKey: fx.pubHex, ExpectedHistoryHead: fx.post.HistoryHead,
 			ExpectedLeaseGeneration: 1, ExpectedGrantDigest: fx.grantDigest, Grant: &fx.grant, Bundle: json.RawMessage(fx.bundleBytes),
 		})},
 		{ID: "s1", Type: "shutdown"},
@@ -998,7 +1003,7 @@ func TestConspectusCLI_FlagsOneshotAndNDJSON(t *testing.T) {
 	runCmd := exec.Command(binPath)
 	runCmd.Stdin = &stream
 	stdout, err := runCmd.Output()
-	check(t, err == nil, "run nectere-conspectus-witness NDJSON: %v", err)
+	check(t, err == nil, "run nectere-speculum-witness checkpoint NDJSON: %v", err)
 
 	scan := bufio.NewScanner(bytes.NewReader(stdout))
 	wantFrames := []struct {
@@ -1009,6 +1014,7 @@ func TestConspectusCLI_FlagsOneshotAndNDJSON(t *testing.T) {
 		{"p1", "pong", true},
 		{"u1", "error", false},
 		{"a1", "turn_result", true},
+		{"i1", "turn_result", true},
 		{"v1", "turn_result", true},
 		{"s1", "shutdown_ack", true},
 	}
@@ -1016,10 +1022,24 @@ func TestConspectusCLI_FlagsOneshotAndNDJSON(t *testing.T) {
 		check(t, scan.Scan(), "missing stdout frame %d", i)
 		var got exthelper.OutgoingMessage
 		check(t, json.Unmarshal(scan.Bytes(), &got) == nil, "parse frame %d", i)
-		check(t, got.ID == w.id && got.Type == w.typ && got.OK == w.ok && got.ZeroLLMTokens && got.Agent == "conspectus-checkpoint-witness", "frame %d: got=%+v want=%+v", i, got, w)
+		check(t, got.ID == w.id && got.Type == w.typ && got.OK == w.ok && got.ZeroLLMTokens && got.Agent == "speculum-repro-witness", "frame %d: got=%+v want=%+v", i, got, w)
 		if w.typ == "pong" {
 			check(t, got.ProtocolVersion == exthelper.ProtocolVersion, "pong protocol version = %d", got.ProtocolVersion)
 		}
 	}
 	check(t, !scan.Scan() && scan.Err() == nil, "unexpected trailing NDJSON output")
+
+	// Also verify SpeculumWitnessEngine directly handles verify_checkpoint + inspect_checkpoint fail-closed guards.
+	specEng := NewSpeculumWitnessEngine()
+	check(t, slices.Contains(specEng.Capabilities(), "verify_checkpoint") && slices.Contains(specEng.Capabilities(), "inspect_checkpoint"), "speculum caps = %v", specEng.Capabilities())
+	submitTrue := true
+	_, err = specEng.HandleTurn(context.Background(), &mockSidecarClient{}, exthelper.ExecAuthEnvelope{}, exthelper.TurnRequest{
+		TaskName: fx.grant.TaskName,
+		Payload: mustJSON(t, ConspectusWitnessPayload{
+			Action: "inspect_checkpoint", SubmitReview: &submitTrue,
+			ObserverPubKey: fx.pubHex, ExpectedHistoryHead: fx.post.HistoryHead,
+			ExpectedLeaseGeneration: 1, ExpectedGrantDigest: fx.grantDigest, Grant: &fx.grant, Bundle: json.RawMessage(fx.bundleBytes),
+		}),
+	})
+	check(t, err != nil, "inspect_checkpoint with submit_review=true must fail closed")
 }

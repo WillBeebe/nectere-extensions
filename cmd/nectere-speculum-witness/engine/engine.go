@@ -1,5 +1,5 @@
-// Package engine implements the zero-LLM-token, zero-os/exec Speculum/Testis/Tessera
-// build reproduction witness engine for Nectere.
+// Package engine implements the zero-LLM-token, zero-os/exec Speculum/Witness/Tessera
+// build reproduction and Conspectus workspace checkpoint witness engine for Nectere.
 package engine
 
 import (
@@ -15,11 +15,11 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/WillBeebe/catena-kit/speculum"
-	"github.com/WillBeebe/catena-kit/speculum/tessera"
-	"github.com/WillBeebe/catena-kit/speculum/testis"
-	"github.com/WillBeebe/nectere/exthelper"
+	"github.com/WillBeebe/nectere/v2/exthelper"
 	"github.com/WillBeebe/nexum/v3/nex"
+	"github.com/WillBeebe/speculum"
+	"github.com/WillBeebe/speculum/tessera"
+	"github.com/WillBeebe/speculum/witness"
 )
 
 const (
@@ -184,7 +184,7 @@ func NewSpeculumWitnessEngineWithClock(clock func() time.Time) *SpeculumWitnessE
 func (e *SpeculumWitnessEngine) Name() string { return AgentName }
 
 func (e *SpeculumWitnessEngine) Capabilities() []string {
-	return []string{"validate_policy", "verify_reproduction", "artifact_check", "nex_witness_review"}
+	return []string{"validate_policy", "verify_reproduction", "verify_checkpoint", "inspect_checkpoint", "artifact_check", "nex_witness_review"}
 }
 
 func (e *SpeculumWitnessEngine) currentTime(nowUTC string) (time.Time, error) {
@@ -212,6 +212,24 @@ func (e *SpeculumWitnessEngine) HandleTurn(ctx context.Context, client exthelper
 	if len(rawPayload) == 0 {
 		return exthelper.TurnResponse{Action: "fail_closed", Summary: "speculum-witness payload is required"}, errors.New("speculum-witness: payload is required (fail closed)")
 	}
+	peekedAction, err := peekStrictAction(rawPayload)
+	if err != nil {
+		return exthelper.TurnResponse{Action: "error", Summary: "invalid speculum-witness payload"}, fmt.Errorf("speculum-witness: parse payload: %w", err)
+	}
+	if peekedAction == "verify_checkpoint" || peekedAction == "inspect_checkpoint" {
+		var cpPayload ConspectusWitnessPayload
+		if err := decodeStrictJSON(rawPayload, &cpPayload, true); err != nil {
+			return exthelper.TurnResponse{Action: "error", Summary: "invalid speculum-witness checkpoint payload"}, fmt.Errorf("speculum-witness: parse checkpoint payload: %w", err)
+		}
+		if len(cpPayload.Checks) > 0 {
+			return exthelper.TurnResponse{Action: "fail_closed", Summary: "cannot combine action and checks"}, errors.New("speculum-witness: cannot combine action and checks in one turn")
+		}
+		swarmID := firstNonEmpty(cpPayload.SwarmID, req.SwarmID, auth.SwarmID)
+		taskName := firstNonEmpty(cpPayload.TaskName, req.TaskName)
+		reportHash := strings.TrimSpace(cpPayload.ExpectedReportHash)
+		return handleCheckpointTurn(ctx, client, auth, req, swarmID, taskName, reportHash, peekedAction, cpPayload, AgentName)
+	}
+
 	var payload SpeculumWitnessPayload
 	if err := decodeStrictJSON(rawPayload, &payload, true); err != nil {
 		return exthelper.TurnResponse{Action: "error", Summary: "invalid speculum-witness payload"}, fmt.Errorf("speculum-witness: parse payload: %w", err)
@@ -320,7 +338,7 @@ type verifiedPolicy struct {
 	pairSHA256      string
 	sourceRevision  string
 	recipeDigest    string
-	job             *testis.Job
+	job             *witness.Job
 	challengeIssued *time.Time
 }
 
@@ -349,7 +367,7 @@ func (e *SpeculumWitnessEngine) validatePolicyInputs(workRoot string, now time.T
 				Detail: "testis challenge requires source_revision to be a lowercase 64-hex SHA-256 digest",
 			})
 		} else {
-			job, err := testis.Open(testis.Pair(vp.pair), testis.Inputs{Source: vp.sourceRevision, Recipe: vp.recipeDigest}, *payload.Request, now)
+			job, err := witness.Open(witness.Pair(vp.pair), witness.Inputs{Source: vp.sourceRevision, Recipe: vp.recipeDigest}, *payload.Request, now)
 			if err != nil {
 				issues = append(issues, SpeculumIssue{
 					Code:   classifyChallengeError(err),
@@ -682,7 +700,7 @@ func verifySingleRoleAttestation(role string, env *speculum.AttestationEnvelope,
 			code := ReasonChallengeInvalid
 			if when, perr := time.Parse(time.RFC3339Nano, att.CreatedAtUTC); perr != nil || when.After(now) {
 				code = ReasonChallengeExpired
-			} else if vp.challengeIssued != nil && (when.Before(*vp.challengeIssued) || !now.Before(vp.challengeIssued.Add(testis.Lifetime))) {
+			} else if vp.challengeIssued != nil && (when.Before(*vp.challengeIssued) || !now.Before(vp.challengeIssued.Add(witness.Lifetime))) {
 				code = ReasonChallengeExpired
 			}
 			issues = append(issues, SpeculumIssue{

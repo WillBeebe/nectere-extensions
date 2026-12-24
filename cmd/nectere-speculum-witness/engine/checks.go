@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/WillBeebe/nectere/exthelper"
+	"github.com/WillBeebe/nectere/v2/exthelper"
 )
 
 // ArtifactCheckSpec mirrors helpers.GateCheckSpec for managed executable witness turns.

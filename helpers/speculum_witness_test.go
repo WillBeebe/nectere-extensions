@@ -18,11 +18,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/WillBeebe/catena-kit/speculum"
-	"github.com/WillBeebe/catena-kit/speculum/tessera"
-	"github.com/WillBeebe/catena-kit/speculum/testis"
-	"github.com/WillBeebe/nectere/exthelper"
+	"github.com/WillBeebe/nectere/v2/exthelper"
 	"github.com/WillBeebe/nexum/v3/nex"
+	"github.com/WillBeebe/speculum"
+	"github.com/WillBeebe/speculum/tessera"
+	"github.com/WillBeebe/speculum/witness"
 )
 
 type speculumFixture struct {
@@ -42,7 +42,7 @@ type speculumFixture struct {
 	recipeWire      []byte
 	recipeDigest    string
 	request         nex.SignedPacket
-	job             *testis.Job
+	job             *witness.Job
 	ownerFile       string
 	witnessFile     string
 	ownerAtt        speculum.AttestationEnvelope
@@ -83,9 +83,9 @@ func makeSpeculumFixture(t *testing.T) speculumFixture {
 	recipeWire, recipeDigest, err := recipe.Marshal()
 	check(t, err == nil, "recipe.Marshal: %v", err)
 
-	inputs := testis.Inputs{Source: sourceSHA, Recipe: recipeDigest}
-	reqPkt := must[nex.SignedPacket](t)(testis.Issue(testis.Pair(pair), inputs, ownerID, now))
-	job := must[*testis.Job](t)(testis.Open(testis.Pair(pair), inputs, reqPkt, now))
+	inputs := witness.Inputs{Source: sourceSHA, Recipe: recipeDigest}
+	reqPkt := must[nex.SignedPacket](t)(witness.Issue(witness.Pair(pair), inputs, ownerID, now))
+	job := must[*witness.Job](t)(witness.Open(witness.Pair(pair), inputs, reqPkt, now))
 
 	wsDir := t.TempDir()
 	ownerPath := filepath.Join(wsDir, "owner.bin")
@@ -100,9 +100,9 @@ func makeSpeculumFixture(t *testing.T) speculumFixture {
 	check(t, os.WriteFile(witnessPath, baseContent, 0o600) == nil, "write witness.bin")
 	check(t, os.WriteFile(divergentPath, divContent, 0o600) == nil, "write witness-divergent.bin")
 
-	ownerAtt := must[speculum.AttestationEnvelope](t)(job.Respond(testis.Owner, ownerID, ownerPath, now.Add(time.Minute)))
-	witnessAtt := must[speculum.AttestationEnvelope](t)(job.Respond(testis.Witness, witnessID, witnessPath, now.Add(2*time.Minute)))
-	divergentAtt := must[speculum.AttestationEnvelope](t)(job.Respond(testis.Witness, witnessID, divergentPath, now.Add(2*time.Minute)))
+	ownerAtt := must[speculum.AttestationEnvelope](t)(job.Respond(witness.Owner, ownerID, ownerPath, now.Add(time.Minute)))
+	witnessAtt := must[speculum.AttestationEnvelope](t)(job.Respond(witness.Witness, witnessID, witnessPath, now.Add(2*time.Minute)))
+	divergentAtt := must[speculum.AttestationEnvelope](t)(job.Respond(witness.Witness, witnessID, divergentPath, now.Add(2*time.Minute)))
 
 	evJSON := must[[]byte](t)(json.Marshal(SpeculumReproductionEvidence{Owner: &ownerAtt, Witness: &witnessAtt}))
 	unavailJSON := must[[]byte](t)(json.Marshal(SpeculumReproductionEvidence{Owner: &ownerAtt}))
@@ -139,19 +139,22 @@ func makeSpeculumFixture(t *testing.T) speculumFixture {
 }
 
 func TestSpeculumWitness_NoOSExecImport(t *testing.T) {
-	// 1. Verify via `go list -deps` that cmd/nectere-speculum-witness has ZERO os/exec
-	//    and ZERO speculum/forma imports anywhere in its transitive dependency graph,
-	//    and DOES import speculum, tessera, and testis.
+	// 1. Verify via `go list -deps` that cmd/nectere-speculum-witness has ZERO os/exec,
+	//    ZERO speculum/forma, and ZERO legacy catena-kit imports anywhere in its
+	//    transitive dependency graph, and DOES import speculum, tessera, and witness.
 	cmd := exec.Command("go", "list", "-deps", "../cmd/nectere-speculum-witness")
 	out, err := cmd.CombinedOutput()
 	check(t, err == nil, "go list -deps failed: %v\n%s", err, out)
 
 	deps := strings.Fields(string(out))
 	check(t, !slices.Contains(deps, "os/exec"), "cmd/nectere-speculum-witness must NOT import os/exec (found in go list -deps)")
-	check(t, !slices.Contains(deps, "github.com/WillBeebe/catena-kit/speculum/forma"), "cmd/nectere-speculum-witness must NOT import speculum/forma (which pulls in os/exec)")
-	check(t, slices.Contains(deps, "github.com/WillBeebe/catena-kit/speculum"), "missing github.com/WillBeebe/catena-kit/speculum dep")
-	check(t, slices.Contains(deps, "github.com/WillBeebe/catena-kit/speculum/tessera"), "missing github.com/WillBeebe/catena-kit/speculum/tessera dep")
-	check(t, slices.Contains(deps, "github.com/WillBeebe/catena-kit/speculum/testis"), "missing github.com/WillBeebe/catena-kit/speculum/testis dep")
+	check(t, !slices.Contains(deps, "github.com/WillBeebe/speculum/forma"), "cmd/nectere-speculum-witness must NOT import speculum/forma (which pulls in os/exec)")
+	for _, dep := range deps {
+		check(t, !strings.HasPrefix(dep, "github.com/WillBeebe/catena-kit/"), "cmd/nectere-speculum-witness must NOT import legacy catena-kit package %q", dep)
+	}
+	check(t, slices.Contains(deps, "github.com/WillBeebe/speculum"), "missing github.com/WillBeebe/speculum dep")
+	check(t, slices.Contains(deps, "github.com/WillBeebe/speculum/tessera"), "missing github.com/WillBeebe/speculum/tessera dep")
+	check(t, slices.Contains(deps, "github.com/WillBeebe/speculum/witness"), "missing github.com/WillBeebe/speculum/witness dep")
 
 	// 2. AST-verify every production source file for speculum-repro-witness never imports os/exec or forma.
 	fset := token.NewFileSet()
@@ -162,10 +165,12 @@ func TestSpeculumWitness_NoOSExecImport(t *testing.T) {
 		for _, imp := range f.Imports {
 			p := strings.Trim(imp.Path.Value, `"`)
 			check(t, p != "os/exec", "%s imports forbidden os/exec", path)
-			check(t, p != "github.com/WillBeebe/catena-kit/speculum/forma", "%s imports forbidden speculum/forma", path)
+			check(t, p != "github.com/WillBeebe/speculum/forma", "%s imports forbidden speculum/forma", path)
+			check(t, !strings.HasPrefix(p, "github.com/WillBeebe/catena-kit/"), "%s imports legacy catena-kit %q", path, p)
 		}
 	}
 	checkFile("speculum_witness.go")
+	checkFile("conspectus_witness.go")
 	err = filepath.WalkDir("../cmd/nectere-speculum-witness", func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -277,8 +282,8 @@ func TestSpeculumWitness_ReproducedAndSignedMismatch(t *testing.T) {
 		bigB[70000] = 'B'
 		pA, pB := filepath.Join(fx.wsDir, "big-a.bin"), filepath.Join(fx.wsDir, "big-b.bin")
 		check(t, os.WriteFile(pA, bigA, 0o600) == nil && os.WriteFile(pB, bigB, 0o600) == nil, "write big files")
-		attA := must[speculum.AttestationEnvelope](t)(fx.job.Respond(testis.Owner, fx.ownerID, pA, fx.now.Add(time.Minute)))
-		attB := must[speculum.AttestationEnvelope](t)(fx.job.Respond(testis.Witness, fx.witnessID, pB, fx.now.Add(time.Minute)))
+		attA := must[speculum.AttestationEnvelope](t)(fx.job.Respond(witness.Owner, fx.ownerID, pA, fx.now.Add(time.Minute)))
+		attB := must[speculum.AttestationEnvelope](t)(fx.job.Respond(witness.Witness, fx.witnessID, pB, fx.now.Add(time.Minute)))
 		resp, err := eng.HandleTurn(context.Background(), nil, auth, exthelper.TurnRequest{
 			Payload: mustJSON(t, SpeculumWitnessPayload{
 				Action: "verify", PairWire: string(fx.pairWire), PairSHA256: fx.pairPin,
@@ -293,8 +298,8 @@ func TestSpeculumWitness_ReproducedAndSignedMismatch(t *testing.T) {
 		// Length-only diff (prefix identical): diff at offset 6.
 		sA, sB := filepath.Join(fx.wsDir, "short-a.bin"), filepath.Join(fx.wsDir, "short-b.bin")
 		check(t, os.WriteFile(sA, []byte("prefix"), 0o600) == nil && os.WriteFile(sB, []byte("prefix-extra"), 0o600) == nil, "write prefix files")
-		saA := must[speculum.AttestationEnvelope](t)(fx.job.Respond(testis.Owner, fx.ownerID, sA, fx.now.Add(time.Minute)))
-		saB := must[speculum.AttestationEnvelope](t)(fx.job.Respond(testis.Witness, fx.witnessID, sB, fx.now.Add(time.Minute)))
+		saA := must[speculum.AttestationEnvelope](t)(fx.job.Respond(witness.Owner, fx.ownerID, sA, fx.now.Add(time.Minute)))
+		saB := must[speculum.AttestationEnvelope](t)(fx.job.Respond(witness.Witness, fx.witnessID, sB, fx.now.Add(time.Minute)))
 		resp2, err2 := eng.HandleTurn(context.Background(), nil, auth, exthelper.TurnRequest{
 			Payload: mustJSON(t, SpeculumWitnessPayload{
 				Action: "verify", PairWire: string(fx.pairWire), PairSHA256: fx.pairPin,
@@ -476,12 +481,12 @@ func TestSpeculumWitness_FailClosedNegativeFixtures(t *testing.T) {
 	t.Run("challenge_expiry_and_replay", func(t *testing.T) {
 		// Exact 24h boundary (now == issued + 24h).
 		p1 := base()
-		p1.NowUTC = fx.now.Add(testis.Lifetime).Format(time.RFC3339Nano)
+		p1.NowUTC = fx.now.Add(witness.Lifetime).Format(time.RFC3339Nano)
 		assertDissent(t, p1, string(speculum.VerdictUnverifiable), SpeculumReasonChallengeExpired)
 
 		// >24h expired (issued + 24h + 1s).
 		p2 := base()
-		p2.NowUTC = fx.now.Add(testis.Lifetime + time.Second).Format(time.RFC3339Nano)
+		p2.NowUTC = fx.now.Add(witness.Lifetime + time.Second).Format(time.RFC3339Nano)
 		assertDissent(t, p2, string(speculum.VerdictUnverifiable), SpeculumReasonChallengeExpired)
 
 		// Pre-issuance (now < issued).
@@ -490,7 +495,7 @@ func TestSpeculumWitness_FailClosedNegativeFixtures(t *testing.T) {
 		assertDissent(t, p3, string(speculum.VerdictUnverifiable), SpeculumReasonChallengeExpired)
 
 		// Replayed owner/witness replies against a fresh challenge nonce.
-		freshReq := must[nex.SignedPacket](t)(testis.Issue(testis.Pair(fx.pair), testis.Inputs{Source: fx.sourceSHA, Recipe: fx.recipeDigest}, fx.ownerID, fx.now))
+		freshReq := must[nex.SignedPacket](t)(witness.Issue(witness.Pair(fx.pair), witness.Inputs{Source: fx.sourceSHA, Recipe: fx.recipeDigest}, fx.ownerID, fx.now))
 		p4 := base()
 		p4.Request = &freshReq
 		assertDissent(t, p4, string(speculum.VerdictUnverifiable), SpeculumReasonChallengeInvalid)
@@ -538,7 +543,7 @@ func TestSpeculumWitness_FailClosedNegativeFixtures(t *testing.T) {
 		rogueAtt := must[speculum.AttestationEnvelope](t)(speculum.AttestFile(speculum.AttestOptions{
 			Identity: fx.thirdID, ArtifactPath: filepath.Join(fx.wsDir, fx.witnessFile),
 			ArtifactName: "output", SourceRevision: fx.sourceSHA, RecipeDigest: fx.recipeDigest,
-			RecipeNote: "testis/v1/" + fx.job.ID(), BuilderLabel: testis.Witness, Now: fx.now.Add(time.Minute),
+			RecipeNote: "testis/v1/" + fx.job.ID(), BuilderLabel: witness.Witness, Now: fx.now.Add(time.Minute),
 		}))
 		p5 := base()
 		p5.WitnessAttestation = &rogueAtt
@@ -704,7 +709,7 @@ func TestSpeculumWitness_WitnessReviewFlowAndInterruption(t *testing.T) {
 		{"reproduced_approve", fx.evidenceJSON, "", false, fx.witnessFile, "", "approve", string(speculum.VerdictReproduced), false, ""},
 		{"signed_mismatch_dissent", fx.divergentEvJSON, "", false, fx.divergentFile, "", "dissent", string(speculum.VerdictSignedMismatch), true, "first_diff_offset=13"},
 		{"unavailable_dissent", fx.unavailEvJSON, "", false, "", "", "dissent", SpeculumVerdictUnavailable, true, ""},
-		{"expired_24h_dissent", fx.evidenceJSON, "", false, fx.witnessFile, fx.now.Add(testis.Lifetime + time.Minute).Format(time.RFC3339Nano), "dissent", string(speculum.VerdictUnverifiable), true, ""},
+		{"expired_24h_dissent", fx.evidenceJSON, "", false, fx.witnessFile, fx.now.Add(witness.Lifetime + time.Minute).Format(time.RFC3339Nano), "dissent", string(speculum.VerdictUnverifiable), true, ""},
 		{"truncated_mcp_evidence_dissent", fx.evidenceJSON, "", true, fx.witnessFile, "", "dissent", string(speculum.VerdictUnverifiable), true, ""},
 		{"bad_digest_mcp_evidence_dissent", fx.evidenceJSON, strings.Repeat("b", 64), false, fx.witnessFile, "", "dissent", string(speculum.VerdictUnverifiable), true, ""},
 	} {

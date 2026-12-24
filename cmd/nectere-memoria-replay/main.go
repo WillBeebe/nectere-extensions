@@ -7,7 +7,7 @@ import (
 	"os"
 
 	memoriaengine "github.com/WillBeebe/nectere-extensions/cmd/nectere-memoria-replay/engine"
-	"github.com/WillBeebe/nectere/exthelper"
+	"github.com/WillBeebe/nectere/v2/exthelper"
 )
 
 func main() {

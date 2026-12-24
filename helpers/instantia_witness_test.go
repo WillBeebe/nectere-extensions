@@ -18,7 +18,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/WillBeebe/nectere/exthelper"
+	"github.com/WillBeebe/nectere/v2/exthelper"
 )
 
 const (

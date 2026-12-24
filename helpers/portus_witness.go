@@ -19,10 +19,10 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/WillBeebe/catena-kit/portus"
-	"github.com/WillBeebe/catena-kit/portus/grant"
-	"github.com/WillBeebe/nectere/exthelper"
+	grant "github.com/WillBeebe/nectere-extensions/internal/portusgrant"
+	"github.com/WillBeebe/nectere/v2/exthelper"
 	"github.com/WillBeebe/nexum/v3/nex"
+	"github.com/WillBeebe/nexum/v3/portus"
 )
 
 const (
@@ -315,7 +315,7 @@ func (e *PortusWitnessEngine) handleVerifyTransfer(ctx context.Context, client e
 	if submitReview && (client == nil || taskName == "" || reportHash == "") {
 		return exthelper.TurnResponse{Action: "error", Summary: "sidecar client, task_name, and expected_report_hash required for nex_witness_review"}, errors.New("portus-witness: sidecar client, task_name, and expected_report_hash are required to submit nex_witness_review")
 	}
-	if payload.ExpectedReceiptSHA256 != "" && !portus.IsStrictLowerHex64(payload.ExpectedReceiptSHA256) {
+	if payload.ExpectedReceiptSHA256 != "" && !grant.IsStrictLowerHex64(payload.ExpectedReceiptSHA256) {
 		return exthelper.TurnResponse{Action: "fail_closed", Summary: "invalid expected_receipt_sha256 format"}, errors.New("portus-witness: expected_receipt_sha256 must be lowercase 64-hex SHA-256")
 	}
 
@@ -354,7 +354,7 @@ func (e *PortusWitnessEngine) handleVerifyTransfer(ctx context.Context, client e
 
 	receipt, receiptSHA, mcpCalls, verifyErr := loadPortusReceipt(ctx, client, swarmID, taskName, payload)
 	out.ReceiptSHA256 = receiptSHA
-	if verifyErr == nil && payload.ExpectedReceiptSHA256 != "" && !portus.DigestEqual(receiptSHA, payload.ExpectedReceiptSHA256) {
+	if verifyErr == nil && payload.ExpectedReceiptSHA256 != "" && !grant.DigestEqual(receiptSHA, payload.ExpectedReceiptSHA256) {
 		verifyErr = fmt.Errorf("%w: receipt sha256 mismatch: got %s want %s", portus.ErrIntegrity, receiptSHA, payload.ExpectedReceiptSHA256)
 	}
 	if verifyErr == nil {
@@ -609,13 +609,13 @@ func portusValidateApproval(a *portus.Approval) (portus.Approval, error) {
 	if a == nil {
 		return portus.Approval{}, ErrPortusMissingApproval
 	}
-	if !portus.IsStrictLowerHex64(a.SHA256) {
+	if !grant.IsStrictLowerHex64(a.SHA256) {
 		return portus.Approval{}, fmt.Errorf("%w: invalid sha256 %q (want 64 lowercase hex)", ErrPortusMissingApproval, a.SHA256)
 	}
 	if a.Size < 0 {
 		return portus.Approval{}, fmt.Errorf("%w: negative size %d", ErrPortusMissingApproval, a.Size)
 	}
-	if a.Size == 0 && !portus.DigestEqual(a.SHA256, portusEmptySHA256) {
+	if a.Size == 0 && !grant.DigestEqual(a.SHA256, portusEmptySHA256) {
 		return portus.Approval{}, fmt.Errorf("%w: size is 0 but sha256 %q does not match empty-file digest", ErrPortusMissingApproval, a.SHA256)
 	}
 	return *a, nil
@@ -635,7 +635,7 @@ func portusBuildPinnedIssuers(single *nex.Public, list []nex.Public, expectedIss
 		return nil, ErrPortusMissingIssuer
 	}
 	wantID := strings.TrimSpace(expectedIssuerID)
-	if wantID != "" && !portus.IsStrictLowerHex64(wantID) {
+	if wantID != "" && !grant.IsStrictLowerHex64(wantID) {
 		return nil, fmt.Errorf("%w: expected_issuer_id must be lowercase 64-hex", ErrPortusMissingIssuer)
 	}
 	pinned := make(map[string]nex.Public, len(all))
@@ -744,7 +744,7 @@ func portusVerifyGrantWithPins(sg grant.SignedGrant, pinnedIssuers map[string]ne
 			return "", fmt.Errorf("%w: fence token revoked", grant.ErrLeaseEvicted)
 		}
 	}
-	if !portus.DigestEqual(sg.SHA256, approved.SHA256) {
+	if !grant.DigestEqual(sg.SHA256, approved.SHA256) {
 		return "", fmt.Errorf("%w: grant sha256 %s != approved %s", portus.ErrIntegrity, sg.SHA256, approved.SHA256)
 	}
 	if sg.Size != approved.Size {
@@ -777,10 +777,10 @@ func portusValidateReceipt(r PortusTransferReceipt, approved portus.Approval) er
 	if res.SHA256 == "" {
 		return fmt.Errorf("%w: unpublished transfer result (empty sha256)", ErrPortusInvalidReceipt)
 	}
-	if !portus.IsStrictLowerHex64(res.SHA256) {
+	if !grant.IsStrictLowerHex64(res.SHA256) {
 		return fmt.Errorf("%w: invalid result sha256 %q", ErrPortusInvalidReceipt, res.SHA256)
 	}
-	if !portus.DigestEqual(res.SHA256, approved.SHA256) {
+	if !grant.DigestEqual(res.SHA256, approved.SHA256) {
 		return fmt.Errorf("%w: result sha256 %s != approved %s", portus.ErrIntegrity, res.SHA256, approved.SHA256)
 	}
 	if res.ResumedBytes > approved.Size || res.WrittenBytes > approved.Size-res.ResumedBytes {
@@ -795,7 +795,7 @@ func portusValidateReceipt(r PortusTransferReceipt, approved portus.Approval) er
 		return fmt.Errorf("%w: incomplete transfer byte counts (%d+%d != %d)", ErrPortusInvalidReceipt, res.ResumedBytes, res.WrittenBytes, approved.Size)
 	}
 	if r.SenderSHA256 != "" {
-		if !portus.IsStrictLowerHex64(r.SenderSHA256) || !portus.DigestEqual(r.SenderSHA256, approved.SHA256) {
+		if !grant.IsStrictLowerHex64(r.SenderSHA256) || !grant.DigestEqual(r.SenderSHA256, approved.SHA256) {
 			return fmt.Errorf("%w: sender_sha256 does not match independent approval", portus.ErrIntegrity)
 		}
 	}
@@ -829,7 +829,7 @@ func portusSignedGrantsEqual(a, b grant.SignedGrant) bool {
 		a.LeaseGeneration == b.LeaseGeneration &&
 		len(a.FenceToken) == len(b.FenceToken) &&
 		subtle.ConstantTimeCompare([]byte(a.FenceToken), []byte(b.FenceToken)) == 1 &&
-		portus.DigestEqual(a.SHA256, b.SHA256) &&
+		grant.DigestEqual(a.SHA256, b.SHA256) &&
 		a.Size == b.Size &&
 		a.ExpiresAt.UTC().UnixNano() == b.ExpiresAt.UTC().UnixNano() &&
 		a.IssuerID == b.IssuerID &&
@@ -910,7 +910,7 @@ func portusVerifyDestinationReadOnly(ctx context.Context, destPath, destRoot str
 	}
 	defer root.Close()
 
-	part := portus.PartialFilename(name, approved)
+	part := grant.PartialFilename(name, approved)
 
 	entry, err := root.Lstat(name)
 	if errors.Is(err, os.ErrNotExist) {
@@ -1007,7 +1007,7 @@ func portusVerifyDestinationReadOnly(ctx context.Context, destPath, destRoot str
 
 	gotSHA := hex.EncodeToString(hasher.Sum(nil))
 	rep.SHA256 = gotSHA
-	if !portus.DigestEqual(gotSHA, approved.SHA256) {
+	if !grant.DigestEqual(gotSHA, approved.SHA256) {
 		return fail(fmt.Errorf("%w: destination %q sha256 mismatch: got %s want %s", portus.ErrIntegrity, name, gotSHA, approved.SHA256))
 	}
 
@@ -1019,7 +1019,7 @@ func portusVerifyDestinationReadOnly(ctx context.Context, destPath, destRoot str
 }
 
 func portusResolveDestPath(destPath, rootDir string) (string, error) {
-	if err := portus.ValidateDestFilePath(destPath); err != nil {
+	if err := grant.ValidateDestFilePath(destPath); err != nil {
 		return "", fmt.Errorf("%w: %v", ErrPortusDestination, err)
 	}
 	rootDir = strings.TrimSpace(rootDir)
@@ -1031,13 +1031,13 @@ func portusResolveDestPath(destPath, rootDir string) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("%w: resolve destination path: %v", ErrPortusDestination, err)
 		}
-		return portus.CanonicalizeDarwinAlias(filepath.Clean(abs)), nil
+		return grant.CanonicalizeDarwinAlias(filepath.Clean(abs)), nil
 	}
 	absRoot, err := filepath.Abs(rootDir)
 	if err != nil {
 		return "", fmt.Errorf("%w: invalid destination root: %v", ErrPortusDestination, err)
 	}
-	canonRoot := portus.CanonicalizeDarwinAlias(filepath.Clean(absRoot))
+	canonRoot := grant.CanonicalizeDarwinAlias(filepath.Clean(absRoot))
 	realRoot, err := filepath.EvalSymlinks(canonRoot)
 	if err != nil {
 		return "", fmt.Errorf("%w: resolve destination root: %v", ErrPortusDestination, err)
@@ -1047,7 +1047,7 @@ func portusResolveDestPath(destPath, rootDir string) (string, error) {
 	}
 	var target string
 	if filepath.IsAbs(destPath) {
-		target = portus.CanonicalizeDarwinAlias(filepath.Clean(destPath))
+		target = grant.CanonicalizeDarwinAlias(filepath.Clean(destPath))
 	} else {
 		target = filepath.Clean(filepath.Join(canonRoot, destPath))
 	}
@@ -1058,7 +1058,7 @@ func portusResolveDestPath(destPath, rootDir string) (string, error) {
 }
 
 func portusOpenDirReadOnly(dir string) (*os.Root, error) {
-	canonDir := portus.CanonicalizeDarwinAlias(filepath.Clean(dir))
+	canonDir := grant.CanonicalizeDarwinAlias(filepath.Clean(dir))
 	lstatInfo, err := os.Lstat(canonDir)
 	if err != nil {
 		return nil, fmt.Errorf("%w: destination directory %q unavailable: %v", ErrPortusDestination, canonDir, err)

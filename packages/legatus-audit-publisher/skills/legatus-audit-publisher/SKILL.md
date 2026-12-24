@@ -4,7 +4,8 @@ description: >-
   Validate ecosystem agent-report/v1 audit bundles (including signed
   nexum/event/v1 event chains and action-expiry digest pins) and publish
   offline, strict-CSP single-file HTML operator dashboards using
-  catena-kit/legatus with fail-closed release-gate rules.
+  Nectere's built-in `dag-ctl export` (`--validate` / `--html`) with
+  fail-closed release-gate rules.
 ---
 
 # Legatus Audit Publisher (`legatus-audit-publisher`)
@@ -12,43 +13,44 @@ description: >-
 Use this skill to validate `agent-report/v1` deliverables emitted across the
 Catena / Nectere ecosystem and render a standalone, offline, hash-pinned CSP
 HTML operator console with **fail-closed** gating via
-[`catena-kit/legatus`](https://github.com/WillBeebe/catena-kit/tree/main/legatus)
-(pure Go 1.26 standard library, zero external dependencies).
+[`nectere/cmd/dag-ctl`](https://github.com/WillBeebe/nectere) (`dag-ctl export`,
+backed by Nectere's pure-stdlib `internal/htmlexport` package).
 
 The canonical wire schema lives alongside this skill in
 [schema/agent-report-v1.json](schema/agent-report-v1.json).
 
-## 1. Locate or Build `legatus`
+## 1. Locate or Build `dag-ctl`
 
-Build from a trusted local checkout of `catena-kit/legatus` with `GOWORK=off`
-so the zero-dependency module boundary stays sealed:
+Use an installed `dag-ctl` binary or build from a trusted local checkout of
+`nectere` with `GOWORK=off`:
 
 ```sh
-LEGATUS_BIN="${LEGATUS_BIN:-$(command -v legatus || true)}"
-if [ -z "$LEGATUS_BIN" ]; then
-  # Build from operator-approved catena-kit checkout into a private temp bin dir
-  GOWORK=off go -C "$CATENA_KIT_ROOT/legatus" build -trimpath -o "$WORK_BIN/legatus" ./cmd/legatus
-  LEGATUS_BIN="$WORK_BIN/legatus"
+DAG_CTL="${DAG_CTL:-$(command -v dag-ctl || true)}"
+if [ -z "$DAG_CTL" ]; then
+  # Build from operator-approved nectere checkout into a private temp bin dir
+  GOWORK=off go -C "$NECTERE_ROOT" build -trimpath -o "$WORK_BIN/dag-ctl" ./cmd/dag-ctl
+  DAG_CTL="$WORK_BIN/dag-ctl"
 fi
 ```
 
-Verify the binary offline before ingesting production audit artifacts:
+Verify the exporter offline before ingesting production audit artifacts:
 
 ```sh
-"$LEGATUS_BIN" demo
+"$DAG_CTL" export --demo
 ```
 
 ## 2. Fail-Closed Operator Publishing Workflow
 
 Always execute **validation before rendering**. Note the exact CLI contract in
-`catena-kit/legatus/cmd/legatus/main.go`:
-- `legatus validate` rejects any schema/file error (`Counts.Invalid > 0`) by
-  default and enforces `-no-duplicates` and `-strict-events` (signed
+`nectere/cmd/dag-ctl/export.go`:
+- `dag-ctl export --validate` rejects any schema/file error (`Counts.Invalid > 0`)
+  by default and enforces `-no-duplicates` and `-strict-events` (signed
   `nexum/event/v1` chains + action-expiry / digest-pin checks).
-- `legatus render -strict` aborts before writing HTML when `Counts.Invalid > 0`,
-  but does **not** carry a `-strict-events` flag of its own. Therefore, release
-  gates MUST run `legatus validate -no-duplicates -strict-events` FIRST and
-  invoke `legatus render -strict` ONLY when validation exits `0`.
+- `dag-ctl export --html -strict` aborts before writing HTML when
+  `Counts.Invalid > 0`, but does **not** carry a `-strict-events` flag of its
+  own. Therefore, release gates MUST run
+  `dag-ctl export --validate -no-duplicates -strict-events` FIRST and invoke
+  `dag-ctl export --html -strict` ONLY when validation exits `0`.
 
 ### Step A — Stage Regular Input Reports Safely
 
@@ -69,7 +71,7 @@ checks are deterministic and reproducible across reruns:
 ```sh
 EVAL_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
-"$LEGATUS_BIN" validate \
+"$DAG_CTL" export --validate \
   -dir "$REPORTS_DIR" \
   -no-duplicates \
   -strict-events \
@@ -81,7 +83,7 @@ For human triage when exit code is non-zero (`1` = validation/policy failure,
 `2` = CLI flag/usage error), re-run with `-format text` to print each
 `INVALID`, `DUPLICATE`, `EVENT_CHAIN`, and `ACTION_EXPIRY` diagnostic line.
 
-What `validate -no-duplicates -strict-events` enforces:
+What `export --validate -no-duplicates -strict-events` enforces:
 - **Envelope schema (`agent-report/v1`):** exact `schema == "agent-report/v1"`,
   non-empty `project` and `summary`, `status` in `{"ok", "attention", "error"}`,
   and JSON object `result`.
@@ -111,7 +113,7 @@ What `validate -no-duplicates -strict-events` enforces:
 Only after Step B exits `0`, render the single-file offline HTML dashboard:
 
 ```sh
-"$LEGATUS_BIN" render \
+"$DAG_CTL" export --html \
   -strict \
   -dir "$REPORTS_DIR" \
   -out "$OUT_HTML" \
@@ -121,7 +123,11 @@ Only after Step B exits `0`, render the single-file offline HTML dashboard:
   -self-report "$SELF_REPORT"
 ```
 
-Security guarantees enforced by `legatus render`:
+(When bundling Speculum reproduction artifacts alongside reports, add
+`-speculum-dir "$SPECULUM_DIR"` or `-speculum "$FILE"`, or use
+`dag-ctl export --repro` for Speculum-only reproduction views.)
+
+Security guarantees enforced by `dag-ctl export --html`:
 - **Strict hash-pinned CSP:** emits
   `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'sha256-...'; script-src 'sha256-...'; base-uri 'none'; form-action 'none'">`
   with exact SHA-256 hashes computed over the static `<style>` and `<script>`
@@ -138,7 +144,7 @@ Security guarantees enforced by `legatus render`:
 ### Step D — Post-Render Verification & Evidence Recording
 
 ```sh
-"$LEGATUS_BIN" validate -at "$EVAL_AT" "$SELF_REPORT"
+"$DAG_CTL" export --validate -at "$EVAL_AT" "$SELF_REPORT"
 shasum -a 256 "$OUT_HTML" "$SELF_REPORT"
 ```
 
@@ -148,17 +154,17 @@ Record the output HTML SHA-256, self-report SHA-256, `fleet_status`
 
 ## 3. Fail-Closed Rules (Mandatory)
 
-1. **Abort on any validation failure:** Never run `legatus render` (or promote
-   an existing HTML file) if `legatus validate -no-duplicates -strict-events`
-   exits non-zero.
-2. **Always pass `-strict` to `render`:** Never publish partial HTML with
+1. **Abort on any validation failure:** Never run `dag-ctl export --html` (or
+   promote an existing HTML file) if
+   `dag-ctl export --validate -no-duplicates -strict-events` exits non-zero.
+2. **Always pass `-strict` to `--html`:** Never publish partial HTML with
    silently isolated malformed inputs on a release or audit gate.
 3. **Always pin `-at <RFC3339>`:** Never rely on ambient wall-clock drift when
    certifying action-expiry windows for audit archives.
-4. **Never treat Legatus as an authorization authority:** Legatus is a strictly
-   read-only offline auditor. A green dashboard never approves a permission
-   prompt, settles an Accord, or substitutes for full Nexum `VerifyTaskHandoffV3`
-   and independent witness quorum checks.
+4. **Never treat the HTML exporter as an authorization authority:** `dag-ctl export`
+   is a strictly read-only offline auditor. A green dashboard never approves a
+   permission prompt, settles an Accord, or substitutes for full Nexum
+   `VerifyTaskHandoffV3` and independent witness quorum checks.
 5. **Never relax CSP or splice HTML manually:** Never strip or edit the
    generated `<meta http-equiv="Content-Security-Policy">` tag, add external
    scripts/fonts/stylesheets, or concatenate untrusted report files by shell.
@@ -168,7 +174,7 @@ Record the output HTML SHA-256, self-report SHA-256, `fleet_status`
 
 ## 4. Diagnostic `InvalidCode` Reference
 
-When `validate` or `render -strict` fails, triage using Legatus's exact codes:
+When `export --validate` or `export --html -strict` fails, triage using the exact diagnostic codes:
 
 | Code | Cause | Remediation |
 | :--- | :--- | :--- |

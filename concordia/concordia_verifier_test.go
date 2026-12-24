@@ -1,4 +1,4 @@
-package helpers
+package verifier
 
 import (
 	"bufio"
@@ -15,12 +15,15 @@ import (
 	"testing"
 
 	"github.com/WillBeebe/concordia"
-	"github.com/WillBeebe/nectere/exthelper"
+	"github.com/WillBeebe/nectere/v2/exthelper"
+	"github.com/WillBeebe/nexum/v3/nex"
 )
 
 // Replay digests pinned identically to nectere/internal/swarm/aggregation_provider_test.go.
 const (
 	pinnedAggregationPolicy = "73abba055da798ecea8e8a18b7b764aef324d3e17c91eb9ed99d0d7598fed12a"
+	pinnedAggregationMethod = "23f5f2bfb3c59eb6312586770a648821fa66039a44c22c093d25d751dd4f7494"
+	pinnedAggregationTerms  = "8ecff347aed5db51290ecb0619905835627ab978ae3fd6847a52094afe2d952c"
 	pinnedAggregationReport = "d7d6e83039b1859936e47e3d9f538a6cb417174206eaaea9ef0878e7e064374d"
 )
 
@@ -119,6 +122,10 @@ func makeConcordiaFixture(t *testing.T) concordiaFixture {
 func TestConcordiaVerifier_PinnedFixtureParity(t *testing.T) {
 	fx := makeConcordiaFixture(t)
 	check(t, fx.pin == pinnedAggregationPolicy, "policy digest = %s want %s", fx.pin, pinnedAggregationPolicy)
+	methodHash := nex.Hash([2]string{ConcordiaMethodDomain, fx.pin})
+	check(t, methodHash == pinnedAggregationMethod, "method hash = %s want %s", methodHash, pinnedAggregationMethod)
+	termsHash := nex.Hash([4]string{"nex/required-method/v1", nex.Hash("Require the signed study result"), pinnedAggregationMethod, ConcordiaAggregationSlot})
+	check(t, termsHash == pinnedAggregationTerms, "acceptance hash = %s want %s", termsHash, pinnedAggregationTerms)
 
 	eng := NewConcordiaVerifierEngine()
 	check(t, eng.Name() == "concordia-aggregation-verifier", "agent name = %q", eng.Name())
@@ -702,7 +709,7 @@ func TestConcordiaCLI_FlagsOneshotAndNDJSON(t *testing.T) {
 
 	// Compile and run the real cmd/nectere-concordia binary over NDJSON stdio (recoverable bad frame + ping + evaluate + shutdown).
 	binPath := filepath.Join(t.TempDir(), "nectere-concordia")
-	buildCmd := exec.Command("go", "build", "-o", binPath, "../cmd/nectere-concordia")
+	buildCmd := exec.Command("go", "build", "-o", binPath, "./cmd/nectere-concordia")
 	if bOut, err := buildCmd.CombinedOutput(); err != nil {
 		t.Fatalf("build cmd/nectere-concordia: %v\n%s", err, bOut)
 	}
