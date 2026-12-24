@@ -70,6 +70,9 @@ func (e *GateWitnessEngine) HandleTurn(ctx context.Context, client exthelper.Sid
 	if len(payload.Checks) == 0 {
 		return exthelper.TurnResponse{Action: "fail_closed", Summary: "at least one check is required"}, errors.New("gate-witness: at least one check is required (fail closed)")
 	}
+	if len(payload.Checks) > 512 {
+		return exthelper.TurnResponse{Action: "error", Summary: "check count exceeds gatesw5 limit"}, errors.New("gate-witness: check count exceeds 512 limit")
+	}
 
 	results := make([]GateCheckResult, 0, len(payload.Checks))
 	evalItems := make([]gatesw5.GateCheckEvalItem, 0, len(payload.Checks))
@@ -81,10 +84,6 @@ func (e *GateWitnessEngine) HandleTurn(ctx context.Context, client exthelper.Sid
 		evalItems = append(evalItems, gatesw5.GateCheckEvalItem{Required: res.Required, Passed: res.Passed})
 	}
 
-	overflow := len(evalItems) > 512
-	if overflow {
-		return exthelper.TurnResponse{Action: "error", Summary: "check count exceeds gatesw5 limit"}, errors.New("gate-witness: check count exceeds 512 limit")
-	}
 	evalSum, sumErr := gatesw5.TryEvaluateGateResults(evalItems, false)
 	if sumErr != nil || !evalSum.Ok {
 		return exthelper.TurnResponse{Action: "error", Summary: "gate summary evaluation failed"}, fmt.Errorf("gate-witness: evaluate results: %v", sumErr)

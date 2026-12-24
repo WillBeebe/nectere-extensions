@@ -714,8 +714,8 @@ func (a *fabricaGuardAuditor) auditModelLimitSlice(resID, machineID, reqID, cate
 		}
 		a.addFinding(FabricaGuardFinding{
 			Code: t.Code, Severity: t.Severity, Category: category,
-			FabricaError:  fgErrFromCode(t.FabricaErr),
-			MachineID:     machineID, ReservationID: resID, RequestID: reqID, Model: m.Model, Detail: detail,
+			FabricaError: fgErrFromCode(t.FabricaErr),
+			MachineID:    machineID, ReservationID: resID, RequestID: reqID, Model: m.Model, Detail: detail,
 		})
 	}
 }
@@ -763,8 +763,8 @@ func (a *fabricaGuardAuditor) auditWorkspaceScopeSlice(resID, machineID, reqID, 
 		}
 		a.addFinding(FabricaGuardFinding{
 			Code: t.Code, Severity: t.Severity, Category: t.Category,
-			FabricaError:  fgErrFromCode(t.FabricaErr),
-			MachineID:     machineID, ReservationID: resID, RequestID: reqID, Path: pathOut, Detail: detail,
+			FabricaError: fgErrFromCode(t.FabricaErr),
+			MachineID:    machineID, ReservationID: resID, RequestID: reqID, Path: pathOut, Detail: detail,
 		})
 	}
 }
@@ -1656,11 +1656,11 @@ func (a *fabricaGuardAuditor) auditMountObservations(obs []FabricaMountObservati
 		}
 		return cmp.Compare(x.Path, y.Path)
 	})
+	a.summary.MountsAudited += len(sorted)
 	in := make([]fabricaw5.MountObsIn, 0, min(len(sorted), 512))
 	resolvedPaths := make([]string, len(sorted))
 	for i := 0; i < len(sorted) && i < 512; i++ {
 		o := sorted[i]
-		a.summary.MountsAudited++
 		cleanDecl := path.Clean(o.Path)
 		cleanRes := cleanDecl
 		if rp := strings.TrimSpace(o.ResolvedPath); rp != "" {
@@ -1670,27 +1670,27 @@ func (a *fabricaGuardAuditor) auditMountObservations(obs []FabricaMountObservati
 		pVal, pEmpty, pTL, pU8 := fgStrMeta(o.Path, 1024)
 		cpVal, _, cpTL, cpU8 := fgStrMeta(cleanDecl, 1024)
 		rpVal, _, rpTL, rpU8 := fgStrMeta(cleanRes, 1024)
-		resDiffOverflow := (cpTL || !cpU8 || rpTL || !rpU8) && cleanRes != cleanDecl
-		mVal, _, _, _ := fgStrMeta(o.MachineID, 256)
-		rVal, _, _, _ := fgStrMeta(o.ReservationID, 256)
-		kVal, _, _, _ := fgStrMeta(strings.ToLower(strings.TrimSpace(o.Kind)), 64)
-		akVal, _, _, _ := fgStrMeta(strings.ToLower(strings.TrimSpace(o.ActualKind)), 64)
-		accVal, _, _, _ := fgStrMeta(o.Access, 64)
+		mVal, _, mTL, mU8 := fgStrMeta(o.MachineID, 256)
+		rVal, _, rTL, rU8 := fgStrMeta(o.ReservationID, 256)
+		kVal, kEmpty, kTL, kU8 := fgStrMeta(strings.ToLower(strings.TrimSpace(o.Kind)), 64)
+		akVal, akEmpty, akTL, akU8 := fgStrMeta(strings.ToLower(strings.TrimSpace(o.ActualKind)), 64)
+		accVal, _, accTL, accU8 := fgStrMeta(o.Access, 64)
 		in = append(in, fabricaw5.MountObsIn{
-			MachineId: mVal, ReservationId: rVal,
+			MachineId: mVal, MachineIdTooLong: mTL, MachineIdUtf8: mU8,
+			ReservationId: rVal, ReservationIdTooLong: rTL, ReservationIdUtf8: rU8,
 			Path: pVal, PathEmpty: pEmpty, PathTooLong: pTL, PathUtf8: pU8,
-			CleanPath: cpVal, ResolvedPath: rpVal, ResolvedDiffersOverflow: resDiffOverflow,
-			Kind: kVal, Access: accVal, ActualKind: akVal,
+			CleanPath: cpVal, CleanPathTooLong: cpTL, CleanPathUtf8: cpU8,
+			ResolvedPath: rpVal, ResolvedPathTooLong: rpTL, ResolvedPathUtf8: rpU8,
+			Kind: kVal, KindEmpty: kEmpty, KindTooLong: kTL, KindUtf8: kU8,
+			Access: accVal, AccessTooLong: accTL, AccessUtf8: accU8,
+			ActualKind: akVal, ActualKindEmpty: akEmpty, ActualKindTooLong: akTL, ActualKindUtf8: akU8,
 			IsSymlink: o.IsSymlink, SymlinkEmpty: strings.TrimSpace(o.SymlinkTarget) == "",
 			DeviceId: o.DeviceID, Inode: o.Inode, OrigIndex: int64(i),
 		})
 	}
 	res, err := fabricaw5.TryAuditMountObservations(in, len(sorted) > 512)
 	if err != nil || !res.Ok {
-		a.addFinding(FabricaGuardFinding{
-			Code: "invalid_workspace_scope", Severity: "critical", Category: "workspace_mount",
-			Detail: fmt.Sprintf("mount observation audit failed (%v / %s)", err, res.ErrCode),
-		})
+		a.auditMountObservationsFallback(sorted)
 		return
 	}
 	for _, idx := range res.InvalidPathIdxs {
@@ -1729,6 +1729,69 @@ func (a *fabricaGuardAuditor) auditMountObservations(obs []FabricaMountObservati
 			Path:   ri.Path,
 			Detail: fmt.Sprintf("workspace mounts %q (-> %q) and %q (-> %q) physically overlap via %s", ri.Path, resolvedPaths[ov.IdxA], rj.Path, resolvedPaths[ov.IdxB], reason),
 		})
+	}
+}
+
+func (a *fabricaGuardAuditor) auditMountObservationsFallback(sorted []FabricaMountObservation) {
+	type resolvedEntry struct {
+		obs          FabricaMountObservation
+		resolvedPath string
+	}
+	resolved := make([]resolvedEntry, 0, len(sorted))
+	for _, o := range sorted {
+		if !fabricaGuardValidPOSIXMountPath(o.Path) {
+			a.addFinding(FabricaGuardFinding{
+				Code: "invalid_workspace_scope", Severity: "critical", Category: "workspace_mount",
+				MachineID: o.MachineID, ReservationID: o.ReservationID, Path: o.Path,
+				Detail: fmt.Sprintf("observed workspace mount path %q is not a clean absolute non-root POSIX path", o.Path),
+			})
+		}
+		cleanDecl := path.Clean(o.Path)
+		cleanRes := cleanDecl
+		if rp := strings.TrimSpace(o.ResolvedPath); rp != "" {
+			cleanRes = path.Clean(rp)
+		}
+		actualKind, declKind := strings.ToLower(strings.TrimSpace(o.ActualKind)), strings.ToLower(strings.TrimSpace(o.Kind))
+		if o.IsSymlink || strings.TrimSpace(o.SymlinkTarget) != "" || actualKind == "symlink" || cleanRes != cleanDecl {
+			a.addFinding(FabricaGuardFinding{
+				Code: "symlinked_workspace_mount", Severity: "critical", Category: "workspace_mount",
+				MachineID: o.MachineID, ReservationID: o.ReservationID, Path: o.Path,
+				Detail: fmt.Sprintf("workspace mount %q involves a symlink or redirected target (resolved=%q, symlink_target=%q, actual_kind=%q)", o.Path, cleanRes, o.SymlinkTarget, actualKind),
+			})
+		} else if actualKind != "" && declKind != "" && actualKind != declKind {
+			a.addFinding(FabricaGuardFinding{
+				Code: "workspace_mount_kind_mismatch", Severity: "high", Category: "workspace_mount",
+				MachineID: o.MachineID, ReservationID: o.ReservationID, Path: o.Path,
+				Detail: fmt.Sprintf("workspace mount %q declared kind %q disagrees with observed kind %q", o.Path, declKind, actualKind),
+			})
+		}
+		resolved = append(resolved, resolvedEntry{o, cleanRes})
+	}
+	for i := 0; i < len(resolved); i++ {
+		for j := i + 1; j < len(resolved); j++ {
+			ri, rj := resolved[i], resolved[j]
+			sameRes := ri.obs.ReservationID != "" && ri.obs.ReservationID == rj.obs.ReservationID
+			if ri.obs.MachineID != rj.obs.MachineID && !sameRes {
+				continue
+			}
+			inodeAlias := ri.obs.Inode != 0 && rj.obs.Inode != 0 && ri.obs.DeviceID == rj.obs.DeviceID && ri.obs.Inode == rj.obs.Inode
+			if !inodeAlias && !fabricaGuardPathsOverlap(ri.resolvedPath, rj.resolvedPath) {
+				continue
+			}
+			if !sameRes && !inodeAlias && ri.obs.Access == "read" && rj.obs.Access == "read" {
+				continue
+			}
+			reason := "resolved path overlap"
+			if inodeAlias {
+				reason = fmt.Sprintf("shared device/inode (%d:%d)", ri.obs.DeviceID, ri.obs.Inode)
+			}
+			a.addFinding(FabricaGuardFinding{
+				Code: "overlapping_workspace_mount", Severity: "critical", Category: "workspace_mount",
+				MachineID: firstNonEmpty(ri.obs.MachineID, rj.obs.MachineID), ReservationID: firstNonEmpty(ri.obs.ReservationID, rj.obs.ReservationID),
+				Path:   ri.obs.Path,
+				Detail: fmt.Sprintf("workspace mounts %q (-> %q) and %q (-> %q) physically overlap via %s", ri.obs.Path, ri.resolvedPath, rj.obs.Path, rj.resolvedPath, reason),
+			})
+		}
 	}
 }
 

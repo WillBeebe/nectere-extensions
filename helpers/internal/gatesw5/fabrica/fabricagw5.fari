@@ -1131,22 +1131,59 @@ end
 
 export record MountObsIn
     machine_id: Utf8<0, 256>
+    machine_id_too_long: Bool
+    machine_id_utf8: Bool
     reservation_id: Utf8<0, 256>
+    reservation_id_too_long: Bool
+    reservation_id_utf8: Bool
     path: Utf8<0, 1024>
     path_empty: Bool
     path_too_long: Bool
     path_utf8: Bool
     clean_path: Utf8<0, 1024>
+    clean_path_too_long: Bool
+    clean_path_utf8: Bool
     resolved_path: Utf8<0, 1024>
-    resolved_differs_overflow: Bool
+    resolved_path_too_long: Bool
+    resolved_path_utf8: Bool
     kind: Utf8<0, 64>
+    kind_empty: Bool
+    kind_too_long: Bool
+    kind_utf8: Bool
     access: Utf8<0, 64>
+    access_too_long: Bool
+    access_utf8: Bool
     actual_kind: Utf8<0, 64>
+    actual_kind_empty: Bool
+    actual_kind_too_long: Bool
+    actual_kind_utf8: Bool
     is_symlink: Bool
     symlink_empty: Bool
     device_id: UInt64
     inode: UInt64
     orig_index: Int64
+end
+
+pure fn empty_mount_obs() -> MountObsIn
+    MountObsIn {
+        machine_id: "", machine_id_too_long: false, machine_id_utf8: true,
+        reservation_id: "", reservation_id_too_long: false, reservation_id_utf8: true,
+        path: "", path_empty: true, path_too_long: false, path_utf8: true,
+        clean_path: "", clean_path_too_long: false, clean_path_utf8: true,
+        resolved_path: "", resolved_path_too_long: false, resolved_path_utf8: true,
+        kind: "", kind_empty: true, kind_too_long: false, kind_utf8: true,
+        access: "", access_too_long: false, access_utf8: true,
+        actual_kind: "", actual_kind_empty: true, actual_kind_too_long: false, actual_kind_utf8: true,
+        is_symlink: false, symlink_empty: true,
+        device_id: 0u64, inode: 0u64, orig_index: 0i64
+    }
+end
+
+pure fn mount_obs_has_string_overflow(o: MountObsIn) -> Bool
+    let id_bad: Bool = o.machine_id_too_long || !o.machine_id_utf8 || o.reservation_id_too_long || !o.reservation_id_utf8
+    let path_bad: Bool = o.path_too_long || !o.path_utf8 || o.clean_path_too_long || !o.clean_path_utf8 || o.resolved_path_too_long || !o.resolved_path_utf8
+    let meta_bad: Bool = o.kind_too_long || !o.kind_utf8 || o.actual_kind_too_long || !o.actual_kind_utf8 || o.access_too_long || !o.access_utf8
+    id_bad || path_bad || meta_bad
 end
 
 export record MountOverlapRec
@@ -1186,17 +1223,16 @@ export pure fn audit_mount_observations(obs: Seq<MountObsIn, 0, 512>, obs_overfl
     end
     let n: UInt64 = obs.len()
     let init_i: Seq<Int64, 0, 512> = []
-    let p1: (Bool, Seq<Int64, 0, 512>, Seq<Int64, 0, 512>, Seq<Int64, 0, 512>) = repeat max_iters 513 with i: UInt64 = 0u64, ov: Bool = false, inv: Seq<Int64, 0, 512> = init_i, sym: Seq<Int64, 0, 512> = init_i, km: Seq<Int64, 0, 512> = init_i
+    let p1: (Utf8<0, 32>, Seq<Int64, 0, 512>, Seq<Int64, 0, 512>, Seq<Int64, 0, 512>) = repeat max_iters 513 with i: UInt64 = 0u64, err_c: Utf8<0, 32> = "", inv: Seq<Int64, 0, 512> = init_i, sym: Seq<Int64, 0, 512> = init_i, km: Seq<Int64, 0, 512> = init_i
         let c_inv: Seq<Int64, 0, 512> = inv
         let c_sym: Seq<Int64, 0, 512> = sym
         let c_km: Seq<Int64, 0, 512> = km
-        if ov then break (true, [], [], []) end
-        if i >= n then break (false, c_inv, c_sym, c_km) end
-        let o: MountObsIn = obs.get(i).unwrap_or(MountObsIn {
-            machine_id: "", reservation_id: "", path: "", path_empty: true, path_too_long: false, path_utf8: true,
-            clean_path: "", resolved_path: "", resolved_differs_overflow: false, kind: "", access: "", actual_kind: "", is_symlink: false, symlink_empty: true,
-            device_id: 0u64, inode: 0u64, orig_index: 0i64
-        })
+        if err_c.byte_len() > 0u64 then break (err_c, [], [], []) end
+        if i >= n then break ("", c_inv, c_sym, c_km) end
+        let o: MountObsIn = obs.get(i).unwrap_or(empty_mount_obs())
+        if mount_obs_has_string_overflow(o) then
+            break ("string_overflow", [], [], [])
+        end
         let s_inv: (Bool, Seq<Int64, 0, 512>) = if !valid_posix_mount_path(o.path, o.path_empty, o.path_too_long, o.path_utf8) then
             let ap: (Bool, Seq<Int64, 0, 512>) = append_i64_512(c_inv, o.orig_index)
             (!ap.0, ap.1)
@@ -1204,44 +1240,36 @@ export pure fn audit_mount_observations(obs: Seq<MountObsIn, 0, 512>, obs_overfl
             (false, c_inv)
         end
         if s_inv.0 then
-            continue(i + 1u64, true, [], [], [])
+            continue(i + 1u64, "overflow", [], [], [])
         else
-            let is_sym: Bool = o.is_symlink || !o.symlink_empty || str_eq(o.actual_kind, "symlink") || o.resolved_differs_overflow || !str_eq(o.resolved_path, o.clean_path)
+            let is_sym: Bool = o.is_symlink || !o.symlink_empty || str_eq(o.actual_kind, "symlink") || !str_eq(o.resolved_path, o.clean_path)
             if is_sym then
                 let ap: (Bool, Seq<Int64, 0, 512>) = append_i64_512(c_sym, o.orig_index)
-                continue(i + 1u64, !ap.0, s_inv.1, ap.1, c_km)
+                continue(i + 1u64, if !ap.0 then "overflow" else "" end, s_inv.1, ap.1, c_km)
             else
-                if o.actual_kind.byte_len() > 0u64 && o.kind.byte_len() > 0u64 && !str_eq(o.actual_kind, o.kind) then
+                if !o.actual_kind_empty && !o.kind_empty && o.actual_kind.byte_len() > 0u64 && o.kind.byte_len() > 0u64 && !str_eq(o.actual_kind, o.kind) then
                     let ap: (Bool, Seq<Int64, 0, 512>) = append_i64_512(c_km, o.orig_index)
-                    continue(i + 1u64, !ap.0, s_inv.1, c_sym, ap.1)
+                    continue(i + 1u64, if !ap.0 then "overflow" else "" end, s_inv.1, c_sym, ap.1)
                 else
-                    continue(i + 1u64, false, s_inv.1, c_sym, c_km)
+                    continue(i + 1u64, "", s_inv.1, c_sym, c_km)
                 end
             end
         end
     end
-    if p1.0 then
-        return MountAuditOut { ok: false, err_code: "overflow", invalid_path_idxs: [], symlink_idxs: [], kind_mismatch_idxs: [], overlaps: [] }
+    if p1.0.byte_len() > 0u64 then
+        return MountAuditOut { ok: false, err_code: p1.0, invalid_path_idxs: [], symlink_idxs: [], kind_mismatch_idxs: [], overlaps: [] }
     end
     let init_ov: Seq<MountOverlapRec, 0, 1024> = []
     let p2: (Bool, Seq<MountOverlapRec, 0, 1024>) = repeat max_iters 513 with i: UInt64 = 0u64, ov: Bool = false, out: Seq<MountOverlapRec, 0, 1024> = init_ov
         let c_out: Seq<MountOverlapRec, 0, 1024> = out
         if ov then break (true, []) end
         if i >= n then break (false, c_out) end
-        let ri: MountObsIn = obs.get(i).unwrap_or(MountObsIn {
-            machine_id: "", reservation_id: "", path: "", path_empty: true, path_too_long: false, path_utf8: true,
-            clean_path: "", resolved_path: "", resolved_differs_overflow: false, kind: "", access: "", actual_kind: "", is_symlink: false, symlink_empty: true,
-            device_id: 0u64, inode: 0u64, orig_index: 0i64
-        })
+        let ri: MountObsIn = obs.get(i).unwrap_or(empty_mount_obs())
         let inner: (Bool, Seq<MountOverlapRec, 0, 1024>) = repeat max_iters 513 with j: UInt64 = i + 1u64, iov: Bool = false, iout: Seq<MountOverlapRec, 0, 1024> = c_out
             let ic_out: Seq<MountOverlapRec, 0, 1024> = iout
             if iov then break (true, []) end
             if j >= n then break (false, ic_out) end
-            let rj: MountObsIn = obs.get(j).unwrap_or(MountObsIn {
-                machine_id: "", reservation_id: "", path: "", path_empty: true, path_too_long: false, path_utf8: true,
-                clean_path: "", resolved_path: "", resolved_differs_overflow: false, kind: "", access: "", actual_kind: "", is_symlink: false, symlink_empty: true,
-                device_id: 0u64, inode: 0u64, orig_index: 0i64
-            })
+            let rj: MountObsIn = obs.get(j).unwrap_or(empty_mount_obs())
             let same_res: Bool = ri.reservation_id.byte_len() > 0u64 && str_eq(ri.reservation_id, rj.reservation_id)
             if !str_eq(ri.machine_id, rj.machine_id) && !same_res then
                 continue(j + 1u64, false, ic_out)
@@ -1429,12 +1457,45 @@ export pure fn spec_call_events_and_mounts_bounds() -> Bool
         limit_tokens: 0i64, limit_spend: 0i64, cur_used_tokens: 0i64, cur_used_spend: 0i64
     })
     let m_res: MountAuditOut = audit_mount_observations([
-        MountObsIn { machine_id: "m1", reservation_id: "r1", path: "/var/ws/a", path_empty: false, path_too_long: false, path_utf8: true, clean_path: "/var/ws/a", resolved_path: "/var/ws/a", resolved_differs_overflow: false, kind: "directory", access: "read", actual_kind: "directory", is_symlink: false, symlink_empty: true, device_id: 1u64, inode: 11u64, orig_index: 0i64 },
-        MountObsIn { machine_id: "m1", reservation_id: "r2", path: "/var/ws/b", path_empty: false, path_too_long: false, path_utf8: true, clean_path: "/var/ws/b", resolved_path: "/var/ws/b", resolved_differs_overflow: false, kind: "directory", access: "read", actual_kind: "directory", is_symlink: false, symlink_empty: true, device_id: 1u64, inode: 11u64, orig_index: 1i64 }
+        MountObsIn {
+            machine_id: "m1", machine_id_too_long: false, machine_id_utf8: true,
+            reservation_id: "r1", reservation_id_too_long: false, reservation_id_utf8: true,
+            path: "/var/ws/a", path_empty: false, path_too_long: false, path_utf8: true,
+            clean_path: "/var/ws/a", clean_path_too_long: false, clean_path_utf8: true,
+            resolved_path: "/var/ws/a", resolved_path_too_long: false, resolved_path_utf8: true,
+            kind: "directory", kind_empty: false, kind_too_long: false, kind_utf8: true,
+            access: "read", access_too_long: false, access_utf8: true,
+            actual_kind: "directory", actual_kind_empty: false, actual_kind_too_long: false, actual_kind_utf8: true,
+            is_symlink: false, symlink_empty: true, device_id: 1u64, inode: 11u64, orig_index: 0i64
+        },
+        MountObsIn {
+            machine_id: "m1", machine_id_too_long: false, machine_id_utf8: true,
+            reservation_id: "r2", reservation_id_too_long: false, reservation_id_utf8: true,
+            path: "/var/ws/b", path_empty: false, path_too_long: false, path_utf8: true,
+            clean_path: "/var/ws/b", clean_path_too_long: false, clean_path_utf8: true,
+            resolved_path: "/var/ws/b", resolved_path_too_long: false, resolved_path_utf8: true,
+            kind: "directory", kind_empty: false, kind_too_long: false, kind_utf8: true,
+            access: "read", access_too_long: false, access_utf8: true,
+            actual_kind: "directory", actual_kind_empty: false, actual_kind_too_long: false, actual_kind_utf8: true,
+            is_symlink: false, symlink_empty: true, device_id: 1u64, inode: 11u64, orig_index: 1i64
+        }
+    ], false)
+    let m_ov: MountAuditOut = audit_mount_observations([
+        MountObsIn {
+            machine_id: "", machine_id_too_long: true, machine_id_utf8: true,
+            reservation_id: "r1", reservation_id_too_long: false, reservation_id_utf8: true,
+            path: "/var/ws/shared", path_empty: false, path_too_long: false, path_utf8: true,
+            clean_path: "/var/ws/shared", clean_path_too_long: false, clean_path_utf8: true,
+            resolved_path: "/var/ws/shared", resolved_path_too_long: false, resolved_path_utf8: true,
+            kind: "directory", kind_empty: false, kind_too_long: false, kind_utf8: true,
+            access: "read_write", access_too_long: false, access_utf8: true,
+            actual_kind: "directory", actual_kind_empty: false, actual_kind_too_long: false, actual_kind_utf8: true,
+            is_symlink: false, symlink_empty: true, device_id: 0u64, inode: 0u64, orig_index: 0i64
+        }
     ], false)
     let ok1: Bool = ev_stale.rejected_fence && ev_stale.rejected_model_mismatch && !ev_stale.mutate_settle
     let ok2: Bool = ev_ok_settle.mutate_settle && ev_ok_settle.next_used_tokens == 4i64 && ev_ok_settle.next_used_spend == 30i64
-    let ok3: Bool = m_res.ok && m_res.overlaps.len() == 1u64
+    let ok3: Bool = m_res.ok && m_res.overlaps.len() == 1u64 && !m_ov.ok && str_eq(m_ov.err_code, "string_overflow")
     let ok4: Bool = ev_unk_zero.rejected_fence && str_eq(ev_unk_zero.finding_code, "reservation_not_found")
     ok1 && ok2 && ok3 && ok4
 end

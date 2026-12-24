@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"math"
 	"strings"
 	"testing"
@@ -422,4 +423,200 @@ func TestFabricaGW5_MountCleanPathAndControlsOversizedNonAlias(t *testing.T) {
 		}
 	}
 	check(t, hasModelMismatch, "distinct oversized model IDs must not false-match Controls; got %+v", audCtrl.findings)
+}
+
+func TestFabricaGW5_MountObservationsStringOverflowAndNonUTF8Parity(t *testing.T) {
+	hasCode := func(fs []FabricaGuardFinding, code string) bool {
+		for _, f := range fs {
+			if f.Code == code {
+				return true
+			}
+		}
+		return false
+	}
+
+	// (a) Different machines with >256B MachineIDs must NOT alias to "" and emit overlapping_workspace_mount.
+	audDiffMach := &fabricaGuardAuditor{policy: fabricaGuardNormalizePolicy(FabricaGuardPolicy{})}
+	audDiffMach.auditMountObservations([]FabricaMountObservation{
+		{MachineID: strings.Repeat("a", 257), ReservationID: "r1", Path: "/var/ws/shared", Kind: "directory", ActualKind: "directory", Access: "read_write"},
+		{MachineID: strings.Repeat("b", 257), ReservationID: "r2", Path: "/var/ws/shared", Kind: "directory", ActualKind: "directory", Access: "read_write"},
+	})
+	check(t, audDiffMach.summary.MountsAudited == 2, "expected MountsAudited=2, got %d", audDiffMach.summary.MountsAudited)
+	check(t, !hasCode(audDiffMach.findings, "overlapping_workspace_mount"), "distinct >256B MachineIDs must not false-overlap; got %+v", audDiffMach.findings)
+
+	// (a') Same >256B MachineID on overlapping mounts MUST emit overlapping_workspace_mount.
+	audSameMach := &fabricaGuardAuditor{policy: fabricaGuardNormalizePolicy(FabricaGuardPolicy{})}
+	audSameMach.auditMountObservations([]FabricaMountObservation{
+		{MachineID: strings.Repeat("a", 257), ReservationID: "r1", Path: "/var/ws/shared", Kind: "directory", ActualKind: "directory", Access: "read_write"},
+		{MachineID: strings.Repeat("a", 257), ReservationID: "r2", Path: "/var/ws/shared", Kind: "directory", ActualKind: "directory", Access: "read_write"},
+	})
+	check(t, hasCode(audSameMach.findings, "overlapping_workspace_mount"), "same >256B MachineID must emit overlapping_workspace_mount; got %+v", audSameMach.findings)
+
+	// (b) >64B ActualKind disagreeing with Kind="file" MUST emit workspace_mount_kind_mismatch.
+	audKind := &fabricaGuardAuditor{policy: fabricaGuardNormalizePolicy(FabricaGuardPolicy{})}
+	audKind.auditMountObservations([]FabricaMountObservation{
+		{MachineID: "m1", ReservationID: "r1", Path: "/var/ws/a", Kind: "file", ActualKind: strings.Repeat("x", 65), Access: "read"},
+	})
+	check(t, hasCode(audKind.findings, "workspace_mount_kind_mismatch"), ">64B ActualKind vs file must emit workspace_mount_kind_mismatch; got %+v", audKind.findings)
+
+	// (b') Matching >64B Kind and ActualKind must NOT emit workspace_mount_kind_mismatch.
+	audKindMatch := &fabricaGuardAuditor{policy: fabricaGuardNormalizePolicy(FabricaGuardPolicy{})}
+	audKindMatch.auditMountObservations([]FabricaMountObservation{
+		{MachineID: "m1", ReservationID: "r1", Path: "/var/ws/a", Kind: strings.Repeat("x", 65), ActualKind: strings.Repeat("x", 65), Access: "read"},
+	})
+	check(t, !hasCode(audKindMatch.findings, "workspace_mount_kind_mismatch"), "matching >64B Kind/ActualKind must not mismatch; got %+v", audKindMatch.findings)
+
+	// (c) Shared >256B ReservationID across different machines must trigger sameRes overlap even for read+read.
+	sharedRes := strings.Repeat("r", 257)
+	audSameRes := &fabricaGuardAuditor{policy: fabricaGuardNormalizePolicy(FabricaGuardPolicy{})}
+	audSameRes.auditMountObservations([]FabricaMountObservation{
+		{MachineID: "m1", ReservationID: sharedRes, Path: "/var/ws/a", Kind: "directory", ActualKind: "directory", Access: "read"},
+		{MachineID: "m2", ReservationID: sharedRes, Path: "/var/ws/a/sub", Kind: "directory", ActualKind: "directory", Access: "read"},
+	})
+	check(t, hasCode(audSameRes.findings, "overlapping_workspace_mount"), "shared >256B ReservationID must trigger overlapping_workspace_mount; got %+v", audSameRes.findings)
+
+	// (d) >1024B ResolvedPath must still detect overlap (and valid >1024B path must not falsely flag invalid_workspace_scope).
+	longBase := "/var/" + strings.Repeat("p", 1025)
+	audLongPath := &fabricaGuardAuditor{policy: fabricaGuardNormalizePolicy(FabricaGuardPolicy{})}
+	audLongPath.auditMountObservations([]FabricaMountObservation{
+		{MachineID: "m1", ReservationID: "r1", Path: longBase, ResolvedPath: longBase, Kind: "directory", ActualKind: "directory", Access: "read_write"},
+		{MachineID: "m1", ReservationID: "r2", Path: longBase + "/sub", ResolvedPath: longBase + "/sub", Kind: "directory", ActualKind: "directory", Access: "read_write"},
+	})
+	check(t, hasCode(audLongPath.findings, "overlapping_workspace_mount"), ">1024B ResolvedPath must emit overlapping_workspace_mount; got %+v", audLongPath.findings)
+	check(t, !hasCode(audLongPath.findings, "invalid_workspace_scope"), "clean >1024B POSIX path must remain valid; got %+v", audLongPath.findings)
+
+	// (e) Invalid UTF-8 MachineIDs must not alias to "".
+	audBadUTF8 := &fabricaGuardAuditor{policy: fabricaGuardNormalizePolicy(FabricaGuardPolicy{})}
+	audBadUTF8.auditMountObservations([]FabricaMountObservation{
+		{MachineID: "m-\xff", ReservationID: "r1", Path: "/var/ws/shared", Kind: "directory", ActualKind: "directory", Access: "read_write"},
+		{MachineID: "m-\xfe", ReservationID: "r2", Path: "/var/ws/shared", Kind: "directory", ActualKind: "directory", Access: "read_write"},
+	})
+	check(t, !hasCode(audBadUTF8.findings, "overlapping_workspace_mount"), "distinct invalid-UTF8 MachineIDs must not alias; got %+v", audBadUTF8.findings)
+
+	// (f) Direct Fari TryAuditMountObservations refuses string overflow instead of aliasing.
+	directRes, directErr := fabricaw5.TryAuditMountObservations([]fabricaw5.MountObsIn{
+		{
+			MachineIdTooLong: true, MachineIdUtf8: true,
+			ReservationIdUtf8: true, Path: "/var/ws/shared", PathUtf8: true,
+			CleanPath: "/var/ws/shared", CleanPathUtf8: true,
+			ResolvedPath: "/var/ws/shared", ResolvedPathUtf8: true,
+			Kind: "directory", KindUtf8: true, Access: "read_write", AccessUtf8: true,
+			ActualKind: "directory", ActualKindUtf8: true, SymlinkEmpty: true,
+		},
+	}, false)
+	check(t, directErr == nil && !directRes.Ok && directRes.ErrCode == "string_overflow", "direct Fari must reject string overflow cleanly; got %+v err=%v", directRes, directErr)
+}
+
+func TestGatesW5_PacerPosInfInt64OverflowAndBucketFallbackParity(t *testing.T) {
+	eng := NewPacerEngine()
+	fixedNow := time.Unix(1700000200, 0).UTC()
+	eng.now = func() time.Time { return fixedNow }
+
+	// 2(a) +Inf ErrorRate MUST trigger decrease (IEEE-754 parity: +Inf >= trigger).
+	decPosInf := eng.evaluate("scope-posinf", PacerInput{
+		ReadyTasks:    6,
+		ActiveWorkers: 1,
+		ErrorRate:     math.Inf(1),
+	}, fixedNow)
+	check(t, decPosInf.Action == "decrease", "+Inf error_rate must trigger decrease, got action=%s reasons=%v", decPosInf.Action, decPosInf.Reasons)
+	check(t, decPosInf.RecommendedConcurrency == 2, "expected concurrency 4->2, got %d", decPosInf.RecommendedConcurrency)
+	check(t, decPosInf.BackoffMs == 1000, "expected backoff 1000ms, got %d", decPosInf.BackoffMs)
+	check(t, strings.Contains(strings.Join(decPosInf.Reasons, ";"), "error_rate=+Inf>=0.15"), "expected +Inf error_rate reason, got %v", decPosInf.Reasons)
+
+	// Direct Fari NaN defense even if caller omits error_rate_is_nan.
+	nanStep, nanErr := gatesw5.TryEvaluatePacerStep(gatesw5.PacerStepIn{
+		NowUnix: 100, ReadyTasks: 6, ActiveWorkers: 1, ErrorRate: math.NaN(), ErrorRateIsNan: false,
+	}, gatesw5.PacerStateRec{Limit: 4, Initialized: true})
+	check(t, nanErr == nil && nanStep.Ok && nanStep.Action == "increase", "direct Fari NaN guard failed: %+v err=%v", nanStep, nanErr)
+
+	// 2(b) Extreme Int64 values must NOT trap F5-BOUND or drop below MinConcurrency.
+	decMaxBoth := eng.evaluate("scope-max-both", PacerInput{
+		ReadyTasks:    math.MaxInt64,
+		ActiveWorkers: 1,
+		QueuedSpawns:  1,
+	}, fixedNow)
+	check(t, decMaxBoth.Action == "increase" && decMaxBoth.RecommendedConcurrency == defaultPacerInitialLimit+1 && decMaxBoth.RecommendedDispatchBatch == defaultPacerInitialLimit,
+		"MaxInt64 ReadyTasks + QueuedSpawns=1 + ActiveWorkers=1 failed: %+v", decMaxBoth)
+
+	decMaxActive := eng.evaluate("scope-max-active", PacerInput{
+		ReadyTasks:    math.MaxInt64,
+		ActiveWorkers: 1,
+	}, fixedNow)
+	check(t, decMaxActive.Action == "increase" && decMaxActive.RecommendedConcurrency == defaultPacerInitialLimit+1,
+		"MaxInt64 ReadyTasks + ActiveWorkers=1 failed: %+v", decMaxActive)
+
+	// Direct Fari extreme Int64 boundary tests (cooldown add/sub, dispatch_batch sub).
+	for _, tc := range []struct {
+		name string
+		in   gatesw5.PacerStepIn
+		cur  gatesw5.PacerStateRec
+		want string
+	}{
+		{
+			name: "cooldown_add_max",
+			in:   gatesw5.PacerStepIn{NowUnix: math.MaxInt64, RateLimit429Count: 1, Policy: gatesw5.PacerPolicyRec{CooldownSeconds: 30}},
+			cur:  gatesw5.PacerStateRec{Limit: 4, Initialized: true},
+			want: "decrease",
+		},
+		{
+			name: "cooldown_sub_min",
+			in:   gatesw5.PacerStepIn{NowUnix: math.MinInt64, ReadyTasks: 10},
+			cur:  gatesw5.PacerStateRec{Limit: 4, CooldownUntilUnix: math.MaxInt64, Initialized: true},
+			want: "hold",
+		},
+		{
+			name: "dispatch_sub_min_active",
+			in:   gatesw5.PacerStepIn{NowUnix: 100, ReadyTasks: 10, ActiveWorkers: math.MinInt64},
+			cur:  gatesw5.PacerStateRec{Limit: 4, Initialized: true},
+			want: "increase",
+		},
+	} {
+		out, err := gatesw5.TryEvaluatePacerStep(tc.in, tc.cur)
+		check(t, err == nil && out.Ok && out.Action == tc.want, "direct Fari %s failed: out=%+v err=%v", tc.name, out, err)
+	}
+
+	// 2(b) >256 QuotaBuckets on uninitialized scope must use Go fallback (never hold with concurrency 0 or drop 429 braking).
+	manyBuckets := make([]QuotaBucketSample, 260)
+	for i := range manyBuckets {
+		manyBuckets[i] = QuotaBucketSample{BucketID: fmt.Sprintf("b-%03d", i), RemainingPct: 80.0}
+	}
+	decMany429 := eng.evaluate("scope-many-429", PacerInput{
+		ReadyTasks:        10,
+		ActiveWorkers:     2,
+		RateLimit429Count: 2,
+		QuotaBuckets:      manyBuckets,
+		Policy:            PacerPolicy{MinConcurrency: 2, InitialConcurrency: 8, MaxConcurrency: 16},
+	}, fixedNow)
+	check(t, decMany429.Action == "decrease", ">256 buckets + 429 must decrease, got %+v", decMany429)
+	check(t, decMany429.PreviousConcurrency == 8 && decMany429.RecommendedConcurrency == 4, "expected 8->4 (>=MinConcurrency=2), got %d->%d", decMany429.PreviousConcurrency, decMany429.RecommendedConcurrency)
+	check(t, decMany429.BackoffMs == 1000 && strings.Contains(strings.Join(decMany429.Reasons, ";"), "429_rate_limits=2"), "expected 429 braking preserved, got %+v", decMany429)
+
+	// >256 QuotaBuckets where bucket #259 triggers hard brake.
+	manyBucketsHard := append([]QuotaBucketSample(nil), manyBuckets...)
+	manyBucketsHard[259].RemainingPct = 1.0
+	decManyHard := eng.evaluate("scope-many-hard", PacerInput{
+		ReadyTasks:   10,
+		QuotaBuckets: manyBucketsHard,
+		Policy:       PacerPolicy{MinConcurrency: 2, InitialConcurrency: 8, MaxConcurrency: 16},
+	}, fixedNow)
+	check(t, decManyHard.Action == "pause" && decManyHard.PauseNonCritical && decManyHard.RecommendedConcurrency == 2, "bucket #259 hard floor must pause at MinConcurrency=2, got %+v", decManyHard)
+	check(t, strings.Contains(strings.Join(decManyHard.ThrottledBuckets, ","), "b-259"), "expected b-259 in ThrottledBuckets, got %v", decManyHard.ThrottledBuckets)
+}
+
+func TestGatesW5_GateWitnessPreChecksOver512BeforeRunning(t *testing.T) {
+	runnerCalls := 0
+	eng := NewGateWitnessEngine()
+	eng.CommandRunner = func(_ context.Context, _ []string, _ string, _ time.Duration) (int, string, error) {
+		runnerCalls++
+		return 0, "ok", nil
+	}
+	checks := make([]GateCheckSpec, 513)
+	for i := range checks {
+		checks[i] = GateCheckSpec{Kind: "command", Argv: []string{"true"}}
+	}
+	resp, err := eng.HandleTurn(context.Background(), nil, exthelper.ExecAuthEnvelope{}, exthelper.TurnRequest{
+		Payload: mustJSON(t, GateWitnessPayload{Checks: checks}),
+	})
+	check(t, err != nil && strings.Contains(err.Error(), "512"), "expected >512 limit error, got resp=%+v err=%v", resp, err)
+	check(t, runnerCalls == 0, "expected pre-check to reject >512 checks before running any command, got %d calls", runnerCalls)
 }
