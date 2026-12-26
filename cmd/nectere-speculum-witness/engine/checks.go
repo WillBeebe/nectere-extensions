@@ -8,7 +8,7 @@ import (
 	"time"
 
 	"github.com/WillBeebe/nectere-extensions/cmd/nectere-speculum-witness/engine/internal/speculumw5/speculumcore"
-	"github.com/WillBeebe/nectere/v2/exthelper"
+	"github.com/WillBeebe/nectere/sdk/exthelper"
 )
 
 // ArtifactCheckSpec mirrors helpers.GateCheckSpec for managed executable witness turns.

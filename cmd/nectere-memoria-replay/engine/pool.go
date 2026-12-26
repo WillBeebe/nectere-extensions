@@ -18,7 +18,7 @@ import (
 
 	"github.com/WillBeebe/nectere-extensions/cmd/nectere-memoria-replay/engine/internal/memreplayw5/policy"
 	"github.com/WillBeebe/nectere-extensions/cmd/nectere-memoria-replay/engine/internal/memreplayw5/precision"
-	"github.com/WillBeebe/nectere/v2/exthelper"
+	"github.com/WillBeebe/nectere/sdk/exthelper"
 )
 
 func boundedPolicyArg(s string, maxBytes int) (string, bool, bool) {

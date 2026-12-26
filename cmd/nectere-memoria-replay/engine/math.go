@@ -16,7 +16,7 @@ import (
 
 	"github.com/WillBeebe/nectere-extensions/cmd/nectere-memoria-replay/engine/internal/memreplayw5/bank"
 	"github.com/WillBeebe/nectere-extensions/cmd/nectere-memoria-replay/engine/internal/memreplayw5/precision"
-	"github.com/WillBeebe/nectere/v2/exthelper"
+	"github.com/WillBeebe/nectere/sdk/exthelper"
 )
 
 const (

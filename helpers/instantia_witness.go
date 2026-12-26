@@ -23,7 +23,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/WillBeebe/nectere-extensions/helpers/internal/witnessw5"
-	"github.com/WillBeebe/nectere/v2/exthelper"
+	"github.com/WillBeebe/nectere/sdk/exthelper"
 )
 
 func w5TextBounds(s string, maxBytes int) (bounded string, isEmpty, validUTF8, tooLong bool, byteLen int64) {

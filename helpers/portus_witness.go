@@ -21,7 +21,7 @@ import (
 
 	"github.com/WillBeebe/nectere-extensions/helpers/internal/witnessw5"
 	grant "github.com/WillBeebe/nectere-extensions/internal/portusgrant"
-	"github.com/WillBeebe/nectere/v2/exthelper"
+	"github.com/WillBeebe/nectere/sdk/exthelper"
 	"github.com/WillBeebe/nexum/v3/nex"
 	"github.com/WillBeebe/nexum/v3/portus"
 )

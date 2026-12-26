@@ -14,7 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/WillBeebe/nectere-extensions/cmd/nectere-memoria-replay/engine/internal/memreplayw5/policy"
-	"github.com/WillBeebe/nectere/v2/exthelper"
+	"github.com/WillBeebe/nectere/sdk/exthelper"
 )
 
 func reviewPrereqsMet(submitReview bool, client exthelper.SidecarClient, taskName, reportHash string) (bool, error) {

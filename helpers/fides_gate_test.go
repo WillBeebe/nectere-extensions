@@ -17,7 +17,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/WillBeebe/nectere/v2/exthelper"
+	"github.com/WillBeebe/nectere/sdk/exthelper"
 	"github.com/WillBeebe/nectere/v2/fides"
 	"github.com/WillBeebe/nexum/v3/nex"
 )

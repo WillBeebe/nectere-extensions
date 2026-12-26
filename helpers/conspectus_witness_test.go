@@ -16,7 +16,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/WillBeebe/nectere/v2/exthelper"
+	"github.com/WillBeebe/nectere/sdk/exthelper"
 )
 
 type conspectusFixture struct {

@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/WillBeebe/nectere/v2/exthelper"
+	"github.com/WillBeebe/nectere/sdk/exthelper"
 )
 
 func check(t *testing.T, cond bool, format string, args ...any) {

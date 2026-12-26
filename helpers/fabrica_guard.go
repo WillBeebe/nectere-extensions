@@ -23,7 +23,7 @@ import (
 
 	"github.com/WillBeebe/fabrica"
 	fabricaw5 "github.com/WillBeebe/nectere-extensions/helpers/internal/gatesw5/fabrica"
-	"github.com/WillBeebe/nectere/v2/exthelper"
+	"github.com/WillBeebe/nectere/sdk/exthelper"
 )
 
 func fgStrMeta(s string, maxBytes int) (val string, empty, tooLong, validUTF8 bool) {

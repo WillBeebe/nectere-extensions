@@ -35,14 +35,20 @@ func TestModuleDependencyBoundaries(t *testing.T) {
 	// pull ZERO packages from concordia, catena-kit/*, or legacy nectere v1.
 	cmd := exec.Command("go", "list", "-test", "-deps", "./...")
 	cmd.Dir = ".."
-	cmd.Env = append(os.Environ(), "GOWORK=off")
+	if os.Getenv("GOWORK") == "" {
+		cmd.Env = append(os.Environ(), "GOWORK=off")
+	}
 	out, err := cmd.CombinedOutput()
 	check(t, err == nil, "go list -test -deps ./... failed: %v\n%s", err, out)
 	for _, pkg := range strings.Fields(string(out)) {
 		check(t, pkg != "github.com/WillBeebe/concordia" && !strings.HasPrefix(pkg, "github.com/WillBeebe/concordia/"), "root package graph must NOT import github.com/WillBeebe/concordia (found %q)", pkg)
 		check(t, !strings.HasPrefix(pkg, "github.com/WillBeebe/catena-kit/"), "root package graph must NOT import legacy catena-kit (%q)", pkg)
-		isV1Nectere := pkg == "github.com/WillBeebe/nectere" || (strings.HasPrefix(pkg, "github.com/WillBeebe/nectere/") && !strings.HasPrefix(pkg, "github.com/WillBeebe/nectere/v2/"))
+		isV1Nectere := pkg == "github.com/WillBeebe/nectere" || (strings.HasPrefix(pkg, "github.com/WillBeebe/nectere/") &&
+			!strings.HasPrefix(pkg, "github.com/WillBeebe/nectere/v2/") &&
+			pkg != "github.com/WillBeebe/nectere/sdk" &&
+			!strings.HasPrefix(pkg, "github.com/WillBeebe/nectere/sdk/"))
 		check(t, !isV1Nectere, "root package graph must NOT import v1 nectere (%q)", pkg)
+		check(t, pkg != "github.com/WillBeebe/nectere/v2/exthelper" && !strings.HasPrefix(pkg, "github.com/WillBeebe/nectere/v2/exthelper/"), "root package graph must NOT import v2 exthelper shim (%q)", pkg)
 	}
 
 	// Verify nested concordia sub-module isolates github.com/WillBeebe/concordia with zero replace directives.

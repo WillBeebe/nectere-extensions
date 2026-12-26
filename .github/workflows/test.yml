@@ -60,7 +60,7 @@ jobs:
             echo "Root go.mod unexpectedly requires forbidden module"
             exit 1
           fi
-          if go list -test -deps ./... | grep -E '^github\.com/WillBeebe/(concordia(/|$)|catena-kit/|nectere(/([^v]|v[^2]|v2[^/])|$))'; then
+          if go list -test -deps ./... | grep -Ev '^github\.com/WillBeebe/nectere/(v2|sdk)(/|$)' | grep -E '^github\.com/WillBeebe/(concordia(/|$)|catena-kit/|nectere(/|$))'; then
             echo "Root package graph unexpectedly imports forbidden package"
             exit 1
           fi

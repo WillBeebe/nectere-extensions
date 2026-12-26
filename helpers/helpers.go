@@ -14,7 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/WillBeebe/nectere-extensions/helpers/internal/gatesw5"
-	"github.com/WillBeebe/nectere/v2/exthelper"
+	"github.com/WillBeebe/nectere/sdk/exthelper"
 )
 
 func gatesStrMeta(s string, maxBytes int) (val string, empty, tooLong, validUTF8 bool) {

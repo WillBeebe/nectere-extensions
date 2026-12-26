@@ -17,7 +17,7 @@ import (
 
 	speculumengine "github.com/WillBeebe/nectere-extensions/cmd/nectere-speculum-witness/engine"
 	"github.com/WillBeebe/nectere-extensions/helpers/internal/gatesw5"
-	"github.com/WillBeebe/nectere/v2/exthelper"
+	"github.com/WillBeebe/nectere/sdk/exthelper"
 )
 
 const (

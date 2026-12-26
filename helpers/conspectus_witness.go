@@ -2,7 +2,7 @@ package helpers
 
 import (
 	speculumengine "github.com/WillBeebe/nectere-extensions/cmd/nectere-speculum-witness/engine"
-	"github.com/WillBeebe/nectere/v2/exthelper"
+	"github.com/WillBeebe/nectere/sdk/exthelper"
 )
 
 // Conspectus checkpoint verification is consolidated into the
