@@ -7,7 +7,7 @@ import (
 	"os"
 
 	verifier "github.com/WillBeebe/nectere-extensions/concordia"
-	"github.com/WillBeebe/nectere/v2/exthelper"
+	"github.com/WillBeebe/nectere/sdk/exthelper"
 )
 
 func main() {

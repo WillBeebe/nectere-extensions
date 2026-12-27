@@ -15,7 +15,7 @@ import (
 	"testing"
 
 	"github.com/WillBeebe/concordia"
-	"github.com/WillBeebe/nectere/v2/exthelper"
+	"github.com/WillBeebe/nectere/sdk/exthelper"
 	"github.com/WillBeebe/nexum/v3/nex"
 )
 

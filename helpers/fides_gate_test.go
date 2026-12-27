@@ -1293,3 +1293,133 @@ func TestFidesCLI_FlagsOneshotNDJSONAndDescriptor(t *testing.T) {
 	check(t, desc.Name == "fides-standing-gate" && !desc.MainAgent && desc.Subagent && desc.Hidden && desc.DefaultRole == "verifier" && desc.CommandSpec.Command == "bin/nectere-fides-gate",
 		"unexpected agent.json descriptor: %+v", desc)
 }
+
+func TestFidesGate_OfflineReplayMatrix_ApprovedIncompleteAlteredDisputed(t *testing.T) {
+	eng := NewFidesGateEngine()
+	pinRoot := t.TempDir()
+
+	// 1. Approved evidence.
+	fxOK := fidesNewFixture(t, "google")
+	hOK := fxOK.handoff(t, 1, nex.TaskAccepted, false)
+	okPins, okRecs := fidesMakeBatch(hOK)
+	fidesWritePinFile(t, pinRoot, "pins/ok.json", okPins)
+	okResp := mustTurn(t, eng, nil, exthelper.ExecAuthEnvelope{WorkspaceRoot: pinRoot}, exthelper.TurnRequest{
+		Payload: mustJSON(t, FidesGatePayload{
+			Action:   "evaluate",
+			PinPath:  "pins/ok.json",
+			Receipts: fidesReceiptsWireJSON(t, okRecs),
+			Policy:   &FidesStandingPolicy{MinAccepted: fidesInt64(1), MaxIncomplete: fidesInt64(0), MaxDisputed: fidesInt64(0)},
+		}),
+	})
+	okRes := okResp.Data.(FidesGateResult)
+	check(t, okResp.Action == "admit" && okRes.Passed && okRes.Admitted && !okRes.Dissent, "approved: resp=%+v res=%+v", okResp, okRes)
+	check(t, okRes.Standing != nil && okRes.Standing.Accepted == 1 && okRes.Standing.Incomplete == 0 && okRes.Standing.Disputed == 0, "approved standing: %+v", okRes.Standing)
+
+	// 2. Incomplete evidence (TaskIncomplete handoff rejected when max_incomplete=0, admitted when max_incomplete=1).
+	fxInc := fidesNewFixture(t, "google")
+	hInc := fxInc.handoff(t, 1, nex.TaskIncomplete, false)
+	incPins, incRecs := fidesMakeBatch(hInc)
+	fidesWritePinFile(t, pinRoot, "pins/incomplete.json", incPins)
+
+	incRejResp, incRejErr := eng.HandleTurn(context.Background(), nil, exthelper.ExecAuthEnvelope{WorkspaceRoot: pinRoot}, exthelper.TurnRequest{
+		Payload: mustJSON(t, FidesGatePayload{
+			Action:   "evaluate",
+			PinPath:  "pins/incomplete.json",
+			Receipts: fidesReceiptsWireJSON(t, incRecs),
+			Policy:   &FidesStandingPolicy{MaxIncomplete: fidesInt64(0)},
+		}),
+	})
+	incRejRes := incRejResp.Data.(FidesGateResult)
+	check(t, incRejErr != nil && incRejResp.Action == "reject" && !incRejRes.Admitted && incRejRes.Dissent, "incomplete reject: resp=%+v err=%v", incRejResp, incRejErr)
+	check(t, incRejRes.Standing != nil && incRejRes.Standing.Incomplete == 1, "incomplete standing: %+v", incRejRes.Standing)
+	check(t, strings.Contains(incRejErr.Error(), "incomplete=1 > max_incomplete=0"), "incomplete refusal reason: %v", incRejErr)
+
+	incAdmResp := mustTurn(t, eng, nil, exthelper.ExecAuthEnvelope{WorkspaceRoot: pinRoot}, exthelper.TurnRequest{
+		Payload: mustJSON(t, FidesGatePayload{
+			Action:   "evaluate",
+			PinPath:  "pins/incomplete.json",
+			Receipts: fidesReceiptsWireJSON(t, incRecs),
+			Policy:   &FidesStandingPolicy{MaxIncomplete: fidesInt64(1)},
+		}),
+	})
+	check(t, incAdmResp.Action == "admit" && incAdmResp.Data.(FidesGateResult).Standing.Incomplete == 1, "incomplete admit: %+v", incAdmResp)
+
+	// Incomplete receipt batch (missing a pinned handoff) also fails closed without standing.
+	fxExtra := fidesNewFixture(t, "anthropic")
+	hExtra := fxExtra.handoff(t, 1, nex.TaskAccepted, false)
+	missingPins, _ := fidesMakeBatch(hOK, hExtra)
+	fidesWritePinFile(t, pinRoot, "pins/missing-handoff.json", missingPins)
+	missResp, missErr := eng.HandleTurn(context.Background(), nil, exthelper.ExecAuthEnvelope{WorkspaceRoot: pinRoot}, exthelper.TurnRequest{
+		Payload: mustJSON(t, FidesGatePayload{
+			Action:   "evaluate",
+			PinPath:  "pins/missing-handoff.json",
+			Receipts: fidesReceiptsWireJSON(t, okRecs),
+		}),
+	})
+	check(t, missErr != nil && missResp.Action == "reject" && missResp.Data.(FidesGateResult).Standing == nil, "missing handoff: resp=%+v err=%v", missResp, missErr)
+
+	// 3. Altered evidence (tampered handoff review AND tampered signed publication).
+	altHandoff := hOK
+	altHandoff.Transcript.Stages = slices.Clone(hOK.Transcript.Stages)
+	altHandoff.Transcript.Stages[0].Reviews = slices.Clone(hOK.Transcript.Stages[0].Reviews)
+	altHandoff.Transcript.Stages[0].Reviews[0].Approve = false
+	_, altRecs := fidesMakeBatch(altHandoff)
+	altResp, altErr := eng.HandleTurn(context.Background(), nil, exthelper.ExecAuthEnvelope{WorkspaceRoot: pinRoot}, exthelper.TurnRequest{
+		Payload: mustJSON(t, FidesGatePayload{
+			Action:   "evaluate",
+			PinPath:  "pins/ok.json",
+			Receipts: fidesReceiptsWireJSON(t, altRecs),
+		}),
+	})
+	check(t, altErr != nil && altResp.Action == "reject" && altResp.Data.(FidesGateResult).Standing == nil, "altered handoff: resp=%+v err=%v", altResp, altErr)
+
+	baseStanding, sErr := fides.ComputeStanding(okPins, okRecs)
+	check(t, sErr == nil, "ComputeStanding: %v", sErr)
+	pub, pErr := fides.SignStanding(baseStanding, fxOK.worker.key, time.Unix(1800000000, 0))
+	check(t, pErr == nil, "SignStanding: %v", pErr)
+	badPub := pub
+	badPub.Signature = slices.Clone(pub.Signature)
+	badPub.Signature[0] ^= 0xff
+	pubResp, pubErr := eng.HandleTurn(context.Background(), nil, exthelper.ExecAuthEnvelope{WorkspaceRoot: pinRoot}, exthelper.TurnRequest{
+		Payload: mustJSON(t, FidesGatePayload{
+			Action:      "evaluate",
+			PinPath:     "pins/ok.json",
+			Receipts:    fidesReceiptsWireJSON(t, okRecs),
+			Publication: mustJSON(t, badPub),
+			Policy:      &FidesStandingPolicy{RequirePublication: true},
+		}),
+	})
+	check(t, pubErr != nil && pubResp.Action == "reject" && pubResp.Data.(FidesGateResult).Standing == nil, "altered publication: resp=%+v err=%v", pubResp, pubErr)
+
+	// 4. Disputed evidence (AppealRemand rejected at max_disputed=0 with exact refusal reason; admitted at max_disputed=1 without leaking dispute text).
+	ac, proof, head := fidesTestAppeal(t, hOK, nex.AppealRemand)
+	dispPins, dispRecs := fidesMakeBatch(hOK)
+	dispPins.Appeals = []fides.AppealPin{{Case: ac, Head: head}}
+	dispRecs.Appeals = []nex.AppealProof{proof}
+	fidesWritePinFile(t, pinRoot, "pins/disputed-matrix.json", dispPins)
+
+	dispRejResp, dispRejErr := eng.HandleTurn(context.Background(), nil, exthelper.ExecAuthEnvelope{WorkspaceRoot: pinRoot}, exthelper.TurnRequest{
+		Payload: mustJSON(t, FidesGatePayload{
+			Action:   "evaluate",
+			PinPath:  "pins/disputed-matrix.json",
+			Receipts: fidesReceiptsWireJSON(t, dispRecs),
+			Policy:   &FidesStandingPolicy{MaxDisputed: fidesInt64(0)},
+		}),
+	})
+	dispRejRes := dispRejResp.Data.(FidesGateResult)
+	check(t, dispRejErr != nil && dispRejResp.Action == "reject" && !dispRejRes.Admitted && dispRejRes.Dissent, "disputed reject: resp=%+v err=%v", dispRejResp, dispRejErr)
+	check(t, dispRejRes.Standing != nil && dispRejRes.Standing.Disputed == 1, "disputed standing: %+v", dispRejRes.Standing)
+	check(t, strings.Contains(dispRejErr.Error(), "disputed=1 > max_disputed=0"), "disputed refusal reason: %v", dispRejErr)
+
+	dispAdmResp := mustTurn(t, eng, nil, exthelper.ExecAuthEnvelope{WorkspaceRoot: pinRoot}, exthelper.TurnRequest{
+		Payload: mustJSON(t, FidesGatePayload{
+			Action:   "evaluate",
+			PinPath:  "pins/disputed-matrix.json",
+			Receipts: fidesReceiptsWireJSON(t, dispRecs),
+			Policy:   &FidesStandingPolicy{MaxDisputed: fidesInt64(1)},
+		}),
+	})
+	check(t, dispAdmResp.Action == "admit" && dispAdmResp.Data.(FidesGateResult).Standing.Disputed == 1, "disputed admit: %+v", dispAdmResp)
+	rawDisp := string(mustJSON(t, dispAdmResp))
+	check(t, !strings.Contains(rawDisp, "Confidential dispute") && !strings.Contains(rawDisp, "Secret rationale"), "disputed output leaked private text")
+}

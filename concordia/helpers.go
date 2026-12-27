@@ -12,7 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/WillBeebe/nectere-extensions/concordia/internal/concordiaw5"
-	"github.com/WillBeebe/nectere/v2/exthelper"
+	"github.com/WillBeebe/nectere/sdk/exthelper"
 )
 
 // GateCheckSpec describes one deterministic pass/fail verification check.

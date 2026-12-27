@@ -49,15 +49,21 @@ func TestModuleDependencyBoundaries(t *testing.T) {
 			!strings.HasPrefix(pkg, "github.com/WillBeebe/nectere/sdk/"))
 		check(t, !isV1Nectere, "root package graph must NOT import v1 nectere (%q)", pkg)
 		check(t, pkg != "github.com/WillBeebe/nectere/v2/exthelper" && !strings.HasPrefix(pkg, "github.com/WillBeebe/nectere/v2/exthelper/"), "root package graph must NOT import v2 exthelper shim (%q)", pkg)
+		if pkg == "github.com/WillBeebe/nectere/v2" || strings.HasPrefix(pkg, "github.com/WillBeebe/nectere/v2/") {
+			basePkg := strings.TrimSuffix(pkg, ".test")
+			check(t, basePkg == "github.com/WillBeebe/nectere/v2/fides", "root package graph may import ONLY github.com/WillBeebe/nectere/v2/fides from nectere/v2 (found %q)", pkg)
+		}
 	}
 
-	// Verify nested concordia sub-module isolates github.com/WillBeebe/concordia with zero replace directives.
+	// Verify nested concordia sub-module isolates github.com/WillBeebe/concordia on nectere/sdk with zero nectere/v2 or replace directives.
 	concordiaGoMod, err := os.ReadFile(filepath.Join("..", "concordia", "go.mod"))
 	check(t, err == nil, "read concordia/go.mod: %v", err)
 	cText := string(concordiaGoMod)
 	check(t, strings.Contains(cText, "module github.com/WillBeebe/nectere-extensions/concordia"), "unexpected concordia module path:\n%s", cText)
 	check(t, strings.Contains(cText, "github.com/WillBeebe/concordia "), "concordia/go.mod missing concordia dep:\n%s", cText)
-	check(t, strings.Contains(cText, "github.com/WillBeebe/nectere/v2 "), "concordia/go.mod missing nectere/v2 dep:\n%s", cText)
+	check(t, strings.Contains(cText, "github.com/WillBeebe/nectere/sdk v0.1.0"), "concordia/go.mod missing nectere/sdk dep:\n%s", cText)
+	check(t, !strings.Contains(cText, "github.com/WillBeebe/nectere/v2"), "concordia/go.mod must NOT depend on nectere/v2:\n%s", cText)
+	check(t, !strings.Contains(cText, "github.com/WillBeebe/nectere v"), "concordia/go.mod must NOT depend on v1 nectere:\n%s", cText)
 	check(t, !strings.Contains(cText, "\nreplace ") && !strings.Contains(cText, "\nreplace("), "concordia/go.mod must not contain replace directives:\n%s", cText)
 
 	// Verify build.sh uses zero Python.

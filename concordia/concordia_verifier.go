@@ -17,7 +17,7 @@ import (
 
 	"github.com/WillBeebe/concordia"
 	"github.com/WillBeebe/nectere-extensions/concordia/internal/concordiaw5"
-	"github.com/WillBeebe/nectere/v2/exthelper"
+	"github.com/WillBeebe/nectere/sdk/exthelper"
 )
 
 const (
