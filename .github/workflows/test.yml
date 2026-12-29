@@ -1,7 +1,4 @@
 name: test
-          # The dependency guard runs "go list -m all" with GOPROXY=off, so the
-          # whole module graph has to be in the cache first.
-          go -C concordia mod download all
 
 on:
   push:
@@ -70,6 +67,9 @@ jobs:
 
       - name: Vet, test, and build isolated concordia sub-module
         run: |
+          # The dependency guard runs "go list -m all" with GOPROXY=off, so the
+          # whole module graph has to be in the cache first.
+          go -C concordia mod download all
           go -C concordia vet -mod=readonly ./...
           go -C concordia test -mod=readonly -race -count=1 ./...
           go -C concordia build -mod=readonly ./...
