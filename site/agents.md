@@ -9,7 +9,7 @@ Signed helper binaries, specialist agent profiles, and skills for Nectere swarms
 
 ## Test and vet
 
-Requires Go 1.26 or newer.
+Requires Go 1.27 or newer.
 
 ```sh
 git clone https://github.com/WillBeebe/nectere-extensions.git

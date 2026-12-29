@@ -1,6 +1,6 @@
 module github.com/WillBeebe/nectere-extensions
 
-go 1.26.0
+go 1.27.0
 
 require (
 	github.com/WillBeebe/fabrica v0.2.0
