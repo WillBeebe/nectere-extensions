@@ -1,4 +1,7 @@
 name: test
+          # The dependency guard runs "go list -m all" with GOPROXY=off, so the
+          # whole module graph has to be in the cache first.
+          go -C concordia mod download all
 
 on:
   push:
