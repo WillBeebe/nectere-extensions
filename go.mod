@@ -5,7 +5,7 @@ go 1.26.0
 require (
 	github.com/WillBeebe/fabrica v0.2.0
 	github.com/WillBeebe/nectere/sdk v0.1.0
-	github.com/WillBeebe/nectere/v2 v2.8.1
+	github.com/WillBeebe/nectere/v2 v2.8.2
 	github.com/WillBeebe/nexum/v3 v3.12.1
 	github.com/WillBeebe/speculum v0.3.1
 )
