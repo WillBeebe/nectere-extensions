@@ -4,8 +4,6 @@ package formapolicy
 import (
 	f5json "encoding/json"
 	f5fmt "fmt"
-	f5math "math"
-	f5bits "math/bits"
 	f5strings "strings"
 	f5utf8 "unicode/utf8"
 )
@@ -34,11 +32,14 @@ type F5Unit struct{}
 const f5MaxCallDepth = 16
 
 func f5AssertDepth(depth int) int {
-	next := depth + 1
-	if next > f5MaxCallDepth {
-		panic(F5TrapError{Code: "F5-BOUND", Message: f5fmt.Sprintf("call depth %d exceeds MaxCallDepth %d", next, f5MaxCallDepth)})
+	if depth >= f5MaxCallDepth {
+		f5TrapDepth(depth + 1)
 	}
-	return next
+	return depth + 1
+}
+
+func f5TrapDepth(depth int) {
+	panic(F5TrapError{Code: "F5-BOUND", Message: f5fmt.Sprintf("call depth %d exceeds MaxCallDepth %d", depth, f5MaxCallDepth)})
 }
 
 type F5Option[T any] struct {
@@ -75,212 +76,12 @@ func (o *F5Option[T]) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-func f5CheckFloat64(v float64, nanPol, infPol string) float64 {
-	if f5math.IsNaN(v) {
-		switch nanPol {
-		case "canonical":
-			return f5math.Float64frombits(0x7ff8000000000000)
-		case "allow":
-			return v
-		default:
-			panic(F5TrapError{Code: "F5-FLOAT", Message: "NaN rejected by Float64Policy"})
-		}
+func f5AddU64(a, b uint64) uint64 {
+	s := a + b
+	if s < a {
+		panic(F5TrapError{Code: "F5-BOUND", Message: "unsigned integer add overflow"})
 	}
-	if f5math.IsInf(v, 0) && infPol != "allow" {
-		panic(F5TrapError{Code: "F5-FLOAT", Message: "Inf rejected by Float64Policy"})
-	}
-	return v
-}
-
-func f5SignedRange[T ~int8 | ~int16 | ~int32 | ~int64]() (int64, int64) {
-	switch any(T(0)).(type) {
-	case int8:
-		return f5math.MinInt8, f5math.MaxInt8
-	case int16:
-		return f5math.MinInt16, f5math.MaxInt16
-	case int32:
-		return f5math.MinInt32, f5math.MaxInt32
-	default:
-		return f5math.MinInt64, f5math.MaxInt64
-	}
-}
-
-func f5UIntMax[T ~uint8 | ~uint16 | ~uint32 | ~uint64]() uint64 {
-	switch any(T(0)).(type) {
-	case uint8:
-		return f5math.MaxUint8
-	case uint16:
-		return f5math.MaxUint16
-	case uint32:
-		return f5math.MaxUint32
-	default:
-		return f5math.MaxUint64
-	}
-}
-
-func f5SignedNeg[T ~int8 | ~int16 | ~int32 | ~int64](v T, pol string) T {
-	minV, maxV := f5SignedRange[T]()
-	if int64(v) == minV {
-		if pol == "saturating" {
-			return T(maxV)
-		}
-		panic(F5TrapError{Code: "F5-BOUND", Message: "signed negation overflow"})
-	}
-	return -v
-}
-
-func f5SignedAbs[T ~int8 | ~int16 | ~int32 | ~int64](v T, pol string) T {
-	if v < 0 {
-		return f5SignedNeg(v, pol)
-	}
-	return v
-}
-
-func f5ShiftOp[T ~int8 | ~int16 | ~int32 | ~int64 | ~uint8 | ~uint16 | ~uint32 | ~uint64](v T, sh int64, bw int, op string) T {
-	if sh < 0 || sh >= int64(bw) {
-		panic(F5TrapError{Code: "F5-BOUND", Message: f5fmt.Sprintf("shift %d out of range [0, %d)", sh, bw)})
-	}
-	if op == "shl" {
-		return v << uint(sh)
-	}
-	return v >> uint(sh)
-}
-
-func f5SignedBinOp[T ~int8 | ~int16 | ~int32 | ~int64](op string, a, b T, pol string) T {
-	minV, maxV := f5SignedRange[T]()
-	ai, bi := int64(a), int64(b)
-	var res int64
-	overflow := false
-	switch op {
-	case "add":
-		if (bi > 0 && ai > maxV-bi) || (bi < 0 && ai < minV-bi) {
-			overflow = true
-			if ai > 0 {
-				res = maxV
-			} else {
-				res = minV
-			}
-		} else {
-			res = ai + bi
-		}
-	case "sub":
-		if (bi < 0 && ai > maxV+bi) || (bi > 0 && ai < minV+bi) {
-			overflow = true
-			if ai >= 0 {
-				res = maxV
-			} else {
-				res = minV
-			}
-		} else {
-			res = ai - bi
-		}
-	case "mul":
-		if ai != 0 && bi != 0 {
-			if ai == minV && bi == -1 || bi == minV && ai == -1 {
-				overflow = true
-				res = maxV
-			} else {
-				hi, lo := f5bits.Mul64(uint64(absInt64(ai)), uint64(absInt64(bi)))
-				neg := (ai < 0) != (bi < 0)
-				if hi != 0 || (!neg && lo > uint64(maxV)) || (neg && lo > uint64(maxV)+1) {
-					overflow = true
-					if neg {
-						res = minV
-					} else {
-						res = maxV
-					}
-				} else if neg {
-					res = -int64(lo)
-				} else {
-					res = int64(lo)
-				}
-			}
-		}
-	case "div":
-		if bi == 0 {
-			panic(F5TrapError{Code: "F5-BOUND", Message: "division by zero"})
-		}
-		if ai == minV && bi == -1 {
-			overflow = true
-			res = maxV
-		} else {
-			res = ai / bi
-		}
-	case "mod":
-		if bi == 0 {
-			panic(F5TrapError{Code: "F5-BOUND", Message: "modulo by zero"})
-		}
-		if ai == minV && bi == -1 {
-			overflow = true
-			res = 0
-		} else {
-			res = ai % bi
-		}
-	}
-	if overflow {
-		if pol == "saturating" {
-			return T(res)
-		}
-		panic(F5TrapError{Code: "F5-BOUND", Message: f5fmt.Sprintf("signed integer %s overflow", op)})
-	}
-	return T(res)
-}
-
-func absInt64(x int64) uint64 {
-	if x < 0 {
-		return uint64(-(x + 1)) + 1
-	}
-	return uint64(x)
-}
-
-func f5UIntBinOp[T ~uint8 | ~uint16 | ~uint32 | ~uint64](op string, a, b T, pol string) T {
-	maxV := f5UIntMax[T]()
-	au, bu := uint64(a), uint64(b)
-	var res uint64
-	overflow := false
-	switch op {
-	case "add":
-		sum, c := f5bits.Add64(au, bu, 0)
-		if c != 0 || sum > maxV {
-			overflow = true
-			res = maxV
-		} else {
-			res = sum
-		}
-	case "sub":
-		diff, br := f5bits.Sub64(au, bu, 0)
-		if br != 0 {
-			overflow = true
-			res = 0
-		} else {
-			res = diff
-		}
-	case "mul":
-		hi, lo := f5bits.Mul64(au, bu)
-		if hi != 0 || lo > maxV {
-			overflow = true
-			res = maxV
-		} else {
-			res = lo
-		}
-	case "div":
-		if bu == 0 {
-			panic(F5TrapError{Code: "F5-BOUND", Message: "division by zero"})
-		}
-		res = au / bu
-	case "mod":
-		if bu == 0 {
-			panic(F5TrapError{Code: "F5-BOUND", Message: "modulo by zero"})
-		}
-		res = au % bu
-	}
-	if overflow {
-		if pol == "saturating" {
-			return T(res)
-		}
-		panic(F5TrapError{Code: "F5-BOUND", Message: f5fmt.Sprintf("unsigned integer %s overflow", op)})
-	}
-	return T(res)
+	return s
 }
 
 type FormaPolicyErr struct {
@@ -359,17 +160,7 @@ func f5Valid_8(v string) error {
 	return nil
 }
 
-func f5Cmp_14(a, b uint8) int {
-	if a < b {
-		return -1
-	}
-	if a > b {
-		return 1
-	}
-	return 0
-}
-
-func f5Valid_20(v string) error {
+func f5Valid_19(v string) error {
 	if !f5utf8.ValidString(v) {
 		return f5fmt.Errorf("invalid UTF-8 string")
 	}
@@ -380,19 +171,7 @@ func f5Valid_20(v string) error {
 	return nil
 }
 
-func f5Cmp_26(a, b uint64) int {
-	if a < b {
-		return -1
-	}
-	if a > b {
-		return 1
-	}
-	return 0
-}
-
-func f5Eq_27(a, b uint64) bool { return f5Cmp_26(a, b) == 0 }
-
-func f5Valid_47(v string) error {
+func f5Valid_44(v string) error {
 	if !f5utf8.ValidString(v) {
 		return f5fmt.Errorf("invalid UTF-8 string")
 	}
@@ -403,7 +182,7 @@ func f5Valid_47(v string) error {
 	return nil
 }
 
-func f5Valid_48(v string) error {
+func f5Valid_45(v string) error {
 	if !f5utf8.ValidString(v) {
 		return f5fmt.Errorf("invalid UTF-8 string")
 	}
@@ -414,12 +193,12 @@ func f5Valid_48(v string) error {
 	return nil
 }
 
-func f5Valid_49(v []string) error {
+func f5Valid_46(v []string) error {
 	if uint64(len(v)) > 16 {
 		return f5fmt.Errorf("seq length %d exceeds max 16", len(v))
 	}
 	for _, item := range v {
-		if err := f5Valid_20(item); err != nil {
+		if err := f5Valid_19(item); err != nil {
 			return err
 		}
 	}
@@ -427,70 +206,48 @@ func f5Valid_49(v []string) error {
 	return nil
 }
 
-func f5Valid_46(v FormaRecipeIn) error {
-	if err := f5Valid_20(v.Schema); err != nil {
+func f5Valid_43(v FormaRecipeIn) error {
+	if err := f5Valid_19(v.Schema); err != nil {
 		return err
 	}
-	if err := f5Valid_20(v.SourceSha256); err != nil {
+	if err := f5Valid_19(v.SourceSha256); err != nil {
 		return err
 	}
-	if err := f5Valid_47(v.GoVersion); err != nil {
+	if err := f5Valid_44(v.GoVersion); err != nil {
 		return err
 	}
-	if err := f5Valid_48(v.Goos); err != nil {
+	if err := f5Valid_45(v.Goos); err != nil {
 		return err
 	}
-	if err := f5Valid_48(v.Goarch); err != nil {
+	if err := f5Valid_45(v.Goarch); err != nil {
 		return err
 	}
-	if err := f5Valid_48(v.Goamd64); err != nil {
+	if err := f5Valid_45(v.Goamd64); err != nil {
 		return err
 	}
-	if err := f5Valid_49(v.BuildFlags); err != nil {
-		return err
-	}
-	_ = v
-	return nil
-}
-
-func f5Cmp_150(a, b int64) int {
-	if a < b {
-		return -1
-	}
-	if a > b {
-		return 1
-	}
-	return 0
-}
-
-func f5Valid_160(v FormaPostIn) error {
-	if err := f5Valid_46(v.Recipe); err != nil {
-		return err
-	}
-	if err := f5Valid_20(v.ActualDigest); err != nil {
-		return err
-	}
-	if err := f5Valid_20(v.ExpectedDigest); err != nil {
-		return err
-	}
-	if err := f5Valid_20(v.ExpectedSource); err != nil {
+	if err := f5Valid_46(v.BuildFlags); err != nil {
 		return err
 	}
 	_ = v
 	return nil
 }
 
-func f5Cmp_226(a, b bool) int {
-	if a == b {
-		return 0
+func f5Valid_156(v FormaPostIn) error {
+	if err := f5Valid_43(v.Recipe); err != nil {
+		return err
 	}
-	if !a {
-		return -1
+	if err := f5Valid_19(v.ActualDigest); err != nil {
+		return err
 	}
-	return 1
+	if err := f5Valid_19(v.ExpectedDigest); err != nil {
+		return err
+	}
+	if err := f5Valid_19(v.ExpectedSource); err != nil {
+		return err
+	}
+	_ = v
+	return nil
 }
-
-func f5Eq_227(a, b bool) bool { return f5Cmp_226(a, b) == 0 }
 
 func f5Impl_forma_recipe_schema(f5Depth int) string {
 	f5Depth = f5AssertDepth(f5Depth)
@@ -611,20 +368,20 @@ func f5Impl_is_lower_hex_b(f5Depth int, v_b_10 uint8) bool {
 	_ = _tmp_12
 	var _tmp_13 bool
 	_ = _tmp_13
-	_tmp_13 = f5Cmp_14(v_b_10, uint8(48)) >= 0
+	_tmp_13 = (v_b_10 >= uint8(48))
 	if _tmp_13 {
-		_tmp_12 = f5Cmp_14(v_b_10, uint8(57)) <= 0
+		_tmp_12 = (v_b_10 <= uint8(57))
 	} else {
 		_tmp_12 = false
 	}
 	if _tmp_12 {
 		_f5Ret_11 = true
 	} else {
-		var _tmp_15 bool
-		_ = _tmp_15
-		_tmp_15 = f5Cmp_14(v_b_10, uint8(97)) >= 0
-		if _tmp_15 {
-			_f5Ret_11 = f5Cmp_14(v_b_10, uint8(102)) <= 0
+		var _tmp_14 bool
+		_ = _tmp_14
+		_tmp_14 = (v_b_10 >= uint8(97))
+		if _tmp_14 {
+			_f5Ret_11 = (v_b_10 <= uint8(102))
 		} else {
 			_f5Ret_11 = false
 		}
@@ -636,537 +393,537 @@ func fn_is_lower_hex_b(v_b_10 uint8) bool {
 	return f5Impl_is_lower_hex_b(0, v_b_10)
 }
 
-func f5Impl_is_hex64(f5Depth int, v_s_16 string, v_empty_17 bool, v_too_long_18 bool, v_utf8_ok_19 bool) bool {
+func f5Impl_is_hex64(f5Depth int, v_s_15 string, v_empty_16 bool, v_too_long_17 bool, v_utf8_ok_18 bool) bool {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	_ = v_s_16
-	if err := f5Valid_20(v_s_16); err != nil {
+	_ = v_s_15
+	if err := f5Valid_19(v_s_15); err != nil {
 		panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
 	}
-	_ = v_empty_17
-	_ = v_too_long_18
-	_ = v_utf8_ok_19
-	var _f5Ret_21 bool
+	_ = v_empty_16
+	_ = v_too_long_17
+	_ = v_utf8_ok_18
+	var _f5Ret_20 bool
 	{
+		var _tmp_21 bool
+		_ = _tmp_21
 		var _tmp_22 bool
 		_ = _tmp_22
 		var _tmp_23 bool
 		_ = _tmp_23
-		var _tmp_24 bool
-		_ = _tmp_24
-		if v_empty_17 {
-			_tmp_24 = true
-		} else {
-			_tmp_24 = v_too_long_18
-		}
-		if _tmp_24 {
+		if v_empty_16 {
 			_tmp_23 = true
 		} else {
-			_tmp_23 = !v_utf8_ok_19
+			_tmp_23 = v_too_long_17
 		}
 		if _tmp_23 {
 			_tmp_22 = true
 		} else {
-			var _tmp_25 uint64
-			_ = _tmp_25
-			_tmp_25 = uint64(len(v_s_16))
-			_tmp_22 = !f5Eq_27(_tmp_25, uint64(64))
+			_tmp_22 = !v_utf8_ok_18
 		}
 		if _tmp_22 {
-			var _retV_28 bool = false
-			return _retV_28
+			_tmp_21 = true
+		} else {
+			var _tmp_24 uint64
+			_ = _tmp_24
+			_tmp_24 = uint64(len(v_s_15))
+			_tmp_21 = (_tmp_24 != uint64(64))
+		}
+		if _tmp_21 {
+			var _retV_25 bool = false
+			return _retV_25
 		}
 		{
-			var v_i_29 uint64 = uint64(0)
-			_ = v_i_29
-			var _repRes_31 bool = (*new(bool))
-			_repBrk_32 := false
-		f5Loop_30:
-			for _rIter_33 := uint64(0); _rIter_33 < uint64(65); _rIter_33++ {
-				var _tmp_34 F5Unit
-				_ = _tmp_34
+			var v_i_26 uint64 = uint64(0)
+			_ = v_i_26
+			var _repRes_28 bool = (*new(bool))
+			_repBrk_29 := false
+		f5Loop_27:
+			for _rIter_30 := uint64(0); _rIter_30 < uint64(65); _rIter_30++ {
+				var _tmp_31 F5Unit
+				_ = _tmp_31
 				{
-					var v_ci_35 uint64 = v_i_29
-					_ = v_ci_35
-					var _tmp_36 bool
+					var v_ci_32 uint64 = v_i_26
+					_ = v_ci_32
+					var _tmp_33 bool
+					_ = _tmp_33
+					_tmp_33 = (v_ci_32 >= uint64(64))
+					if _tmp_33 {
+						var _tmp_34 bool
+						_ = _tmp_34
+						_repRes_28 = true
+						_repBrk_29 = true
+						break f5Loop_27
+					}
+					var _tmp_35 uint8
+					_ = _tmp_35
+					var _tmp_36 F5Option[uint8]
 					_ = _tmp_36
-					_tmp_36 = f5Cmp_26(v_ci_35, uint64(64)) >= 0
-					if _tmp_36 {
-						var _tmp_37 bool
-						_ = _tmp_37
-						_repRes_31 = true
-						_repBrk_32 = true
-						break f5Loop_30
+					if uint64(v_ci_32) < uint64(len(v_s_15)) {
+						_tmp_36 = F5Option[uint8]{Some: true, Val: v_s_15[v_ci_32]}
+					} else {
+						_tmp_36 = F5Option[uint8]{Some: false}
 					}
-					var _tmp_38 uint8
+					if _tmp_36.Some {
+						_tmp_35 = _tmp_36.Val
+					} else {
+						_tmp_35 = uint8(0)
+					}
+					var v_b_37 uint8 = _tmp_35
+					_ = v_b_37
+					var _tmp_38 bool
 					_ = _tmp_38
-					var _tmp_39 F5Option[uint8]
+					var _tmp_39 bool
 					_ = _tmp_39
-					if uint64(v_ci_35) < uint64(len(v_s_16)) {
-						_tmp_39 = F5Option[uint8]{Some: true, Val: v_s_16[v_ci_35]}
-					} else {
-						_tmp_39 = F5Option[uint8]{Some: false}
+					_tmp_39 = f5Impl_is_lower_hex_b(f5Depth, v_b_37)
+					_tmp_38 = !_tmp_39
+					if _tmp_38 {
+						var _tmp_40 bool
+						_ = _tmp_40
+						_repRes_28 = false
+						_repBrk_29 = true
+						break f5Loop_27
 					}
-					if _tmp_39.Some {
-						_tmp_38 = _tmp_39.Val
-					} else {
-						_tmp_38 = uint8(0)
-					}
-					var v_b_40 uint8 = _tmp_38
-					_ = v_b_40
-					var _tmp_41 bool
+					var _tmp_41 uint64
 					_ = _tmp_41
-					var _tmp_42 bool
-					_ = _tmp_42
-					_tmp_42 = f5Impl_is_lower_hex_b(f5Depth, v_b_40)
-					_tmp_41 = !_tmp_42
-					if _tmp_41 {
-						var _tmp_43 bool
-						_ = _tmp_43
-						_repRes_31 = false
-						_repBrk_32 = true
-						break f5Loop_30
-					}
-					var _tmp_44 uint64
-					_ = _tmp_44
-					_tmp_44 = f5UIntBinOp("add", v_ci_35, uint64(1), "checked")
-					v_i_29 = _tmp_44
-					continue f5Loop_30
+					_tmp_41 = f5AddU64(v_ci_32, uint64(1))
+					v_i_26 = _tmp_41
+					continue f5Loop_27
 				}
 			}
-			if !_repBrk_32 {
+			if !_repBrk_29 {
 				panic(F5TrapError{Code: "F5-BOUND", Message: "repeat loop exceeded MaxIters without break"})
 			}
-			_f5Ret_21 = _repRes_31
+			_f5Ret_20 = _repRes_28
 		}
 	}
-	return _f5Ret_21
+	return _f5Ret_20
 }
 
-func fn_is_hex64(v_s_16 string, v_empty_17 bool, v_too_long_18 bool, v_utf8_ok_19 bool) bool {
-	return f5Impl_is_hex64(0, v_s_16, v_empty_17, v_too_long_18, v_utf8_ok_19)
+func fn_is_hex64(v_s_15 string, v_empty_16 bool, v_too_long_17 bool, v_utf8_ok_18 bool) bool {
+	return f5Impl_is_hex64(0, v_s_15, v_empty_16, v_too_long_17, v_utf8_ok_18)
 }
 
-func f5Impl_validate_forma_recipe(f5Depth int, v_r_45 FormaRecipeIn) FormaPolicyErr {
+func f5Impl_validate_forma_recipe(f5Depth int, v_r_42 FormaRecipeIn) FormaPolicyErr {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	_ = v_r_45
-	if err := f5Valid_46(v_r_45); err != nil {
+	_ = v_r_42
+	if err := f5Valid_43(v_r_42); err != nil {
 		panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
 	}
-	var _f5Ret_50 FormaPolicyErr
+	var _f5Ret_47 FormaPolicyErr
 	{
+		var _tmp_48 bool
+		_ = _tmp_48
+		var _tmp_49 bool
+		_ = _tmp_49
+		var _tmp_50 bool
+		_ = _tmp_50
 		var _tmp_51 bool
 		_ = _tmp_51
-		var _tmp_52 bool
-		_ = _tmp_52
-		var _tmp_53 bool
-		_ = _tmp_53
-		var _tmp_54 bool
-		_ = _tmp_54
-		_tmp_54 = v_r_45.SchemaEmpty
-		if _tmp_54 {
-			_tmp_53 = true
-		} else {
-			_tmp_53 = v_r_45.SchemaTooLong
-		}
-		if _tmp_53 {
-			_tmp_52 = true
-		} else {
-			var _tmp_55 bool
-			_ = _tmp_55
-			_tmp_55 = v_r_45.SchemaUtf8Ok
-			_tmp_52 = !_tmp_55
-		}
-		if _tmp_52 {
-			_tmp_51 = true
-		} else {
-			var _tmp_56 bool
-			_ = _tmp_56
-			var _tmp_57 string
-			_ = _tmp_57
-			_tmp_57 = v_r_45.Schema
-			_tmp_56 = (_tmp_57 == "forma.recipe/v1")
-			_tmp_51 = !_tmp_56
-		}
+		_tmp_51 = v_r_42.SchemaEmpty
 		if _tmp_51 {
-			var _tmp_58 FormaPolicyErr
-			_ = _tmp_58
-			_tmp_58 = f5Impl_err_forma(f5Depth, "schema", "forma.recipe/v1: schema mismatch")
-			var _retV_59 FormaPolicyErr = _tmp_58
-			return _retV_59
+			_tmp_50 = true
+		} else {
+			_tmp_50 = v_r_42.SchemaTooLong
 		}
+		if _tmp_50 {
+			_tmp_49 = true
+		} else {
+			var _tmp_52 bool
+			_ = _tmp_52
+			_tmp_52 = v_r_42.SchemaUtf8Ok
+			_tmp_49 = !_tmp_52
+		}
+		if _tmp_49 {
+			_tmp_48 = true
+		} else {
+			var _tmp_53 bool
+			_ = _tmp_53
+			var _tmp_54 string
+			_ = _tmp_54
+			_tmp_54 = v_r_42.Schema
+			_tmp_53 = (_tmp_54 == "forma.recipe/v1")
+			_tmp_48 = !_tmp_53
+		}
+		if _tmp_48 {
+			var _tmp_55 FormaPolicyErr
+			_ = _tmp_55
+			_tmp_55 = f5Impl_err_forma(f5Depth, "schema", "forma.recipe/v1: schema mismatch")
+			var _retV_56 FormaPolicyErr = _tmp_55
+			return _retV_56
+		}
+		var _tmp_57 bool
+		_ = _tmp_57
+		var _tmp_58 bool
+		_ = _tmp_58
+		var _tmp_59 string
+		_ = _tmp_59
+		_tmp_59 = v_r_42.SourceSha256
 		var _tmp_60 bool
 		_ = _tmp_60
+		_tmp_60 = v_r_42.SourceEmpty
 		var _tmp_61 bool
 		_ = _tmp_61
-		var _tmp_62 string
+		_tmp_61 = v_r_42.SourceTooLong
+		var _tmp_62 bool
 		_ = _tmp_62
-		_tmp_62 = v_r_45.SourceSha256
-		var _tmp_63 bool
-		_ = _tmp_63
-		_tmp_63 = v_r_45.SourceEmpty
-		var _tmp_64 bool
-		_ = _tmp_64
-		_tmp_64 = v_r_45.SourceTooLong
+		_tmp_62 = v_r_42.SourceUtf8Ok
+		_tmp_58 = f5Impl_is_hex64(f5Depth, _tmp_59, _tmp_60, _tmp_61, _tmp_62)
+		_tmp_57 = !_tmp_58
+		if _tmp_57 {
+			var _tmp_63 FormaPolicyErr
+			_ = _tmp_63
+			_tmp_63 = f5Impl_err_forma(f5Depth, "source_sha256", "forma.recipe/v1: source_sha256 must be lowercase 64-hex SHA-256")
+			var _retV_64 FormaPolicyErr = _tmp_63
+			return _retV_64
+		}
 		var _tmp_65 bool
 		_ = _tmp_65
-		_tmp_65 = v_r_45.SourceUtf8Ok
-		_tmp_61 = f5Impl_is_hex64(f5Depth, _tmp_62, _tmp_63, _tmp_64, _tmp_65)
-		_tmp_60 = !_tmp_61
-		if _tmp_60 {
-			var _tmp_66 FormaPolicyErr
-			_ = _tmp_66
-			_tmp_66 = f5Impl_err_forma(f5Depth, "source_sha256", "forma.recipe/v1: source_sha256 must be lowercase 64-hex SHA-256")
-			var _retV_67 FormaPolicyErr = _tmp_66
-			return _retV_67
-		}
-		var _tmp_68 bool
-		_ = _tmp_68
-		var _tmp_69 bool
-		_ = _tmp_69
-		var _tmp_70 bool
-		_ = _tmp_70
-		_tmp_70 = v_r_45.GoVersionEmpty
-		if _tmp_70 {
-			_tmp_69 = true
+		var _tmp_66 bool
+		_ = _tmp_66
+		var _tmp_67 bool
+		_ = _tmp_67
+		_tmp_67 = v_r_42.GoVersionEmpty
+		if _tmp_67 {
+			_tmp_66 = true
 		} else {
-			var _tmp_71 bool
-			_ = _tmp_71
-			_tmp_71 = v_r_45.GoVersionUtf8Ok
-			_tmp_69 = !_tmp_71
+			var _tmp_68 bool
+			_ = _tmp_68
+			_tmp_68 = v_r_42.GoVersionUtf8Ok
+			_tmp_66 = !_tmp_68
 		}
-		if _tmp_69 {
-			_tmp_68 = true
+		if _tmp_66 {
+			_tmp_65 = true
 		} else {
-			_tmp_68 = v_r_45.GoVersionHasTrimWs
+			_tmp_65 = v_r_42.GoVersionHasTrimWs
 		}
-		if _tmp_68 {
-			var _tmp_72 FormaPolicyErr
-			_ = _tmp_72
-			_tmp_72 = f5Impl_err_forma(f5Depth, "go_version", "forma.recipe/v1: go_version must be non-empty without surrounding whitespace")
-			var _retV_73 FormaPolicyErr = _tmp_72
-			return _retV_73
+		if _tmp_65 {
+			var _tmp_69 FormaPolicyErr
+			_ = _tmp_69
+			_tmp_69 = f5Impl_err_forma(f5Depth, "go_version", "forma.recipe/v1: go_version must be non-empty without surrounding whitespace")
+			var _retV_70 FormaPolicyErr = _tmp_69
+			return _retV_70
 		}
-		var _tmp_74 bool
-		_ = _tmp_74
-		var _tmp_75 bool
-		_ = _tmp_75
-		_tmp_75 = v_r_45.GoVersionTooLong
-		_tmp_74 = !_tmp_75
-		if _tmp_74 {
-			var _tmp_76 string
+		var _tmp_71 bool
+		_ = _tmp_71
+		var _tmp_72 bool
+		_ = _tmp_72
+		_tmp_72 = v_r_42.GoVersionTooLong
+		_tmp_71 = !_tmp_72
+		if _tmp_71 {
+			var _tmp_73 string
+			_ = _tmp_73
+			var _tmp_74 string
+			_ = _tmp_74
+			_tmp_74 = v_r_42.GoVersion
+			_tmp_73 = f5strings.TrimSpace(_tmp_74)
+			var v_trimmed_75 string = _tmp_73
+			_ = v_trimmed_75
+			var _tmp_76 F5Unit
 			_ = _tmp_76
-			var _tmp_77 string
+			var _tmp_77 bool
 			_ = _tmp_77
-			_tmp_77 = v_r_45.GoVersion
-			_tmp_76 = f5strings.TrimSpace(_tmp_77)
-			var v_trimmed_78 string = _tmp_76
-			_ = v_trimmed_78
-			var _tmp_79 F5Unit
+			var _tmp_78 bool
+			_ = _tmp_78
+			var _tmp_79 string
 			_ = _tmp_79
-			var _tmp_80 bool
-			_ = _tmp_80
-			var _tmp_81 bool
-			_ = _tmp_81
-			var _tmp_82 string
-			_ = _tmp_82
-			_tmp_82 = v_r_45.GoVersion
-			_tmp_81 = (_tmp_82 == "")
-			if _tmp_81 {
-				_tmp_80 = true
+			_tmp_79 = v_r_42.GoVersion
+			_tmp_78 = (_tmp_79 == "")
+			if _tmp_78 {
+				_tmp_77 = true
 			} else {
-				var _tmp_83 bool
-				_ = _tmp_83
-				var _tmp_84 string
-				_ = _tmp_84
-				_tmp_84 = v_r_45.GoVersion
-				_tmp_83 = (v_trimmed_78 == _tmp_84)
-				_tmp_80 = !_tmp_83
+				var _tmp_80 bool
+				_ = _tmp_80
+				var _tmp_81 string
+				_ = _tmp_81
+				_tmp_81 = v_r_42.GoVersion
+				_tmp_80 = (v_trimmed_75 == _tmp_81)
+				_tmp_77 = !_tmp_80
 			}
-			if _tmp_80 {
+			if _tmp_77 {
 				{
-					var _tmp_85 FormaPolicyErr
-					_ = _tmp_85
-					_tmp_85 = f5Impl_err_forma(f5Depth, "go_version", "forma.recipe/v1: go_version must be non-empty without surrounding whitespace")
-					var _retV_86 FormaPolicyErr = _tmp_85
-					return _retV_86
+					var _tmp_82 FormaPolicyErr
+					_ = _tmp_82
+					_tmp_82 = f5Impl_err_forma(f5Depth, "go_version", "forma.recipe/v1: go_version must be non-empty without surrounding whitespace")
+					var _retV_83 FormaPolicyErr = _tmp_82
+					return _retV_83
 				}
 			} else {
-				_tmp_79 = F5Unit{}
+				_tmp_76 = F5Unit{}
 			}
-			_ = _tmp_79
+			_ = _tmp_76
 		}
+		var _tmp_84 bool
+		_ = _tmp_84
+		var _tmp_85 bool
+		_ = _tmp_85
+		var _tmp_86 bool
+		_ = _tmp_86
 		var _tmp_87 bool
 		_ = _tmp_87
 		var _tmp_88 bool
 		_ = _tmp_88
-		var _tmp_89 bool
-		_ = _tmp_89
-		var _tmp_90 bool
-		_ = _tmp_90
-		var _tmp_91 bool
-		_ = _tmp_91
-		_tmp_91 = v_r_45.GoosEmpty
-		_tmp_90 = !_tmp_91
-		if _tmp_90 {
-			var _tmp_92 bool
-			_ = _tmp_92
-			_tmp_92 = v_r_45.GoosTooLong
-			_tmp_89 = !_tmp_92
+		_tmp_88 = v_r_42.GoosEmpty
+		_tmp_87 = !_tmp_88
+		if _tmp_87 {
+			var _tmp_89 bool
+			_ = _tmp_89
+			_tmp_89 = v_r_42.GoosTooLong
+			_tmp_86 = !_tmp_89
 		} else {
-			_tmp_89 = false
+			_tmp_86 = false
 		}
-		if _tmp_89 {
-			_tmp_88 = v_r_45.GoosUtf8Ok
+		if _tmp_86 {
+			_tmp_85 = v_r_42.GoosUtf8Ok
 		} else {
-			_tmp_88 = false
+			_tmp_85 = false
 		}
-		if _tmp_88 {
-			var _tmp_93 string
-			_ = _tmp_93
-			_tmp_93 = v_r_45.Goos
-			_tmp_87 = (_tmp_93 == "linux")
+		if _tmp_85 {
+			var _tmp_90 string
+			_ = _tmp_90
+			_tmp_90 = v_r_42.Goos
+			_tmp_84 = (_tmp_90 == "linux")
 		} else {
-			_tmp_87 = false
+			_tmp_84 = false
 		}
-		var v_goos_ok_94 bool = _tmp_87
-		_ = v_goos_ok_94
+		var v_goos_ok_91 bool = _tmp_84
+		_ = v_goos_ok_91
+		var _tmp_92 bool
+		_ = _tmp_92
+		var _tmp_93 bool
+		_ = _tmp_93
+		var _tmp_94 bool
+		_ = _tmp_94
 		var _tmp_95 bool
 		_ = _tmp_95
 		var _tmp_96 bool
 		_ = _tmp_96
-		var _tmp_97 bool
-		_ = _tmp_97
-		var _tmp_98 bool
-		_ = _tmp_98
-		var _tmp_99 bool
-		_ = _tmp_99
-		_tmp_99 = v_r_45.GoarchEmpty
-		_tmp_98 = !_tmp_99
-		if _tmp_98 {
-			var _tmp_100 bool
-			_ = _tmp_100
-			_tmp_100 = v_r_45.GoarchTooLong
-			_tmp_97 = !_tmp_100
+		_tmp_96 = v_r_42.GoarchEmpty
+		_tmp_95 = !_tmp_96
+		if _tmp_95 {
+			var _tmp_97 bool
+			_ = _tmp_97
+			_tmp_97 = v_r_42.GoarchTooLong
+			_tmp_94 = !_tmp_97
 		} else {
-			_tmp_97 = false
+			_tmp_94 = false
 		}
-		if _tmp_97 {
-			_tmp_96 = v_r_45.GoarchUtf8Ok
+		if _tmp_94 {
+			_tmp_93 = v_r_42.GoarchUtf8Ok
 		} else {
-			_tmp_96 = false
+			_tmp_93 = false
 		}
-		if _tmp_96 {
-			var _tmp_101 string
-			_ = _tmp_101
-			_tmp_101 = v_r_45.Goarch
-			_tmp_95 = (_tmp_101 == "amd64")
+		if _tmp_93 {
+			var _tmp_98 string
+			_ = _tmp_98
+			_tmp_98 = v_r_42.Goarch
+			_tmp_92 = (_tmp_98 == "amd64")
 		} else {
-			_tmp_95 = false
+			_tmp_92 = false
 		}
-		var v_goarch_ok_102 bool = _tmp_95
-		_ = v_goarch_ok_102
+		var v_goarch_ok_99 bool = _tmp_92
+		_ = v_goarch_ok_99
+		var _tmp_100 bool
+		_ = _tmp_100
+		var _tmp_101 bool
+		_ = _tmp_101
+		var _tmp_102 bool
+		_ = _tmp_102
 		var _tmp_103 bool
 		_ = _tmp_103
 		var _tmp_104 bool
 		_ = _tmp_104
-		var _tmp_105 bool
-		_ = _tmp_105
-		var _tmp_106 bool
-		_ = _tmp_106
-		var _tmp_107 bool
-		_ = _tmp_107
-		_tmp_107 = v_r_45.Goamd64Empty
-		_tmp_106 = !_tmp_107
-		if _tmp_106 {
-			var _tmp_108 bool
-			_ = _tmp_108
-			_tmp_108 = v_r_45.Goamd64TooLong
-			_tmp_105 = !_tmp_108
+		_tmp_104 = v_r_42.Goamd64Empty
+		_tmp_103 = !_tmp_104
+		if _tmp_103 {
+			var _tmp_105 bool
+			_ = _tmp_105
+			_tmp_105 = v_r_42.Goamd64TooLong
+			_tmp_102 = !_tmp_105
 		} else {
-			_tmp_105 = false
+			_tmp_102 = false
 		}
-		if _tmp_105 {
-			_tmp_104 = v_r_45.Goamd64Utf8Ok
+		if _tmp_102 {
+			_tmp_101 = v_r_42.Goamd64Utf8Ok
 		} else {
-			_tmp_104 = false
+			_tmp_101 = false
 		}
-		if _tmp_104 {
-			var _tmp_109 string
-			_ = _tmp_109
-			_tmp_109 = v_r_45.Goamd64
-			_tmp_103 = (_tmp_109 == "v1")
+		if _tmp_101 {
+			var _tmp_106 string
+			_ = _tmp_106
+			_tmp_106 = v_r_42.Goamd64
+			_tmp_100 = (_tmp_106 == "v1")
 		} else {
-			_tmp_103 = false
+			_tmp_100 = false
 		}
-		var v_goamd64_ok_110 bool = _tmp_103
-		_ = v_goamd64_ok_110
-		var _tmp_111 bool
-		_ = _tmp_111
-		var _tmp_112 bool
-		_ = _tmp_112
+		var v_goamd64_ok_107 bool = _tmp_100
+		_ = v_goamd64_ok_107
+		var _tmp_108 bool
+		_ = _tmp_108
+		var _tmp_109 bool
+		_ = _tmp_109
+		var _tmp_110 bool
+		_ = _tmp_110
+		_tmp_110 = !v_goos_ok_91
+		if _tmp_110 {
+			_tmp_109 = true
+		} else {
+			_tmp_109 = !v_goarch_ok_99
+		}
+		if _tmp_109 {
+			_tmp_108 = true
+		} else {
+			_tmp_108 = !v_goamd64_ok_107
+		}
+		if _tmp_108 {
+			var _tmp_111 FormaPolicyErr
+			_ = _tmp_111
+			_tmp_111 = f5Impl_err_forma(f5Depth, "target", "forma.recipe/v1: target must be linux/amd64/v1")
+			var _retV_112 FormaPolicyErr = _tmp_111
+			return _retV_112
+		}
 		var _tmp_113 bool
 		_ = _tmp_113
-		_tmp_113 = !v_goos_ok_94
+		_tmp_113 = v_r_42.CgoEnabled
 		if _tmp_113 {
-			_tmp_112 = true
-		} else {
-			_tmp_112 = !v_goarch_ok_102
-		}
-		if _tmp_112 {
-			_tmp_111 = true
-		} else {
-			_tmp_111 = !v_goamd64_ok_110
-		}
-		if _tmp_111 {
 			var _tmp_114 FormaPolicyErr
 			_ = _tmp_114
-			_tmp_114 = f5Impl_err_forma(f5Depth, "target", "forma.recipe/v1: target must be linux/amd64/v1")
+			_tmp_114 = f5Impl_err_forma(f5Depth, "cgo_enabled", "forma.recipe/v1: cgo_enabled must be false")
 			var _retV_115 FormaPolicyErr = _tmp_114
 			return _retV_115
 		}
 		var _tmp_116 bool
 		_ = _tmp_116
-		_tmp_116 = v_r_45.CgoEnabled
+		var _tmp_117 bool
+		_ = _tmp_117
+		var _tmp_118 bool
+		_ = _tmp_118
+		_tmp_118 = v_r_42.BuildFlagsTooMany
+		if _tmp_118 {
+			_tmp_117 = true
+		} else {
+			_tmp_117 = v_r_42.BuildFlagsAnyTooLong
+		}
+		if _tmp_117 {
+			_tmp_116 = true
+		} else {
+			var _tmp_119 uint64
+			_ = _tmp_119
+			var _tmp_120 []string
+			_ = _tmp_120
+			_tmp_120 = v_r_42.BuildFlags
+			_tmp_119 = uint64(len(_tmp_120))
+			_tmp_116 = (_tmp_119 != uint64(3))
+		}
 		if _tmp_116 {
-			var _tmp_117 FormaPolicyErr
-			_ = _tmp_117
-			_tmp_117 = f5Impl_err_forma(f5Depth, "cgo_enabled", "forma.recipe/v1: cgo_enabled must be false")
-			var _retV_118 FormaPolicyErr = _tmp_117
-			return _retV_118
+			var _tmp_121 FormaPolicyErr
+			_ = _tmp_121
+			_tmp_121 = f5Impl_err_forma(f5Depth, "build_flags", "forma.recipe/v1: noncanonical build_flags")
+			var _retV_122 FormaPolicyErr = _tmp_121
+			return _retV_122
 		}
-		var _tmp_119 bool
-		_ = _tmp_119
-		var _tmp_120 bool
-		_ = _tmp_120
-		var _tmp_121 bool
-		_ = _tmp_121
-		_tmp_121 = v_r_45.BuildFlagsTooMany
-		if _tmp_121 {
-			_tmp_120 = true
+		var _tmp_123 string
+		_ = _tmp_123
+		var _tmp_124 F5Option[string]
+		_ = _tmp_124
+		var _tmp_125 []string
+		_ = _tmp_125
+		_tmp_125 = v_r_42.BuildFlags
+		if uint64(uint64(0)) < uint64(len(_tmp_125)) {
+			_tmp_124 = F5Option[string]{Some: true, Val: _tmp_125[uint64(0)]}
 		} else {
-			_tmp_120 = v_r_45.BuildFlagsAnyTooLong
+			_tmp_124 = F5Option[string]{Some: false}
 		}
-		if _tmp_120 {
-			_tmp_119 = true
+		if _tmp_124.Some {
+			_tmp_123 = _tmp_124.Val
 		} else {
-			var _tmp_122 uint64
-			_ = _tmp_122
-			var _tmp_123 []string
-			_ = _tmp_123
-			_tmp_123 = v_r_45.BuildFlags
-			_tmp_122 = uint64(len(_tmp_123))
-			_tmp_119 = !f5Eq_27(_tmp_122, uint64(3))
+			_tmp_123 = ""
 		}
-		if _tmp_119 {
-			var _tmp_124 FormaPolicyErr
-			_ = _tmp_124
-			_tmp_124 = f5Impl_err_forma(f5Depth, "build_flags", "forma.recipe/v1: noncanonical build_flags")
-			var _retV_125 FormaPolicyErr = _tmp_124
-			return _retV_125
-		}
-		var _tmp_126 string
-		_ = _tmp_126
-		var _tmp_127 F5Option[string]
+		var v_f0_126 string = _tmp_123
+		_ = v_f0_126
+		var _tmp_127 string
 		_ = _tmp_127
-		var _tmp_128 []string
+		var _tmp_128 F5Option[string]
 		_ = _tmp_128
-		_tmp_128 = v_r_45.BuildFlags
-		if uint64(uint64(0)) < uint64(len(_tmp_128)) {
-			_tmp_127 = F5Option[string]{Some: true, Val: _tmp_128[uint64(0)]}
+		var _tmp_129 []string
+		_ = _tmp_129
+		_tmp_129 = v_r_42.BuildFlags
+		if uint64(uint64(1)) < uint64(len(_tmp_129)) {
+			_tmp_128 = F5Option[string]{Some: true, Val: _tmp_129[uint64(1)]}
 		} else {
-			_tmp_127 = F5Option[string]{Some: false}
+			_tmp_128 = F5Option[string]{Some: false}
 		}
-		if _tmp_127.Some {
-			_tmp_126 = _tmp_127.Val
+		if _tmp_128.Some {
+			_tmp_127 = _tmp_128.Val
 		} else {
-			_tmp_126 = ""
+			_tmp_127 = ""
 		}
-		var v_f0_129 string = _tmp_126
-		_ = v_f0_129
-		var _tmp_130 string
-		_ = _tmp_130
-		var _tmp_131 F5Option[string]
+		var v_f1_130 string = _tmp_127
+		_ = v_f1_130
+		var _tmp_131 string
 		_ = _tmp_131
-		var _tmp_132 []string
+		var _tmp_132 F5Option[string]
 		_ = _tmp_132
-		_tmp_132 = v_r_45.BuildFlags
-		if uint64(uint64(1)) < uint64(len(_tmp_132)) {
-			_tmp_131 = F5Option[string]{Some: true, Val: _tmp_132[uint64(1)]}
+		var _tmp_133 []string
+		_ = _tmp_133
+		_tmp_133 = v_r_42.BuildFlags
+		if uint64(uint64(2)) < uint64(len(_tmp_133)) {
+			_tmp_132 = F5Option[string]{Some: true, Val: _tmp_133[uint64(2)]}
 		} else {
-			_tmp_131 = F5Option[string]{Some: false}
+			_tmp_132 = F5Option[string]{Some: false}
 		}
-		if _tmp_131.Some {
-			_tmp_130 = _tmp_131.Val
+		if _tmp_132.Some {
+			_tmp_131 = _tmp_132.Val
 		} else {
-			_tmp_130 = ""
+			_tmp_131 = ""
 		}
-		var v_f1_133 string = _tmp_130
-		_ = v_f1_133
-		var _tmp_134 string
-		_ = _tmp_134
-		var _tmp_135 F5Option[string]
+		var v_f2_134 string = _tmp_131
+		_ = v_f2_134
+		var _tmp_135 bool
 		_ = _tmp_135
-		var _tmp_136 []string
+		var _tmp_136 bool
 		_ = _tmp_136
-		_tmp_136 = v_r_45.BuildFlags
-		if uint64(uint64(2)) < uint64(len(_tmp_136)) {
-			_tmp_135 = F5Option[string]{Some: true, Val: _tmp_136[uint64(2)]}
-		} else {
-			_tmp_135 = F5Option[string]{Some: false}
-		}
-		if _tmp_135.Some {
-			_tmp_134 = _tmp_135.Val
-		} else {
-			_tmp_134 = ""
-		}
-		var v_f2_137 string = _tmp_134
-		_ = v_f2_137
+		var _tmp_137 bool
+		_ = _tmp_137
 		var _tmp_138 bool
 		_ = _tmp_138
-		var _tmp_139 bool
-		_ = _tmp_139
-		var _tmp_140 bool
-		_ = _tmp_140
-		var _tmp_141 bool
-		_ = _tmp_141
-		_tmp_141 = (v_f0_129 == "-trimpath")
-		_tmp_140 = !_tmp_141
-		if _tmp_140 {
-			_tmp_139 = true
+		_tmp_138 = (v_f0_126 == "-trimpath")
+		_tmp_137 = !_tmp_138
+		if _tmp_137 {
+			_tmp_136 = true
 		} else {
-			var _tmp_142 bool
-			_ = _tmp_142
-			_tmp_142 = (v_f1_133 == "-buildvcs=false")
-			_tmp_139 = !_tmp_142
+			var _tmp_139 bool
+			_ = _tmp_139
+			_tmp_139 = (v_f1_130 == "-buildvcs=false")
+			_tmp_136 = !_tmp_139
 		}
-		if _tmp_139 {
-			_tmp_138 = true
+		if _tmp_136 {
+			_tmp_135 = true
 		} else {
-			var _tmp_143 bool
-			_ = _tmp_143
-			_tmp_143 = (v_f2_137 == "-ldflags=-buildid=")
-			_tmp_138 = !_tmp_143
+			var _tmp_140 bool
+			_ = _tmp_140
+			_tmp_140 = (v_f2_134 == "-ldflags=-buildid=")
+			_tmp_135 = !_tmp_140
 		}
-		if _tmp_138 {
-			var _tmp_144 FormaPolicyErr
-			_ = _tmp_144
-			_tmp_144 = f5Impl_err_forma(f5Depth, "build_flags", "forma.recipe/v1: noncanonical build_flags")
-			var _retV_145 FormaPolicyErr = _tmp_144
-			return _retV_145
+		if _tmp_135 {
+			var _tmp_141 FormaPolicyErr
+			_ = _tmp_141
+			_tmp_141 = f5Impl_err_forma(f5Depth, "build_flags", "forma.recipe/v1: noncanonical build_flags")
+			var _retV_142 FormaPolicyErr = _tmp_141
+			return _retV_142
 		}
-		_f5Ret_50 = f5Impl_ok_forma(f5Depth)
+		_f5Ret_47 = f5Impl_ok_forma(f5Depth)
 	}
-	return _f5Ret_50
+	return _f5Ret_47
 }
 
-func ValidateFormaRecipe(v_r_45 FormaRecipeIn) FormaPolicyErr {
-	return f5Impl_validate_forma_recipe(0, v_r_45)
+func ValidateFormaRecipe(v_r_42 FormaRecipeIn) FormaPolicyErr {
+	return f5Impl_validate_forma_recipe(0, v_r_42)
 }
 
 // TryValidateFormaRecipe validates bounds before evaluation and converts runtime traps to error.
-func TryValidateFormaRecipe(v_r_45 FormaRecipeIn) (ret FormaPolicyErr, err error) {
+func TryValidateFormaRecipe(v_r_42 FormaRecipeIn) (ret FormaPolicyErr, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if te, ok := r.(F5TrapError); ok {
@@ -1176,57 +933,57 @@ func TryValidateFormaRecipe(v_r_45 FormaRecipeIn) (ret FormaPolicyErr, err error
 			panic(r)
 		}
 	}()
-	return ValidateFormaRecipe(v_r_45), nil
+	return ValidateFormaRecipe(v_r_42), nil
 }
 
-func f5Impl_verify_forma_recipe_pre(f5Depth int, v_raw_len_146 int64, v_raw_utf8_ok_147 bool) FormaPolicyErr {
+func f5Impl_verify_forma_recipe_pre(f5Depth int, v_raw_len_143 int64, v_raw_utf8_ok_144 bool) FormaPolicyErr {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	_ = v_raw_len_146
-	_ = v_raw_utf8_ok_147
-	var _f5Ret_148 FormaPolicyErr
+	_ = v_raw_len_143
+	_ = v_raw_utf8_ok_144
+	var _f5Ret_145 FormaPolicyErr
 	{
+		var _tmp_146 bool
+		_ = _tmp_146
+		_tmp_146 = (v_raw_len_143 <= int64(0))
+		if _tmp_146 {
+			var _tmp_147 FormaPolicyErr
+			_ = _tmp_147
+			_tmp_147 = f5Impl_err_forma(f5Depth, "missing_data", "forma recipe is empty")
+			var _retV_148 FormaPolicyErr = _tmp_147
+			return _retV_148
+		}
 		var _tmp_149 bool
 		_ = _tmp_149
-		_tmp_149 = f5Cmp_150(v_raw_len_146, int64(0)) <= 0
+		_tmp_149 = (v_raw_len_143 > int64(65536))
 		if _tmp_149 {
-			var _tmp_151 FormaPolicyErr
-			_ = _tmp_151
-			_tmp_151 = f5Impl_err_forma(f5Depth, "missing_data", "forma recipe is empty")
-			var _retV_152 FormaPolicyErr = _tmp_151
-			return _retV_152
+			var _tmp_150 FormaPolicyErr
+			_ = _tmp_150
+			_tmp_150 = f5Impl_err_forma(f5Depth, "too_large", "forma recipe exceeds 65536 bytes")
+			var _retV_151 FormaPolicyErr = _tmp_150
+			return _retV_151
 		}
-		var _tmp_153 bool
-		_ = _tmp_153
-		_tmp_153 = f5Cmp_150(v_raw_len_146, int64(65536)) > 0
-		if _tmp_153 {
-			var _tmp_154 FormaPolicyErr
-			_ = _tmp_154
-			_tmp_154 = f5Impl_err_forma(f5Depth, "too_large", "forma recipe exceeds 65536 bytes")
-			var _retV_155 FormaPolicyErr = _tmp_154
-			return _retV_155
+		var _tmp_152 bool
+		_ = _tmp_152
+		_tmp_152 = !v_raw_utf8_ok_144
+		if _tmp_152 {
+			var _tmp_153 FormaPolicyErr
+			_ = _tmp_153
+			_tmp_153 = f5Impl_err_forma(f5Depth, "invalid_json", "invalid forma.recipe/v1 JSON")
+			var _retV_154 FormaPolicyErr = _tmp_153
+			return _retV_154
 		}
-		var _tmp_156 bool
-		_ = _tmp_156
-		_tmp_156 = !v_raw_utf8_ok_147
-		if _tmp_156 {
-			var _tmp_157 FormaPolicyErr
-			_ = _tmp_157
-			_tmp_157 = f5Impl_err_forma(f5Depth, "invalid_json", "invalid forma.recipe/v1 JSON")
-			var _retV_158 FormaPolicyErr = _tmp_157
-			return _retV_158
-		}
-		_f5Ret_148 = f5Impl_ok_forma(f5Depth)
+		_f5Ret_145 = f5Impl_ok_forma(f5Depth)
 	}
-	return _f5Ret_148
+	return _f5Ret_145
 }
 
-func VerifyFormaRecipePre(v_raw_len_146 int64, v_raw_utf8_ok_147 bool) FormaPolicyErr {
-	return f5Impl_verify_forma_recipe_pre(0, v_raw_len_146, v_raw_utf8_ok_147)
+func VerifyFormaRecipePre(v_raw_len_143 int64, v_raw_utf8_ok_144 bool) FormaPolicyErr {
+	return f5Impl_verify_forma_recipe_pre(0, v_raw_len_143, v_raw_utf8_ok_144)
 }
 
 // TryVerifyFormaRecipePre validates bounds before evaluation and converts runtime traps to error.
-func TryVerifyFormaRecipePre(v_raw_len_146 int64, v_raw_utf8_ok_147 bool) (ret FormaPolicyErr, err error) {
+func TryVerifyFormaRecipePre(v_raw_len_143 int64, v_raw_utf8_ok_144 bool) (ret FormaPolicyErr, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if te, ok := r.(F5TrapError); ok {
@@ -1236,205 +993,205 @@ func TryVerifyFormaRecipePre(v_raw_len_146 int64, v_raw_utf8_ok_147 bool) (ret F
 			panic(r)
 		}
 	}()
-	return VerifyFormaRecipePre(v_raw_len_146, v_raw_utf8_ok_147), nil
+	return VerifyFormaRecipePre(v_raw_len_143, v_raw_utf8_ok_144), nil
 }
 
-func f5Impl_verify_forma_recipe_post(f5Depth int, v_in_159 FormaPostIn) FormaPolicyErr {
+func f5Impl_verify_forma_recipe_post(f5Depth int, v_in_155 FormaPostIn) FormaPolicyErr {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	_ = v_in_159
-	if err := f5Valid_160(v_in_159); err != nil {
+	_ = v_in_155
+	if err := f5Valid_156(v_in_155); err != nil {
 		panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
 	}
-	var _f5Ret_161 FormaPolicyErr
+	var _f5Ret_157 FormaPolicyErr
 	{
-		var _tmp_162 FormaPolicyErr
+		var _tmp_158 FormaPolicyErr
+		_ = _tmp_158
+		var _tmp_159 FormaRecipeIn
+		_ = _tmp_159
+		_tmp_159 = v_in_155.Recipe
+		_tmp_158 = f5Impl_validate_forma_recipe(f5Depth, _tmp_159)
+		var v_v_err_160 FormaPolicyErr = _tmp_158
+		_ = v_v_err_160
+		var _tmp_161 bool
+		_ = _tmp_161
+		var _tmp_162 bool
 		_ = _tmp_162
-		var _tmp_163 FormaRecipeIn
-		_ = _tmp_163
-		_tmp_163 = v_in_159.Recipe
-		_tmp_162 = f5Impl_validate_forma_recipe(f5Depth, _tmp_163)
-		var v_v_err_164 FormaPolicyErr = _tmp_162
-		_ = v_v_err_164
+		_tmp_162 = v_v_err_160.Ok
+		_tmp_161 = !_tmp_162
+		if _tmp_161 {
+			var _retV_163 FormaPolicyErr = v_v_err_160
+			return _retV_163
+		}
+		var _tmp_164 bool
+		_ = _tmp_164
 		var _tmp_165 bool
 		_ = _tmp_165
-		var _tmp_166 bool
-		_ = _tmp_166
-		_tmp_166 = v_v_err_164.Ok
-		_tmp_165 = !_tmp_166
-		if _tmp_165 {
-			var _retV_167 FormaPolicyErr = v_v_err_164
+		_tmp_165 = v_in_155.CanonicalMatch
+		_tmp_164 = !_tmp_165
+		if _tmp_164 {
+			var _tmp_166 FormaPolicyErr
+			_ = _tmp_166
+			_tmp_166 = f5Impl_err_forma(f5Depth, "noncanonical", "forma recipe must be canonical forma.recipe/v1 JSON")
+			var _retV_167 FormaPolicyErr = _tmp_166
 			return _retV_167
 		}
 		var _tmp_168 bool
 		_ = _tmp_168
 		var _tmp_169 bool
 		_ = _tmp_169
-		_tmp_169 = v_in_159.CanonicalMatch
-		_tmp_168 = !_tmp_169
+		var _tmp_170 bool
+		_ = _tmp_170
+		_tmp_170 = v_in_155.ActualDigestTooLong
+		if _tmp_170 {
+			_tmp_169 = true
+		} else {
+			var _tmp_171 bool
+			_ = _tmp_171
+			_tmp_171 = v_in_155.ActualDigestUtf8Ok
+			_tmp_169 = !_tmp_171
+		}
+		if _tmp_169 {
+			_tmp_168 = true
+		} else {
+			var _tmp_172 bool
+			_ = _tmp_172
+			var _tmp_173 string
+			_ = _tmp_173
+			_tmp_173 = v_in_155.ActualDigest
+			_tmp_172 = f5Impl_is_hex64(f5Depth, _tmp_173, false, false, true)
+			_tmp_168 = !_tmp_172
+		}
 		if _tmp_168 {
-			var _tmp_170 FormaPolicyErr
-			_ = _tmp_170
-			_tmp_170 = f5Impl_err_forma(f5Depth, "noncanonical", "forma recipe must be canonical forma.recipe/v1 JSON")
-			var _retV_171 FormaPolicyErr = _tmp_170
-			return _retV_171
+			var _tmp_174 FormaPolicyErr
+			_ = _tmp_174
+			_tmp_174 = f5Impl_err_forma(f5Depth, "digest_invalid", "invalid computed forma recipe digest")
+			var _retV_175 FormaPolicyErr = _tmp_174
+			return _retV_175
 		}
-		var _tmp_172 bool
-		_ = _tmp_172
-		var _tmp_173 bool
-		_ = _tmp_173
-		var _tmp_174 bool
-		_ = _tmp_174
-		_tmp_174 = v_in_159.ActualDigestTooLong
-		if _tmp_174 {
-			_tmp_173 = true
-		} else {
-			var _tmp_175 bool
-			_ = _tmp_175
-			_tmp_175 = v_in_159.ActualDigestUtf8Ok
-			_tmp_173 = !_tmp_175
-		}
-		if _tmp_173 {
-			_tmp_172 = true
-		} else {
-			var _tmp_176 bool
-			_ = _tmp_176
-			var _tmp_177 string
-			_ = _tmp_177
-			_tmp_177 = v_in_159.ActualDigest
-			_tmp_176 = f5Impl_is_hex64(f5Depth, _tmp_177, false, false, true)
-			_tmp_172 = !_tmp_176
-		}
-		if _tmp_172 {
-			var _tmp_178 FormaPolicyErr
+		var _tmp_176 bool
+		_ = _tmp_176
+		var _tmp_177 bool
+		_ = _tmp_177
+		_tmp_177 = v_in_155.ExpectedDigestEmpty
+		_tmp_176 = !_tmp_177
+		if _tmp_176 {
+			var _tmp_178 bool
 			_ = _tmp_178
-			_tmp_178 = f5Impl_err_forma(f5Depth, "digest_invalid", "invalid computed forma recipe digest")
-			var _retV_179 FormaPolicyErr = _tmp_178
-			return _retV_179
-		}
-		var _tmp_180 bool
-		_ = _tmp_180
-		var _tmp_181 bool
-		_ = _tmp_181
-		_tmp_181 = v_in_159.ExpectedDigestEmpty
-		_tmp_180 = !_tmp_181
-		if _tmp_180 {
+			var _tmp_179 bool
+			_ = _tmp_179
+			var _tmp_180 string
+			_ = _tmp_180
+			_tmp_180 = v_in_155.ExpectedDigest
+			var _tmp_181 bool
+			_ = _tmp_181
+			_tmp_181 = v_in_155.ExpectedDigestEmpty
 			var _tmp_182 bool
 			_ = _tmp_182
+			_tmp_182 = v_in_155.ExpectedDigestTooLong
 			var _tmp_183 bool
 			_ = _tmp_183
-			var _tmp_184 string
-			_ = _tmp_184
-			_tmp_184 = v_in_159.ExpectedDigest
-			var _tmp_185 bool
-			_ = _tmp_185
-			_tmp_185 = v_in_159.ExpectedDigestEmpty
-			var _tmp_186 bool
+			_tmp_183 = v_in_155.ExpectedDigestUtf8Ok
+			_tmp_179 = f5Impl_is_hex64(f5Depth, _tmp_180, _tmp_181, _tmp_182, _tmp_183)
+			_tmp_178 = !_tmp_179
+			if _tmp_178 {
+				var _tmp_184 FormaPolicyErr
+				_ = _tmp_184
+				_tmp_184 = f5Impl_err_forma(f5Depth, "expected_digest", "invalid expected recipe digest")
+				var _retV_185 FormaPolicyErr = _tmp_184
+				return _retV_185
+			}
+			var _tmp_186 F5Unit
 			_ = _tmp_186
-			_tmp_186 = v_in_159.ExpectedDigestTooLong
 			var _tmp_187 bool
 			_ = _tmp_187
-			_tmp_187 = v_in_159.ExpectedDigestUtf8Ok
-			_tmp_183 = f5Impl_is_hex64(f5Depth, _tmp_184, _tmp_185, _tmp_186, _tmp_187)
-			_tmp_182 = !_tmp_183
-			if _tmp_182 {
-				var _tmp_188 FormaPolicyErr
-				_ = _tmp_188
-				_tmp_188 = f5Impl_err_forma(f5Depth, "expected_digest", "invalid expected recipe digest")
-				var _retV_189 FormaPolicyErr = _tmp_188
-				return _retV_189
-			}
-			var _tmp_190 F5Unit
+			var _tmp_188 bool
+			_ = _tmp_188
+			var _tmp_189 string
+			_ = _tmp_189
+			_tmp_189 = v_in_155.ActualDigest
+			var _tmp_190 string
 			_ = _tmp_190
-			var _tmp_191 bool
-			_ = _tmp_191
-			var _tmp_192 bool
-			_ = _tmp_192
-			var _tmp_193 string
-			_ = _tmp_193
-			_tmp_193 = v_in_159.ActualDigest
-			var _tmp_194 string
-			_ = _tmp_194
-			_tmp_194 = v_in_159.ExpectedDigest
-			_tmp_192 = (_tmp_193 == _tmp_194)
-			_tmp_191 = !_tmp_192
-			if _tmp_191 {
+			_tmp_190 = v_in_155.ExpectedDigest
+			_tmp_188 = (_tmp_189 == _tmp_190)
+			_tmp_187 = !_tmp_188
+			if _tmp_187 {
 				{
-					var _tmp_195 FormaPolicyErr
-					_ = _tmp_195
-					_tmp_195 = f5Impl_err_forma(f5Depth, "digest_mismatch", "forma recipe digest mismatch")
-					var _retV_196 FormaPolicyErr = _tmp_195
-					return _retV_196
+					var _tmp_191 FormaPolicyErr
+					_ = _tmp_191
+					_tmp_191 = f5Impl_err_forma(f5Depth, "digest_mismatch", "forma recipe digest mismatch")
+					var _retV_192 FormaPolicyErr = _tmp_191
+					return _retV_192
 				}
 			} else {
-				_tmp_190 = F5Unit{}
+				_tmp_186 = F5Unit{}
 			}
-			_ = _tmp_190
+			_ = _tmp_186
 		}
-		var _tmp_197 bool
-		_ = _tmp_197
-		var _tmp_198 bool
-		_ = _tmp_198
-		var _tmp_199 bool
-		_ = _tmp_199
-		_tmp_199 = v_in_159.ExpectedSourceEmpty
-		_tmp_198 = !_tmp_199
-		if _tmp_198 {
-			var _tmp_200 string
+		var _tmp_193 bool
+		_ = _tmp_193
+		var _tmp_194 bool
+		_ = _tmp_194
+		var _tmp_195 bool
+		_ = _tmp_195
+		_tmp_195 = v_in_155.ExpectedSourceEmpty
+		_tmp_194 = !_tmp_195
+		if _tmp_194 {
+			var _tmp_196 string
+			_ = _tmp_196
+			_tmp_196 = v_in_155.ExpectedSource
+			var _tmp_197 bool
+			_ = _tmp_197
+			_tmp_197 = v_in_155.ExpectedSourceTooLong
+			var _tmp_198 bool
+			_ = _tmp_198
+			_tmp_198 = v_in_155.ExpectedSourceUtf8Ok
+			_tmp_193 = f5Impl_is_hex64(f5Depth, _tmp_196, false, _tmp_197, _tmp_198)
+		} else {
+			_tmp_193 = false
+		}
+		if _tmp_193 {
+			var _tmp_199 F5Unit
+			_ = _tmp_199
+			var _tmp_200 bool
 			_ = _tmp_200
-			_tmp_200 = v_in_159.ExpectedSource
 			var _tmp_201 bool
 			_ = _tmp_201
-			_tmp_201 = v_in_159.ExpectedSourceTooLong
-			var _tmp_202 bool
+			var _tmp_202 string
 			_ = _tmp_202
-			_tmp_202 = v_in_159.ExpectedSourceUtf8Ok
-			_tmp_197 = f5Impl_is_hex64(f5Depth, _tmp_200, false, _tmp_201, _tmp_202)
-		} else {
-			_tmp_197 = false
-		}
-		if _tmp_197 {
-			var _tmp_203 F5Unit
+			var _tmp_203 FormaRecipeIn
 			_ = _tmp_203
-			var _tmp_204 bool
+			_tmp_203 = v_in_155.Recipe
+			_tmp_202 = _tmp_203.SourceSha256
+			var _tmp_204 string
 			_ = _tmp_204
-			var _tmp_205 bool
-			_ = _tmp_205
-			var _tmp_206 string
-			_ = _tmp_206
-			var _tmp_207 FormaRecipeIn
-			_ = _tmp_207
-			_tmp_207 = v_in_159.Recipe
-			_tmp_206 = _tmp_207.SourceSha256
-			var _tmp_208 string
-			_ = _tmp_208
-			_tmp_208 = v_in_159.ExpectedSource
-			_tmp_205 = (_tmp_206 == _tmp_208)
-			_tmp_204 = !_tmp_205
-			if _tmp_204 {
+			_tmp_204 = v_in_155.ExpectedSource
+			_tmp_201 = (_tmp_202 == _tmp_204)
+			_tmp_200 = !_tmp_201
+			if _tmp_200 {
 				{
-					var _tmp_209 FormaPolicyErr
-					_ = _tmp_209
-					_tmp_209 = f5Impl_err_forma(f5Depth, "source_mismatch", "forma recipe source_sha256 mismatch")
-					var _retV_210 FormaPolicyErr = _tmp_209
-					return _retV_210
+					var _tmp_205 FormaPolicyErr
+					_ = _tmp_205
+					_tmp_205 = f5Impl_err_forma(f5Depth, "source_mismatch", "forma recipe source_sha256 mismatch")
+					var _retV_206 FormaPolicyErr = _tmp_205
+					return _retV_206
 				}
 			} else {
-				_tmp_203 = F5Unit{}
+				_tmp_199 = F5Unit{}
 			}
-			_ = _tmp_203
+			_ = _tmp_199
 		}
-		_f5Ret_161 = f5Impl_ok_forma(f5Depth)
+		_f5Ret_157 = f5Impl_ok_forma(f5Depth)
 	}
-	return _f5Ret_161
+	return _f5Ret_157
 }
 
-func VerifyFormaRecipePost(v_in_159 FormaPostIn) FormaPolicyErr {
-	return f5Impl_verify_forma_recipe_post(0, v_in_159)
+func VerifyFormaRecipePost(v_in_155 FormaPostIn) FormaPolicyErr {
+	return f5Impl_verify_forma_recipe_post(0, v_in_155)
 }
 
 // TryVerifyFormaRecipePost validates bounds before evaluation and converts runtime traps to error.
-func TryVerifyFormaRecipePost(v_in_159 FormaPostIn) (ret FormaPolicyErr, err error) {
+func TryVerifyFormaRecipePost(v_in_155 FormaPostIn) (ret FormaPolicyErr, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if te, ok := r.(F5TrapError); ok {
@@ -1444,76 +1201,82 @@ func TryVerifyFormaRecipePost(v_in_159 FormaPostIn) (ret FormaPolicyErr, err err
 			panic(r)
 		}
 	}()
-	return VerifyFormaRecipePost(v_in_159), nil
+	return VerifyFormaRecipePost(v_in_155), nil
 }
 
-func f5Impl_make_sample_recipe(f5Depth int, v_go_ver_211 string, v_cgo_212 bool) FormaRecipeIn {
+func f5Impl_make_sample_recipe(f5Depth int, v_go_ver_207 string, v_cgo_208 bool) FormaRecipeIn {
+	return f5Checked_make_sample_recipe(f5Depth, 0, v_go_ver_207, v_cgo_208)
+}
+
+func f5Checked_make_sample_recipe(f5Depth int, f5Checked uint64, v_go_ver_207 string, v_cgo_208 bool) FormaRecipeIn {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	_ = v_go_ver_211
-	if err := f5Valid_20(v_go_ver_211); err != nil {
-		panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
+	_ = v_go_ver_207
+	if f5Checked&0x1 == 0 {
+		if err := f5Valid_19(v_go_ver_207); err != nil {
+			panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
+		}
 	}
-	_ = v_cgo_212
-	var _f5Ret_213 FormaRecipeIn
+	_ = v_cgo_208
+	var _f5Ret_209 FormaRecipeIn
 	{
-		var v_h_214 string = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-		_ = v_h_214
-		var _tmp_215 bool
+		var v_h_210 string = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+		_ = v_h_210
+		var _tmp_211 bool
+		_ = _tmp_211
+		_tmp_211 = (v_go_ver_207 == "")
+		var _tmp_212 bool
+		_ = _tmp_212
+		var _tmp_213 bool
+		_ = _tmp_213
+		var _tmp_214 string
+		_ = _tmp_214
+		_tmp_214 = f5strings.TrimSpace(v_go_ver_207)
+		_tmp_213 = (_tmp_214 == v_go_ver_207)
+		_tmp_212 = !_tmp_213
+		var _tmp_215 []string
 		_ = _tmp_215
-		_tmp_215 = (v_go_ver_211 == "")
-		var _tmp_216 bool
-		_ = _tmp_216
-		var _tmp_217 bool
-		_ = _tmp_217
-		var _tmp_218 string
-		_ = _tmp_218
-		_tmp_218 = f5strings.TrimSpace(v_go_ver_211)
-		_tmp_217 = (_tmp_218 == v_go_ver_211)
-		_tmp_216 = !_tmp_217
-		var _tmp_219 []string
-		_ = _tmp_219
-		_tmp_219 = []string{"-trimpath", "-buildvcs=false", "-ldflags=-buildid="}
-		_f5Ret_213 = FormaRecipeIn{Schema: "forma.recipe/v1", SchemaEmpty: false, SchemaTooLong: false, SchemaUtf8Ok: true, SourceSha256: v_h_214, SourceEmpty: false, SourceTooLong: false, SourceUtf8Ok: true, GoVersion: v_go_ver_211, GoVersionEmpty: _tmp_215, GoVersionTooLong: false, GoVersionUtf8Ok: true, GoVersionHasTrimWs: _tmp_216, Goos: "linux", GoosEmpty: false, GoosTooLong: false, GoosUtf8Ok: true, Goarch: "amd64", GoarchEmpty: false, GoarchTooLong: false, GoarchUtf8Ok: true, Goamd64: "v1", Goamd64Empty: false, Goamd64TooLong: false, Goamd64Utf8Ok: true, CgoEnabled: v_cgo_212, BuildFlags: _tmp_219, BuildFlagsTooMany: false, BuildFlagsAnyTooLong: false}
+		_tmp_215 = []string{"-trimpath", "-buildvcs=false", "-ldflags=-buildid="}
+		_f5Ret_209 = FormaRecipeIn{Schema: "forma.recipe/v1", SchemaEmpty: false, SchemaTooLong: false, SchemaUtf8Ok: true, SourceSha256: v_h_210, SourceEmpty: false, SourceTooLong: false, SourceUtf8Ok: true, GoVersion: v_go_ver_207, GoVersionEmpty: _tmp_211, GoVersionTooLong: false, GoVersionUtf8Ok: true, GoVersionHasTrimWs: _tmp_212, Goos: "linux", GoosEmpty: false, GoosTooLong: false, GoosUtf8Ok: true, Goarch: "amd64", GoarchEmpty: false, GoarchTooLong: false, GoarchUtf8Ok: true, Goamd64: "v1", Goamd64Empty: false, Goamd64TooLong: false, Goamd64Utf8Ok: true, CgoEnabled: v_cgo_208, BuildFlags: _tmp_215, BuildFlagsTooMany: false, BuildFlagsAnyTooLong: false}
 	}
-	return _f5Ret_213
+	return _f5Ret_209
 }
 
-func fn_make_sample_recipe(v_go_ver_211 string, v_cgo_212 bool) FormaRecipeIn {
-	return f5Impl_make_sample_recipe(0, v_go_ver_211, v_cgo_212)
+func fn_make_sample_recipe(v_go_ver_207 string, v_cgo_208 bool) FormaRecipeIn {
+	return f5Impl_make_sample_recipe(0, v_go_ver_207, v_cgo_208)
 }
 
-func f5Impl_spec_forma_pre_ok(f5Depth int, v_raw_len_220 int64) bool {
+func f5Impl_spec_forma_pre_ok(f5Depth int, v_raw_len_216 int64) bool {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	_ = v_raw_len_220
-	var _f5Ret_221 bool
-	var _tmp_222 bool
-	_ = _tmp_222
-	var _tmp_223 FormaPolicyErr
-	_ = _tmp_223
-	_tmp_223 = f5Impl_verify_forma_recipe_pre(f5Depth, v_raw_len_220, true)
-	_tmp_222 = _tmp_223.Ok
-	var _tmp_224 bool
-	_ = _tmp_224
-	var _tmp_225 bool
-	_ = _tmp_225
-	_tmp_225 = f5Cmp_150(v_raw_len_220, int64(0)) > 0
-	if _tmp_225 {
-		_tmp_224 = f5Cmp_150(v_raw_len_220, int64(65536)) <= 0
+	_ = v_raw_len_216
+	var _f5Ret_217 bool
+	var _tmp_218 bool
+	_ = _tmp_218
+	var _tmp_219 FormaPolicyErr
+	_ = _tmp_219
+	_tmp_219 = f5Impl_verify_forma_recipe_pre(f5Depth, v_raw_len_216, true)
+	_tmp_218 = _tmp_219.Ok
+	var _tmp_220 bool
+	_ = _tmp_220
+	var _tmp_221 bool
+	_ = _tmp_221
+	_tmp_221 = (v_raw_len_216 > int64(0))
+	if _tmp_221 {
+		_tmp_220 = (v_raw_len_216 <= int64(65536))
 	} else {
-		_tmp_224 = false
+		_tmp_220 = false
 	}
-	_f5Ret_221 = f5Eq_227(_tmp_222, _tmp_224)
-	return _f5Ret_221
+	_f5Ret_217 = (_tmp_218 == _tmp_220)
+	return _f5Ret_217
 }
 
-func SpecFormaPreOk(v_raw_len_220 int64) bool {
-	return f5Impl_spec_forma_pre_ok(0, v_raw_len_220)
+func SpecFormaPreOk(v_raw_len_216 int64) bool {
+	return f5Impl_spec_forma_pre_ok(0, v_raw_len_216)
 }
 
 // TrySpecFormaPreOk validates bounds before evaluation and converts runtime traps to error.
-func TrySpecFormaPreOk(v_raw_len_220 int64) (ret bool, err error) {
+func TrySpecFormaPreOk(v_raw_len_216 int64) (ret bool, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if te, ok := r.(F5TrapError); ok {
@@ -1523,34 +1286,34 @@ func TrySpecFormaPreOk(v_raw_len_220 int64) (ret bool, err error) {
 			panic(r)
 		}
 	}()
-	return SpecFormaPreOk(v_raw_len_220), nil
+	return SpecFormaPreOk(v_raw_len_216), nil
 }
 
-func f5Impl_spec_forma_recipe_valid(f5Depth int, v_go_ver_228 string, v_cgo_229 bool) bool {
+func f5Impl_spec_forma_recipe_valid(f5Depth int, v_go_ver_222 string, v_cgo_223 bool) bool {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	_ = v_go_ver_228
-	if err := f5Valid_20(v_go_ver_228); err != nil {
+	_ = v_go_ver_222
+	if err := f5Valid_19(v_go_ver_222); err != nil {
 		panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
 	}
-	_ = v_cgo_229
-	var _f5Ret_230 bool
-	var _tmp_231 FormaPolicyErr
-	_ = _tmp_231
-	var _tmp_232 FormaRecipeIn
-	_ = _tmp_232
-	_tmp_232 = f5Impl_make_sample_recipe(f5Depth, v_go_ver_228, v_cgo_229)
-	_tmp_231 = f5Impl_validate_forma_recipe(f5Depth, _tmp_232)
-	_f5Ret_230 = _tmp_231.Ok
-	return _f5Ret_230
+	_ = v_cgo_223
+	var _f5Ret_224 bool
+	var _tmp_225 FormaPolicyErr
+	_ = _tmp_225
+	var _tmp_226 FormaRecipeIn
+	_ = _tmp_226
+	_tmp_226 = f5Checked_make_sample_recipe(f5Depth, 0x1, v_go_ver_222, v_cgo_223)
+	_tmp_225 = f5Impl_validate_forma_recipe(f5Depth, _tmp_226)
+	_f5Ret_224 = _tmp_225.Ok
+	return _f5Ret_224
 }
 
-func SpecFormaRecipeValid(v_go_ver_228 string, v_cgo_229 bool) bool {
-	return f5Impl_spec_forma_recipe_valid(0, v_go_ver_228, v_cgo_229)
+func SpecFormaRecipeValid(v_go_ver_222 string, v_cgo_223 bool) bool {
+	return f5Impl_spec_forma_recipe_valid(0, v_go_ver_222, v_cgo_223)
 }
 
 // TrySpecFormaRecipeValid validates bounds before evaluation and converts runtime traps to error.
-func TrySpecFormaRecipeValid(v_go_ver_228 string, v_cgo_229 bool) (ret bool, err error) {
+func TrySpecFormaRecipeValid(v_go_ver_222 string, v_cgo_223 bool) (ret bool, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if te, ok := r.(F5TrapError); ok {
@@ -1560,37 +1323,37 @@ func TrySpecFormaRecipeValid(v_go_ver_228 string, v_cgo_229 bool) (ret bool, err
 			panic(r)
 		}
 	}()
-	return SpecFormaRecipeValid(v_go_ver_228, v_cgo_229), nil
+	return SpecFormaRecipeValid(v_go_ver_222, v_cgo_223), nil
 }
 
-func f5Impl_spec_forma_go_version_oversized(f5Depth int, v_has_ws_233 bool) bool {
+func f5Impl_spec_forma_go_version_oversized(f5Depth int, v_has_ws_227 bool) bool {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	_ = v_has_ws_233
-	var _f5Ret_234 bool
+	_ = v_has_ws_227
+	var _f5Ret_228 bool
 	{
-		var v_h_235 string = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-		_ = v_h_235
-		var _tmp_236 FormaPolicyErr
-		_ = _tmp_236
-		var _tmp_237 FormaRecipeIn
-		_ = _tmp_237
-		var _tmp_238 []string
-		_ = _tmp_238
-		_tmp_238 = []string{"-trimpath", "-buildvcs=false", "-ldflags=-buildid="}
-		_tmp_237 = FormaRecipeIn{Schema: "forma.recipe/v1", SchemaEmpty: false, SchemaTooLong: false, SchemaUtf8Ok: true, SourceSha256: v_h_235, SourceEmpty: false, SourceTooLong: false, SourceUtf8Ok: true, GoVersion: "", GoVersionEmpty: false, GoVersionTooLong: true, GoVersionUtf8Ok: true, GoVersionHasTrimWs: v_has_ws_233, Goos: "linux", GoosEmpty: false, GoosTooLong: false, GoosUtf8Ok: true, Goarch: "amd64", GoarchEmpty: false, GoarchTooLong: false, GoarchUtf8Ok: true, Goamd64: "v1", Goamd64Empty: false, Goamd64TooLong: false, Goamd64Utf8Ok: true, CgoEnabled: false, BuildFlags: _tmp_238, BuildFlagsTooMany: false, BuildFlagsAnyTooLong: false}
-		_tmp_236 = f5Impl_validate_forma_recipe(f5Depth, _tmp_237)
-		_f5Ret_234 = _tmp_236.Ok
+		var v_h_229 string = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+		_ = v_h_229
+		var _tmp_230 FormaPolicyErr
+		_ = _tmp_230
+		var _tmp_231 FormaRecipeIn
+		_ = _tmp_231
+		var _tmp_232 []string
+		_ = _tmp_232
+		_tmp_232 = []string{"-trimpath", "-buildvcs=false", "-ldflags=-buildid="}
+		_tmp_231 = FormaRecipeIn{Schema: "forma.recipe/v1", SchemaEmpty: false, SchemaTooLong: false, SchemaUtf8Ok: true, SourceSha256: v_h_229, SourceEmpty: false, SourceTooLong: false, SourceUtf8Ok: true, GoVersion: "", GoVersionEmpty: false, GoVersionTooLong: true, GoVersionUtf8Ok: true, GoVersionHasTrimWs: v_has_ws_227, Goos: "linux", GoosEmpty: false, GoosTooLong: false, GoosUtf8Ok: true, Goarch: "amd64", GoarchEmpty: false, GoarchTooLong: false, GoarchUtf8Ok: true, Goamd64: "v1", Goamd64Empty: false, Goamd64TooLong: false, Goamd64Utf8Ok: true, CgoEnabled: false, BuildFlags: _tmp_232, BuildFlagsTooMany: false, BuildFlagsAnyTooLong: false}
+		_tmp_230 = f5Impl_validate_forma_recipe(f5Depth, _tmp_231)
+		_f5Ret_228 = _tmp_230.Ok
 	}
-	return _f5Ret_234
+	return _f5Ret_228
 }
 
-func SpecFormaGoVersionOversized(v_has_ws_233 bool) bool {
-	return f5Impl_spec_forma_go_version_oversized(0, v_has_ws_233)
+func SpecFormaGoVersionOversized(v_has_ws_227 bool) bool {
+	return f5Impl_spec_forma_go_version_oversized(0, v_has_ws_227)
 }
 
 // TrySpecFormaGoVersionOversized validates bounds before evaluation and converts runtime traps to error.
-func TrySpecFormaGoVersionOversized(v_has_ws_233 bool) (ret bool, err error) {
+func TrySpecFormaGoVersionOversized(v_has_ws_227 bool) (ret bool, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if te, ok := r.(F5TrapError); ok {
@@ -1600,51 +1363,51 @@ func TrySpecFormaGoVersionOversized(v_has_ws_233 bool) (ret bool, err error) {
 			panic(r)
 		}
 	}()
-	return SpecFormaGoVersionOversized(v_has_ws_233), nil
+	return SpecFormaGoVersionOversized(v_has_ws_227), nil
 }
 
-func f5Impl_spec_forma_post_ok(f5Depth int, v_canon_239 bool, v_exp_digest_240 string, v_exp_src_241 string) bool {
+func f5Impl_spec_forma_post_ok(f5Depth int, v_canon_233 bool, v_exp_digest_234 string, v_exp_src_235 string) bool {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	_ = v_canon_239
-	_ = v_exp_digest_240
-	if err := f5Valid_20(v_exp_digest_240); err != nil {
+	_ = v_canon_233
+	_ = v_exp_digest_234
+	if err := f5Valid_19(v_exp_digest_234); err != nil {
 		panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
 	}
-	_ = v_exp_src_241
-	if err := f5Valid_20(v_exp_src_241); err != nil {
+	_ = v_exp_src_235
+	if err := f5Valid_19(v_exp_src_235); err != nil {
 		panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
 	}
-	var _f5Ret_242 bool
+	var _f5Ret_236 bool
 	{
-		var v_h_243 string = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-		_ = v_h_243
-		var _tmp_244 FormaPolicyErr
-		_ = _tmp_244
-		var _tmp_245 FormaPostIn
-		_ = _tmp_245
-		var _tmp_246 FormaRecipeIn
-		_ = _tmp_246
-		_tmp_246 = f5Impl_make_sample_recipe(f5Depth, "go1.26.0", false)
-		var _tmp_247 bool
-		_ = _tmp_247
-		_tmp_247 = (v_exp_digest_240 == "")
-		var _tmp_248 bool
-		_ = _tmp_248
-		_tmp_248 = (v_exp_src_241 == "")
-		_tmp_245 = FormaPostIn{Recipe: _tmp_246, CanonicalMatch: v_canon_239, ActualDigest: v_h_243, ActualDigestTooLong: false, ActualDigestUtf8Ok: true, ExpectedDigest: v_exp_digest_240, ExpectedDigestEmpty: _tmp_247, ExpectedDigestTooLong: false, ExpectedDigestUtf8Ok: true, ExpectedSource: v_exp_src_241, ExpectedSourceEmpty: _tmp_248, ExpectedSourceTooLong: false, ExpectedSourceUtf8Ok: true}
-		_tmp_244 = f5Impl_verify_forma_recipe_post(f5Depth, _tmp_245)
-		_f5Ret_242 = _tmp_244.Ok
+		var v_h_237 string = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+		_ = v_h_237
+		var _tmp_238 FormaPolicyErr
+		_ = _tmp_238
+		var _tmp_239 FormaPostIn
+		_ = _tmp_239
+		var _tmp_240 FormaRecipeIn
+		_ = _tmp_240
+		_tmp_240 = f5Impl_make_sample_recipe(f5Depth, "go1.26.0", false)
+		var _tmp_241 bool
+		_ = _tmp_241
+		_tmp_241 = (v_exp_digest_234 == "")
+		var _tmp_242 bool
+		_ = _tmp_242
+		_tmp_242 = (v_exp_src_235 == "")
+		_tmp_239 = FormaPostIn{Recipe: _tmp_240, CanonicalMatch: v_canon_233, ActualDigest: v_h_237, ActualDigestTooLong: false, ActualDigestUtf8Ok: true, ExpectedDigest: v_exp_digest_234, ExpectedDigestEmpty: _tmp_241, ExpectedDigestTooLong: false, ExpectedDigestUtf8Ok: true, ExpectedSource: v_exp_src_235, ExpectedSourceEmpty: _tmp_242, ExpectedSourceTooLong: false, ExpectedSourceUtf8Ok: true}
+		_tmp_238 = f5Impl_verify_forma_recipe_post(f5Depth, _tmp_239)
+		_f5Ret_236 = _tmp_238.Ok
 	}
-	return _f5Ret_242
+	return _f5Ret_236
 }
 
-func SpecFormaPostOk(v_canon_239 bool, v_exp_digest_240 string, v_exp_src_241 string) bool {
-	return f5Impl_spec_forma_post_ok(0, v_canon_239, v_exp_digest_240, v_exp_src_241)
+func SpecFormaPostOk(v_canon_233 bool, v_exp_digest_234 string, v_exp_src_235 string) bool {
+	return f5Impl_spec_forma_post_ok(0, v_canon_233, v_exp_digest_234, v_exp_src_235)
 }
 
 // TrySpecFormaPostOk validates bounds before evaluation and converts runtime traps to error.
-func TrySpecFormaPostOk(v_canon_239 bool, v_exp_digest_240 string, v_exp_src_241 string) (ret bool, err error) {
+func TrySpecFormaPostOk(v_canon_233 bool, v_exp_digest_234 string, v_exp_src_235 string) (ret bool, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if te, ok := r.(F5TrapError); ok {
@@ -1654,5 +1417,5 @@ func TrySpecFormaPostOk(v_canon_239 bool, v_exp_digest_240 string, v_exp_src_241
 			panic(r)
 		}
 	}()
-	return SpecFormaPostOk(v_canon_239, v_exp_digest_240, v_exp_src_241), nil
+	return SpecFormaPostOk(v_canon_233, v_exp_digest_234, v_exp_src_235), nil
 }
