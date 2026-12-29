@@ -1,5 +1,5 @@
-github.com/WillBeebe/concordia v0.0.0-20261213220600-37f632836c2d h1:voQ0IUJhxHu8L02zgyj1fIltHAxPhK7zslOEeErpmZM=
-github.com/WillBeebe/concordia v0.0.0-20261213220600-37f632836c2d/go.mod h1:shSv0a2NPv6U9QF0Paof9zXBInGIyVn2KpnLntYFA9w=
+github.com/WillBeebe/concordia v0.1.0 h1:8yOniTv0vJ180oY4u38A8m2Hh1LIHvM1G0YXDbTzex0=
+github.com/WillBeebe/concordia v0.1.0/go.mod h1:shSv0a2NPv6U9QF0Paof9zXBInGIyVn2KpnLntYFA9w=
 github.com/WillBeebe/nectere/sdk v0.1.0 h1:M4D2aOF4sqGamg+B0y7pXmG5luUjDT6f1yv/xHK3IcY=
 github.com/WillBeebe/nectere/sdk v0.1.0/go.mod h1:CrzUXbZ7OlURCncUG3dS4zRFmPU2UY3w3jYWfczgM0E=
 github.com/WillBeebe/nexum/v3 v3.12.1 h1:jsm7WwxzNdpQBPXr4OBZLciiZuBM8vbrq3PFtxZP+x0=
